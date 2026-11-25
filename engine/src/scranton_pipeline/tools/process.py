@@ -210,6 +210,11 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
                 proc.stdout.close()
 
 
+# A .pyc counts as fresh when the source's mtime (whole seconds) and size match, so a same-size edit in the
+# same second as an earlier check would be verified against stale bytecode. Checks never write bytecode.
+CHECK_ENV: Mapping[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
 def scrubbed_env(base: Mapping[str, str], passthrough: Sequence[str], extra: Mapping[str, str] | None = None) -> dict[str, str]:
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
                "HOME", "USERPROFILE", "LANG", "LC_ALL", "LOCALAPPDATA", "APPDATA", "PYTHONPYCACHEPREFIX"}

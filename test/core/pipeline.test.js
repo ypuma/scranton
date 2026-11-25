@@ -29,14 +29,19 @@ async function waitForSandbox(supervisor, ready) {
 }
 
 test('Pipeline command precedence, fallback and named parsing errors', (t) => {
+  // Windows layout incl. the legacy bundled path; the POSIX dev venv is checked below.
+  const win = { platform: 'win32', arch: 'x64' };
   const root = fixture(t), dev = path.join(root, '.scratch/pipeline/venv/Scripts/python.exe'), bundled = path.join(root, 'engine-runtime/python/python.exe');
-  assert.throws(() => resolvePipelineCommand({ root, env: {} }), /No bundled/);
+  assert.throws(() => resolvePipelineCommand({ root, env: {}, ...win }), /No bundled/);
   fs.mkdirSync(path.dirname(dev), { recursive: true }); fs.writeFileSync(dev, '');
-  assert.deepEqual(resolvePipelineCommand({ root, env: {} }), { argv: [dev, '-m', 'scranton_pipeline'], source: 'dev' });
+  assert.deepEqual(resolvePipelineCommand({ root, env: {}, ...win }), { argv: [dev, '-m', 'scranton_pipeline'], source: 'dev' });
   fs.mkdirSync(path.dirname(bundled), { recursive: true }); fs.writeFileSync(bundled, '');
-  assert.equal(resolvePipelineCommand({ root, env: {} }).source, 'bundled');
-  assert.deepEqual(resolvePipelineCommand({ root, env: { SCRANTON_PIPELINE_COMMAND: '["custom python","-m","custom"]' } }), { argv: ['custom python', '-m', 'custom'], source: 'env' });
-  for (const value of ['[]', '[1]', '["python", ""]', '["python", "\\u0000"]']) assert.throws(() => resolvePipelineCommand({ root, env: { SCRANTON_PIPELINE_COMMAND: value } }), /SCRANTON_PIPELINE_COMMAND/);
+  assert.equal(resolvePipelineCommand({ root, env: {}, ...win }).source, 'bundled');
+  assert.deepEqual(resolvePipelineCommand({ root, ...win, env: { SCRANTON_PIPELINE_COMMAND: '["custom python","-m","custom"]' } }), { argv: ['custom python', '-m', 'custom'], source: 'env' });
+  for (const value of ['[]', '[1]', '["python", ""]', '["python", "\\u0000"]']) assert.throws(() => resolvePipelineCommand({ root, ...win, env: { SCRANTON_PIPELINE_COMMAND: value } }), /SCRANTON_PIPELINE_COMMAND/);
+  const posix = fixture(t), venv = path.join(posix, '.scratch/pipeline/venv/bin/python');
+  fs.mkdirSync(path.dirname(venv), { recursive: true }); fs.writeFileSync(venv, '');
+  assert.deepEqual(resolvePipelineCommand({ root: posix, env: {}, platform: 'linux', arch: 'x64' }), { argv: [venv, '-m', 'scranton_pipeline'], source: 'dev' });
 });
 test('Pipeline argv tokenization preserves Windows paths and never expands shell syntax', () => {
   assert.deepEqual(tokenizePipelineCommand('"C:\\Program Files\\Python\\python.exe" -m unittest "test file"'), ['C:\\Program Files\\Python\\python.exe', '-m', 'unittest', 'test file']);

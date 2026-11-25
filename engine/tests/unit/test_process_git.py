@@ -144,7 +144,9 @@ def test_docker_exact_argv_and_cleanup_without_engine(tmp_path, monkeypatch):
     assert calls[1][0] == ["docker", "image", "inspect", "scranton-pipeline-sandbox:0.1.0"]
     sandbox.run(["python", "-m", "pytest"], timeout_s=3, log_path=tmp_path / "docker.log")
     name = f"scranton-pipeline-abcdefgh-{os.getpid()}-0123456789ab-1"
-    assert calls[2][0] == ["docker", "run", "--rm", "--pull", "never", "--name", name, "--log-driver", "none", "--network", "none", "--cpus", "2", "--memory", "2048m", "--memory-swap", "2048m", "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m", "--user", "10001:10001", "--label", "scranton.pipeline.run=abcdefgh1234", "--label", "scranton.pipeline.deadline=1033", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    # POSIX hosts run as the invoking user (never root); Windows uses the fixed image user.
+    expected_user = "10001:10001" if sys.platform == "win32" else f"{os.getuid() or 10001}:{os.getgid() or os.getuid() or 10001}"
+    assert calls[2][0] == ["docker", "run", "--rm", "--pull", "never", "--name", name, "--log-driver", "none", "--network", "none", "--cpus", "2", "--memory", "2048m", "--memory-swap", "2048m", "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m", "--user", expected_user, "--label", "scranton.pipeline.run=abcdefgh1234", "--label", "scranton.pipeline.deadline=1033", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--env", "HOME=/tmp", "--env", "LANG=C.UTF-8", "--env", "TMPDIR=/tmp",
         "--env", "XDG_CACHE_HOME=/tmp/cache", "--env", "PIP_CACHE_DIR=/tmp/pip-cache",
         "--env", "PYTHONUSERBASE=/workspace/.pipeline/python", "--env", "PYTHONPYCACHEPREFIX=/tmp/pycache",

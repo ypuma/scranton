@@ -17,7 +17,7 @@ from typing import Any, Literal
 from ..config import SandboxConfig
 from ..errors import EngineError, FailureClass
 from .fs import SANDBOX_MARKER, write_bytes_atomic
-from .process import ProcResult, StopSignal, run_process, scrubbed_env, windows_shim
+from .process import CHECK_ENV, ProcResult, StopSignal, run_process, scrubbed_env, windows_shim
 
 WindowsMode = Literal["low", "strict"]
 BINDING = "SCRANTON_PIPELINE_NATIVE_COMMAND"
@@ -288,7 +288,7 @@ class NativeSandbox:
             if stopped or remaining <= 0:
                 return ProcResult(None, not stopped, stopped, time.monotonic() - started, "", 0, None)
             write_bytes_atomic(request, json.dumps({"protocol": 1, "root": str(self.workspace), "cwd": str(self.workspace),
-                "temp_parent": str(temp_parent), "argv": payload_argv, "env": scrubbed_env(os.environ, self.cfg.env_passthrough),
+                "temp_parent": str(temp_parent), "argv": payload_argv, "env": scrubbed_env(os.environ, self.cfg.env_passthrough, CHECK_ENV),
                 "network": network, "windows_mode": self.cfg.windows_mode, "deadline_ms": math.ceil(remaining * 1000) + 1500,
                 "receipt": str(receipt), "record": str(record)}).encode())
             remaining = timeout_s - (time.monotonic() - started)

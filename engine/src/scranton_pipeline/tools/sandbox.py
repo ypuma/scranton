@@ -13,7 +13,7 @@ from .. import __version__
 from ..config import SandboxConfig
 from ..errors import EngineError, FailureClass
 from .native_sandbox import NativeSandbox, describe_native
-from .process import ProcResult, StopSignal, run_process, scrubbed_env
+from .process import CHECK_ENV, ProcResult, StopSignal, run_process, scrubbed_env
 from .secrets import Redactor
 
 
@@ -101,7 +101,7 @@ class HostSandbox:
     def run(self, argv: Sequence[str], *, timeout_s: float, log_path: Path, network: bool = False,
             stop: StopSignal | None = None, tail_bytes: int = 8192, max_log_bytes: int = 5000000,
             writable_state: bool = False) -> ProcResult:
-        return run_process(argv, cwd=self.workspace, env=scrubbed_env(os.environ, self.cfg.env_passthrough),
+        return run_process(argv, cwd=self.workspace, env=scrubbed_env(os.environ, self.cfg.env_passthrough, CHECK_ENV),
                            timeout_s=timeout_s, log_path=log_path, stop=stop,
                            tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
 

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,7 +63,7 @@ def test_legacy_run_projection(tmp_path, scenario):
     assert [p for p in files if p != "artifacts/instructions.json"] == golden["files"]
     legacy = status.model_dump(by_alias=True)
     assert legacy.pop("instructions") is None
-    assert legacy_status(legacy, run_dir) == golden["status"]
+    assert portable(legacy_status(legacy, run_dir)) == portable(golden["status"])
     assert sorted(legacy) == golden["status_keys"]
     assert sorted(status.progress) == golden["progress_keys"]
     events = _rows(run_dir / "events.jsonl")
@@ -212,6 +213,18 @@ def test_role_messages_include_context_check_repair_and_review_revision(case):
     assert [m["context"] for m in messages if m["role"] == "reviewer"] == ["Round 0", "Round 1"]
     assert len(messages) == status["usage"]["calls"]
     assert "unit passed" in reply(run_dir, status, "result")["text"]
+
+
+def portable(value):
+    # The golden file was recorded on Windows: backslash paths, CRLF demo sources and check output,
+    # hence a different delivered diff hash. Windows keeps the byte-exact comparison.
+    if sys.platform == "win32":
+        return value
+    if isinstance(value, dict):
+        return {k: "<diff sha256>" if k == "diff_sha256" and isinstance(v, str) else portable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [portable(v) for v in value]
+    return value.replace("\\", "/").replace("\r\n", "\n") if isinstance(value, str) else value
 
 
 def legacy_status(value, run_dir):
