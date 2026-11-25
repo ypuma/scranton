@@ -112,7 +112,8 @@ export function safePath(root, relative = '', { platform = process.platform, fs:
   for (const component of path.relative(current, full).split(path.sep).filter(Boolean)) {
     current = path.join(current, component);
     let st;
-    try { st = fs.lstatSync(current); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+    // POSIX reports ENOTDIR below a regular file; nothing beneath it exists yet.
+    try { st = fs.lstatSync(current); } catch (err) { if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue; throw err; }
     if (platform === 'darwin' && (current === '/var' || current === '/tmp') && st.isSymbolicLink()) {
       const target = `/private${current}`;
       if (path.resolve(path.dirname(current), fs.readlinkSync(current)) !== target || fs.realpathSync.native(current) !== target) throw new Error(`Link/reparse path rejected: ${current}`);
@@ -128,7 +129,7 @@ export function safePath(root, relative = '', { platform = process.platform, fs:
 function readEntry(root, relative) {
   const file = safePath(root, relative);
   let st;
-  try { st = fs.lstatSync(file); } catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+  try { st = fs.lstatSync(file); } catch (err) { if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null; throw err; }
   if (!st.isFile() || st.nlink > 1) throw new Error(`Not an independent regular file: ${relative}`);
   return { data: fs.readFileSync(file), mode: st.mode & 0o111 ? '100755' : '100644', permissions: st.mode & 0o777 };
 }

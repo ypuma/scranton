@@ -68,6 +68,7 @@ test('overlong isolation root fails preflight with override guidance before Git 
 });
 
 function reviewFixture(t) {
+  fs.mkdirSync(path.resolve('.scratch/gitdir-fix2'), { recursive: true });
   const root = fs.mkdtempSync(path.join(path.resolve('.scratch/gitdir-fix2'), 'case-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, 'ws'); fs.mkdirSync(workspace);
