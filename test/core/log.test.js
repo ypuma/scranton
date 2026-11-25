@@ -27,3 +27,13 @@ test('console log times follow the machine time zone', () => {
   const expected = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
   assert.equal(logLine({ type: 'log', ts, level: 'info', message: 'x' }), `${expected} info: x\n`);
 });
+
+test('mail lines can be hidden and progress checks read as one line with role names', () => {
+  let text = '';
+  const log = createTerminalLog({ stream: { write: (s) => (text += s) }, env: { NO_COLOR: '1' }, mail: false });
+  log({ type: 'hive_write', ts: '2025-01-01T00:00:00Z', from: 'dwight', to: 'angela', kind: 'handoff', summary: 'done' });
+  assert.equal(text, '');
+  log({ type: 'progress_check', ts: '2025-01-01T00:00:00Z', milestoneId: 'm2', cycle: 1, verdict: 'progress', source: 'michael', rule: null, reason: 'Narrowed.', stalledCycles: 0, maxStalledCycles: 2, tokens: 9200, tokenBudget: 500000 });
+  assert.match(text, /check {3}m2 cycle 1: progress - Narrowed\. \(Planner; stalled 0\/2; 9,200\/500,000 tokens\)\n$/);
+  assert.doesNotMatch(text, /michael/);
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { quotePathArgument } from '../../src/core/run-summary.js';
+import { formatCost, quotePathArgument } from '../../src/core/run-summary.js';
 
 test('path argument quoting escapes control characters without changing ordinary paths', () => {
   for (const platform of ['win32', 'linux']) {
@@ -11,4 +11,11 @@ test('path argument quoting escapes control characters without changing ordinary
   }
   assert.equal(quotePathArgument('C:\\project folder\\hive', 'win32'), '"C:\\project folder\\hive"');
   assert.equal(quotePathArgument("project's hive", 'linux'), "'project'\\''s hive'");
+});
+
+test('recorded cost is rounded to readable dollars', () => {
+  assert.equal(formatCost(0.019200000000000002), '$0.0192');
+  assert.equal(formatCost(0), '$0.00');
+  assert.equal(formatCost(12.3456), '$12.35');
+  assert.equal(formatCost(undefined), 'unknown');
 });

@@ -98,11 +98,39 @@ test('request object envelopes stay strict; positional and file requests share v
   assert.equal(requests.at(-1), 'enveloped');
 });
 
+test('run output narrates events once; raw agent text needs --verbose', async (t) => {
+  const quiet = fixture(t);
+  assert.equal(await runCli(['run', 'build', '--no-plan', ...quiet.args], quiet.io), 0, quiet.io.err);
+  assert.match(quiet.io.out, /finished \[TASK_COMPLETE\]/);
+  assert.doesNotMatch(quiet.io.out, /^\[dwight[^\]]*\] /m);
+  assert.doesNotMatch(quiet.io.out, / mail {4}/);
+  const loud = fixture(t);
+  assert.equal(await runCli(['run', 'build', '--no-plan', '--verbose', ...loud.args], loud.io), 0, loud.io.err);
+  assert.match(loud.io.out, /^\[dwight[^\]]*\] /m);
+  assert.match(loud.io.out, / mail {4}/);
+});
+
+test('run without a signed-in account refuses before work and prints login commands', async (t) => {
+  const f = fixture(t);
+  delete f.io.env.SCRANTON_FAKE_MODE; delete f.io.env.SCRANTON_FAKE_SCENARIO;
+  assert.equal(await runCli(['run', 'build', ...f.args], f.io), 1, f.io.err);
+  assert.match(f.io.err, /no account is signed in, so Planner, Developer,? and QA Tester have no model/);
+  assert.match(f.io.err, /scranton login claude/);
+  assert.equal(fs.existsSync(f.hive), false);
+});
+
+test('an unattended breaker abort does not claim a human decided', async (t) => {
+  const f = fixture(t); f.io.env.SCRANTON_FAKE_SCENARIO = 'breaker';
+  assert.equal(await runCli(['run', 'Build a tiny todo CLI', '--max-cycles', '1', ...f.args], f.io), 1, f.io.err);
+  assert.match(f.io.err, /Outcome: aborted - Aborted: a human was needed but no terminal was attached/);
+  assert.doesNotMatch(f.io.out + f.io.err, /Aborted by the human/);
+});
+
 test('final human summary uses recorded milestones, exact integrated files and usage, on stderr', async (t) => {
   const f = fixture(t);
   assert.equal(await runCli(['run', 'build', '--no-plan', ...f.args], f.io), 0, f.io.err);
   assert.match(f.io.err, /Outcome: success/);
-  assert.match(f.io.err, /Milestones: 1 passed, 0 failed/);
+  assert.match(f.io.err, /Milestones: 1 passed\n/);
   assert.match(f.io.err, /Workspace changes: 1 file\n  todo.js/);
   assert.match(f.io.err, /Duration: \d+(\.\d+)? s/);
   assert.match(f.io.err, /Usage: \d+ input \+ \d+ output tokens; recorded cost: /);
@@ -119,14 +147,14 @@ test('project selection requires explicit data, suggests the default and announc
   const context = path.join(f.dir, 'context.json'); fs.writeFileSync(context, JSON.stringify({ v: 1, text: '' }));
   assert.equal(await runCli(['run', 'build', '--project', project.id, '--thread-context', context], f.io), 2, f.io.err);
   assert.match(f.io.err, /--project and --chat require --data or inherited SCRANTON_DATA/);
-  assert.ok(f.io.err.includes(`scranton run "<request>" --data "${data}" --project ${project.id}`), f.io.err);
+  assert.ok(f.io.err.includes(`scranton run "<request>" --data ${quotePathArgument(data)} --project ${project.id}`), f.io.err);
   assert.deepEqual(registry.listChats(project.id), []);
   assert.equal(await runCli(['run', 'build', '--data', data, '--project', project.id, '--thread-context', context], f.io), 0, f.io.err);
   const chat = registry.listChats(project.id)[0];
   assert.ok(chat);
   assert.ok(f.io.err.includes(`Project: ${project.id}; chat: ${chat.id}; continue: scranton run "<request>" --data ${quotePathArgument(data)} --project ${project.id} --chat ${chat.id}`));
   f.io.out = '';
-  assert.equal(await runCli(['projects', 'list'], f.io), 0);
+  assert.equal(await runCli(['projects', 'list', '--json'], f.io), 0);
   assert.equal(JSON.parse(f.io.out).projects[0].id, project.id);
   assert.equal(JSON.parse(f.io.out).dataDir, data);
 });

@@ -15,6 +15,7 @@ const SHORT = { ...ROLE_SHORT, human: 'Human' };
 const label = (id) => (Object.hasOwn(NAMES, id) ? NAMES[id] : id);
 const AGENT_COLOR = { michael: 'magenta', dwight: 'blue', angela: 'green', human: 'yellow' };
 
+const count = (n) => Number(n).toLocaleString('en-US');
 const two = (n) => String(n).padStart(2, '0');
 
 /** Local HH:MM:SS of an ISO timestamp (the dashboards show local time too). */
@@ -24,7 +25,7 @@ function localClock(ts) {
 }
 
 /** Live, readable log of a run. Returns an event listener `(event) => void`. */
-export function createTerminalLog({ stream = process.stdout, env = process.env, verbose = true, ascii = false } = {}) {
+export function createTerminalLog({ stream = process.stdout, env = process.env, verbose = true, mail = true, ascii = false } = {}) {
   const c = styler(stream, env);
   let customNames = {};
   const roleLabel = (id) => customNames[id] ?? label(id);
@@ -51,7 +52,7 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         print(e, c.bold(c.cyan(`== Milestone ${e.index + 1}/${e.total} (${e.milestoneId}): ${e.title}`)));
         break;
       case 'hive_write':
-        print(e, `${c.dim('mail')}    ${roleLabel(e.from)} -> ${roleLabel(e.to)}  [${e.kind}] ${c.dim(e.summary)}`);
+        if (mail) print(e, `${c.dim('mail')}    ${roleLabel(e.from)} -> ${roleLabel(e.to)}  [${e.kind}] ${c.dim(e.summary)}`);
         break;
       case 'agent_status':
         if (e.status === 'blocked' || e.status === 'error') print(e, `${who(e.agent)} ${c.yellow(e.status)}  ${e.activity}`);
@@ -66,7 +67,7 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         print(e, `${e.result === 'passed' ? c.green('PASS') : c.red('FAIL')}    ${e.milestoneId} cycle ${e.cycle}: ${e.reason}${e.result === 'failed' ? c.dim(` (${e.failedCycles} failed in a row)`) : ''}`);
         break;
       case 'progress_check':
-        print(e, `${e.milestoneId} cycle ${e.cycle}: ${e.verdict} (${e.source}${e.rule ? ':' + e.rule : ''}) - ${e.reason}; stalled ${e.stalledCycles}/${e.maxStalledCycles}; ${e.tokens}/${e.tokenBudget || 'off'} tokens`);
+        print(e, `${c.dim('check')}   ${e.milestoneId} cycle ${e.cycle}: ${e.verdict === 'stalled' ? c.yellow('stalled') : 'progress'} - ${e.reason} ${c.dim(`(${e.source === 'rule' ? `rule ${e.rule}` : roleLabel(e.source)}; stalled ${e.stalledCycles}/${e.maxStalledCycles}; ${count(e.tokens)}/${e.tokenBudget ? count(e.tokenBudget) : 'no limit'} tokens)`)}`);
         break;
       case 'circuit_breaker':
         print(e, e.state === 'tripped'

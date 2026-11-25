@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv, stripVTControlCharacters } from 'node:util';
 import { ConfigError, PACKAGE_ROOT, loadConfig, loadDotEnv, loadAgentsMd } from './config.js';
-import { runDoctor } from './doctor.js';
+import { runDoctor, rolesWithoutModel, LOGIN_HINT } from './doctor.js';
 import { DEFAULT_DOCKER_IMAGE } from './sandbox.js';
 import { createTerminalLog, styler } from './log.js';
 import { saveAgent } from './agents-config.js';
@@ -15,7 +15,7 @@ import { createDurableClient } from './durable/index.js';
 import { startCliLive, streamAnswer, pendingApproval, safeTerminal } from './cli-live.js';
 import { acquireRunLease, readRunLease, releaseRunLease, startRunHeartbeat, guardParent, registerParentStartup, cliRecoveryStatus, runOwnerStatus } from './run-lease.js';
 import { orphanSnapshot, recoverOrphan } from './run-recovery.js';
-import { formatRunSummary, quotePathArgument, formatCommandScope } from './run-summary.js';
+import { formatRunSummary, quotePathArgument, formatCommandScope, formatCost } from './run-summary.js';
 import { listRestorePoints, undoRun, workspaceState } from './restore-points.js';
 import { randomUUID } from 'node:crypto';
 import { AGENT_IDS } from './state.js';
@@ -26,6 +26,7 @@ import os from 'node:os';
 import { teamDreamingContext } from './dreaming-sources.js';
 import { createProjectRegistry, derivedChatTitle } from './projects.js';
 import { resolveReflectionModel } from './dreaming-reflection-sources.js';
+import { LIMITS as REPLAY_LIMITS } from './dreaming/consolidate.js';
 import { createContext } from './context/index.js';
 import { LIMITS } from './context/limits.js';
 import { pct } from './context/tokens.js';
@@ -99,7 +100,8 @@ Options:
   --permissions MODE   ask (default) | auto | bypass; independent of sandbox mode
   --approve TOOLS      Comma-separated tools requiring human approval
   --approval-timeout S Approval deadline, integer 1..86400 seconds (default 600)
-  --quiet              Suppress live agent answer text
+  --verbose            run/demo: also stream each agent's raw answer text
+  --quiet              run/demo: hide tool lines; keep milestones, results and the reply
   --workspace DIR      Where the agents work (default ./workspace; demo: ./demo-workspace)
   --hive DIR           Mailbox + event directory (default ./hive)
   --data DIR           Project registry directory (or SCRANTON_DATA)
@@ -122,10 +124,58 @@ Undo: 0 restored/listed, 1 conflicts or operational failure, 2 usage error.
 Environment and .env: see .env.example. Precedence: flags > env > scranton.config.json > defaults.
 `;
 
+export const SHORT_HELP = `Scranton - a team of agents that plans, builds and tests your request
+
+Get started
+  scranton login claude|chatgpt|gemini|antigravity   Sign in (or: login <provider> --api-key)
+  scranton doctor                                    Check sandbox, accounts and folders
+  scranton demo                                      Watch a full run with a scripted model
+
+Work
+  scranton run "<request>" --workspace DIR           Plan, build and test in your project folder
+  scranton agent <id> "<task>"                       Run one agent alone (${AGENT_IDS.join(', ')})
+  scranton undo                                      Restore files changed by the last run
+  scranton projects list|add|remove                  Projects; scranton chats <project> lists threads
+  scranton dreaming status|run|on|off                Project memory (off by default)
+
+Watch
+  scranton dashboard                                 Live terminal dashboard (second terminal)
+  scranton visualize                                 Web dashboard at http://127.0.0.1:1725
+
+Common run options
+  --workspace DIR    Project folder (default ./workspace)
+  --gates STAGES     Extra reviews, e.g. oscar+hank,angela
+  --no-plan          Skip planning; one milestone for the whole request
+  --verbose          Also stream raw agent text (--quiet hides tool lines)
+
+More help: scranton help <command> (e.g. help run, help login), scranton help all
+`;
+
+// Topic help is cut from HELP so the two never disagree.
+function helpText(topic) {
+  if (!topic) return SHORT_HELP;
+  if (topic === 'all') return HELP;
+  const usage = HELP.slice(HELP.indexOf('Usage:\n') + 7, HELP.indexOf('\nOptions:'));
+  const entries = [];
+  let scope = '';
+  for (const line of usage.split('\n')) {
+    const head = /^  scranton (\S+)/.exec(line);
+    if (head) entries.push({ command: head[1], lines: [line] });
+    else if (line.startsWith('  Scope flags:')) scope = line;
+    else if (line.trim() && entries.length) entries.at(-1).lines.push(line);
+  }
+  const lines = entries.filter((e) => e.command === topic).flatMap((e) => e.lines);
+  if (scope && lines.some((line) => line.includes('[scope flags]'))) lines.push(scope);
+  if (!lines.length) throw new UsageError(`No help for "${topic}". Commands: ${[...new Set(entries.map((e) => e.command))].join(', ')}; or: scranton help all`);
+  const options = ['run', 'demo'].includes(topic) ? '\n' + HELP.slice(HELP.indexOf('Options:')) : '';
+  return `Usage:\n${lines.join('\n')}\n${options}`;
+}
+
 const OPTIONS = {
   yes: { type: 'boolean' },
   no: { type: 'boolean' },
   quiet: { type: 'boolean' },
+  verbose: { type: 'boolean' },
   grant: { type: 'string' },
   permissions: { type: 'string' },
   approve: { type: 'string' },
@@ -239,7 +289,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
     const [command = 'help', ...rest] = positionals;
     if (command === 'help' || values.help) {
-      stdout.write(HELP);
+      stdout.write(helpText(command === 'help' ? rest[0] : command));
       return 0;
     }
     if (command === 'relay') return await cmdRelay(rest, values, { stdout, stderr });
@@ -309,7 +359,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
         ? 'Invalid authentication options; enter keys through hidden prompt or stdin, never argv'
         : err.message;
       stderr.write(`${c.red('scranton:')} ${message}\n`);
-      if (!(err instanceof ConfigError) || err.usage) stderr.write('Run "scranton help" for usage.\n');
+      // State/availability refusals (status errors) are not typing mistakes.
+      if ((err instanceof UsageError || err?.code?.startsWith?.('ERR_PARSE_ARGS')) || (err instanceof ConfigError && err.usage)) stderr.write('Run "scranton help" for usage.\n');
       return 2;
     }
     throw err;
@@ -381,8 +432,7 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
       if (shared) stderr.write('This mode writes directly into the workspace; no restore point is kept.\n');
       else if (!orchestrator.standaloneAgent) {
         const state = await workspaceState(orchestrator.config.workspace);
-        stderr.write(state.git ? 'Workspace is inside a Git repository; existing files are the starting point (Git status is not inspected).\n' : 'No Git repository detected; existing files are the starting point.\n');
-        stderr.write('A restore point is kept for integrated changes; scranton undo restores the affected pre-run files (limits apply).\n');
+        stderr.write(`Starting from the current files${state.git ? ' (Git repository; Git is not touched)' : ''}; scranton undo restores pre-run files (limits apply).\n`);
       }
     }
     const result = await orchestrator.run(request);
@@ -626,6 +676,22 @@ async function cmdAuth(command, args, values, { stdout, stderr, stdin, auth }) {
   finally { off(); rl.close(); await auth.close(); }
 }
 
+function dreamingSummary(action, result, values) {
+  const r = result.reflection, scope = `--data ${quotePathArgument(values.data)} --project ${values.project}`;
+  const lines = [`Dreaming ${action}: ${result.state}`,
+    `  Automatic sweeps: ${result.enabled ? 'on' : 'off'}; learned policy is ${result.applyPolicy ? 'applied' : 'not applied'} to runs`,
+    `  Notes: ${result.counts.promoted} from run history, ${r.memory.length} from model reflection`,
+    `Reflection: ${r.state}${r.proposal ? `; proposalId: ${r.proposal.id}` : ''}.`];
+  if (r.error) lines.push(`  ${r.error}`);
+  if (r.usage) lines.push(`  Last call: ${r.usage.inputTokens} input + ${r.usage.outputTokens} output tokens${r.usage.costUsd !== undefined ? `, ${formatCost(r.usage.costUsd)}` : ''}`);
+  if (r.proposal) {
+    for (const op of r.proposal.operations) lines.push(`  ${op.action} ${op.type ?? ''}: ${op.title ?? op.targetIds.join(', ')}${op.text ? ` - ${op.text}` : ''}`.replace(/ +:/, ':'));
+    lines.push(`  Review: scranton dreaming apply|reject ${scope} --proposal ${r.proposal.id}`);
+  }
+  for (const note of [...r.limitations, ...result.limitations]) lines.push(`  Note: ${note === REPLAY_LIMITS ? 'run-history notes come from replaying past runs; they are hints, not proof of what works.' : note}`);
+  return lines.join('\n') + '\n';
+}
+
 async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeReflection }) {
   if (args.length !== 1 || !['status', 'preview', 'run', 'on', 'off', 'rollback', 'propose', 'apply', 'reject', 'cancel'].includes(args[0]) || !(values.data || env.SCRANTON_DATA) || !values.project || values['single-hive']) throw new UsageError('dreaming requires status|preview|run|on|off|rollback|propose|apply|reject|cancel --data DIR --project ID (Registry projects only)');
   const registry = createProjectRegistry({ dataDir: path.resolve(cwd, values.data || env.SCRANTON_DATA) });
@@ -635,7 +701,16 @@ async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeRefle
     const action = args[0];
     if (['apply', 'reject'].includes(action) && !values.proposal) throw new UsageError('--proposal ID is required');
     if (!['apply', 'reject'].includes(action) && values.proposal) throw new UsageError('--proposal is only valid for apply/reject');
-    const model = action === 'propose' ? await resolveReflectionModel(auth ?? ownAuth, values.provider === undefined ? values.model ?? dream.status().reflectionModel : `${values.provider}/${values.model ?? ''}`) : null;
+    const selection = values.provider === undefined ? values.model ?? dream.status().reflectionModel : `${values.provider}/${values.model ?? ''}`;
+    if (action === 'propose' && !selection) throw new UsageError('dreaming propose needs a model, e.g. --model openai/gpt-6-luna (any signed-in provider/model works)');
+    let model = null;
+    if (action === 'propose') {
+      try { model = await resolveReflectionModel(auth ?? ownAuth, selection); }
+      catch (error) {
+        if (error.status === 400 && typeof selection === 'string' && selection.includes('/')) error.message = `${terminalText(selection)} is not available: sign in to its provider first (scranton accounts shows status).\n${LOGIN_HINT}`;
+        throw error;
+      }
+    }
     const off = action === 'propose' ? onInterrupt(() => { void dream.cancelReflection(); }) : () => {};
     let result;
     try { result = action === 'propose' ? await dream.propose({ model })
@@ -644,7 +719,7 @@ async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeRefle
       : action === 'cancel' ? dream.cancelReflection()
       : action === 'on' || action === 'off' ? dream.configure({ enabled: action === 'on' }) : dream[action === 'run' ? 'sweep' : action](); }
     finally { off(); }
-    stdout.write(values.json ? JSON.stringify(result) + '\n' : `Dreaming ${action}: ${result.state}; automatic sweeps ${result.enabled ? 'on' : 'off'}; policy adoption ${result.applyPolicy ? 'on' : 'off'}; ${result.counts.promoted} memories, ${result.counts.worlds} replay worlds.\nReflection: ${result.reflection.state}${result.reflection.proposal ? `; proposalId: ${result.reflection.proposal.id}` : ''}.\n${[...result.limitations, ...result.reflection.limitations].join('\n')}\n`);
+    stdout.write(values.json ? JSON.stringify(result) + '\n' : dreamingSummary(action, result, values));
     return 0;
   } finally { await dream.close(); await ownAuth?.close(); }
 }
@@ -748,9 +823,18 @@ function cmdProjects(command, args, values, config, { stdout, env }) {
   const registry = createProjectRegistry({ dataDir: config.dataDir ?? defaultDataDir(env) });
   if (command === 'chats') {
     if (args.length !== 1) throw new UsageError('chats needs a project ID');
-    stdout.write(JSON.stringify({ chats: registry.listChats(args[0]) }, null, 2) + '\n');
-  } else if (args[0] === 'list' && args.length === 1) stdout.write(JSON.stringify({ dataDir: registry.dataDir, projects: registry.listProjects() }, null, 2) + '\n');
-  else if (args[0] === 'add' && args.length === 2) stdout.write(JSON.stringify({ project: registry.addProject({ name: args[1], workspace: values.workspace && path.resolve(config.cwd, values.workspace), create: values.create }) }, null, 2) + '\n');
+    const chats = registry.listChats(args[0]);
+    stdout.write(values.json ? JSON.stringify({ chats }, null, 2) + '\n'
+      : chats.length ? chats.map((c) => `${c.id}  ${terminalText(c.title ?? '')}${c.engine === 'pipeline' ? '  [pipeline]' : ''}`).join('\n') + '\n' : 'No chats yet.\n');
+  } else if (args[0] === 'list' && args.length === 1) {
+    const projects = registry.listProjects();
+    stdout.write(values.json ? JSON.stringify({ dataDir: registry.dataDir, projects }, null, 2) + '\n'
+      : (projects.length ? projects.map((p) => `${p.id}  ${terminalText(p.name)}  ${terminalText(p.workspace)}`).join('\n') : 'No projects yet. Add one: scranton projects add <name> --workspace DIR') + `\nData: ${registry.dataDir}\n`);
+  } else if (args[0] === 'add' && args.length === 2) {
+    const project = registry.addProject({ name: args[1], workspace: values.workspace && path.resolve(config.cwd, values.workspace), create: values.create });
+    stdout.write(values.json ? JSON.stringify({ project }, null, 2) + '\n'
+      : `Project added: ${project.id} (${terminalText(project.workspace)})\nRun in it: scranton run "<request>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id}\n`);
+  }
   else if (args[0] === 'remove' && args.length === 2) { registry.removeProject(args[1], { deleteHistory: values['delete-history'] }); stdout.write('Project removed. Workspace files were not changed.\n'); }
   else throw new UsageError('projects needs list|add <name>|remove <id>');
   return 0;
@@ -852,19 +936,29 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
     });
     registry.updateChat(project.id, chat.id, {});
   }
+  if (!(env.SCRANTON_FAKE_MODE === '1' && env.SCRANTON_FAKE_SCENARIO)) {
+    const missing = await rolesWithoutModel({ config, env });
+    if (missing.length) {
+      stderr.write(`scranton: no account is signed in, so ${new Intl.ListFormat('en', { type: 'conjunction' }).format(missing.map((id) => ROLE_NAMES[id] ?? id))} ${missing.length === 1 ? 'has' : 'have'} no model.\nSign in, then run again:\n${LOGIN_HINT}\nOr pin a model: scranton agent set-model <id> --provider P --model M\nCheck the setup: scranton doctor\n`);
+      return 1;
+    }
+  }
   const orchestrator = new Orchestrator({
     config,
     threadContext,
     developerContext,
     noPlan: Boolean(values['no-plan']),
     onBreaker: policyOf(values, config),
-    listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii) }),
+    listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii), verbose: !values.quiet, mail: Boolean(values.verbose) }),
     extraEnv: env,
     stdout
   });
   await begin();
-  return execute(orchestrator, request, { stderr, stdout, stdin, quiet: values.quiet, env, acquire, scope });
+  return execute(orchestrator, request, { stderr, stdout, stdin, quiet: rawTextHidden(values), env, acquire, scope });
 }
+
+// Event lines already narrate tools and results; raw model text duplicates them.
+const rawTextHidden = (values) => !values.verbose || Boolean(values.quiet);
 
 async function cmdDemo(values, { stdout, stderr, stdin, env, cwd, begin }) {
   const scenario = values.scenario ?? 'flaky';
@@ -880,12 +974,12 @@ async function cmdDemo(values, { stdout, stderr, stdin, env, cwd, begin }) {
     config,
     noPlan: Boolean(values['no-plan']),
     onBreaker: policyOf(values, config),
-    listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii) }),
+    listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii), verbose: !values.quiet, mail: Boolean(values.verbose) }),
     extraEnv: { ...env, SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: scenario, SCRANTON_FAKE_DELAY_MS: String(delay) },
     stdout
   });
   await begin();
-  return execute(orchestrator, scenario === 'question' ? 'How does the Team orchestrator handle a request?' : 'Build a tiny todo CLI', { stderr, stdout, stdin, quiet: values.quiet, env });
+  return execute(orchestrator, scenario === 'question' ? 'How does the Team orchestrator handle a request?' : 'Build a tiny todo CLI', { stderr, stdout, stdin, quiet: rawTextHidden(values), env });
 }
 
 async function cmdAgent(agentId, task, config, { stdout, stderr, env, begin }) {

@@ -97,15 +97,14 @@ function git(ws, ...args) {
 }
 test('run preflight reports repository presence without inspecting Git status', async (t) => {
   const plain = fixture(t); assert.equal(await plain.run(), 0, plain.io.err);
-  assert.match(plain.io.err, /Workspace is inside a Git repository/);
-  assert.match(plain.io.err, /A restore point is kept for integrated changes; scranton undo/);
+  assert.match(plain.io.err, /Starting from the current files \(Git repository; Git is not touched\); scranton undo restores pre-run files/);
   for (const dirty of [false, true]) {
     const f = fixture(t); git(f.ws, 'init');
     fs.writeFileSync(path.join(f.ws, 'tracked.txt'), 'initial'); git(f.ws, 'add', '.');
     git(f.ws, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '-m', 'fixture');
     if (dirty) { fs.writeFileSync(path.join(f.ws, 'tracked.txt'), 'edited'); fs.writeFileSync(path.join(f.ws, 'untracked.txt'), 'user'); }
     assert.equal(await f.run(), 0, f.io.err);
-    assert.match(f.io.err, /Workspace is inside a Git repository; existing files are the starting point \(Git status is not inspected\)/);
+    assert.match(f.io.err, /Starting from the current files \(Git repository; Git is not touched\)/);
     assert.doesNotMatch(f.io.err, /\d+ uncommitted|\d+ untracked/);
   }
 });
@@ -115,10 +114,10 @@ test('shared runs warn about direct writes; private standalone never promises un
   fs.writeFileSync(config, JSON.stringify({ execution: { isolation: 'shared', maxParallel: 1, sandbox: { mode: 'host' } } }));
   assert.equal(await runCli(['run', 'build', '--no-plan', '--trusted-host', '--config', config, '--workspace', f.ws, '--hive', f.hive], f.io), 0, f.io.err);
   assert.match(f.io.err, /This mode writes directly into the workspace; no restore point is kept/);
-  assert.doesNotMatch(f.io.err, /Undo: scranton|A restore point is kept/);
+  assert.doesNotMatch(f.io.err, /Undo: scranton|scranton undo restores/);
   const a = fixture(t);
   assert.equal(await runCli(['agent', 'dwight', 'build', '--trusted-host', '--workspace', a.ws, '--hive', a.hive], a.io), 0, a.io.err);
-  assert.doesNotMatch(a.io.err, /Undo: scranton|A restore point is kept/);
+  assert.doesNotMatch(a.io.err, /Undo: scranton|scranton undo restores/);
 });
 
 test('summary never promises undo for missing, foreign, undone or unchanged restore points', (t) => {

@@ -31,9 +31,29 @@ async function cli(t, args, env = {}) {
 
 const fakePiEnv = (extra = {}) => ({ SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'happy', SCRANTON_FAKE_DELAY_MS: '0', ...extra });
 
-test('help lists the commands', async () => {
+test('short help shows everyday commands and points to the full reference', async () => {
+  for (const args of [[], ['help'], ['--help']]) {
+    const o = capture();
+    assert.equal(await runCli(args, { stdout: o.stream, stderr: o.stream }), 0);
+    for (const word of ['login', 'doctor', 'demo', 'run', 'undo', 'dreaming', 'dashboard', 'help all']) assert.ok(o.out.text.includes(word), word);
+    assert.doesNotMatch(o.out.text, /app-server|--sandbox-image|--request-file/);
+    assert.ok(o.out.text.split('\n').length < 35);
+  }
+});
+
+test('command help is cut from the full reference', async (t) => {
+  const run = capture();
+  assert.equal(await runCli(['run', '--help'], { stdout: run.stream, stderr: run.stream }), 0);
+  assert.match(run.out.text, /scranton run "<request>"/); assert.match(run.out.text, /--on-breaker/); assert.doesNotMatch(run.out.text, /scranton relay/);
+  const approve = capture();
+  assert.equal(await runCli(['help', 'approve'], { stdout: approve.stream, stderr: approve.stream }), 0);
+  assert.match(approve.out.text, /scranton approve/); assert.match(approve.out.text, /Scope flags:/); assert.doesNotMatch(approve.out.text, /Options:/);
+  assert.equal((await cli(t, ['help', 'nope'])).code, 2);
+});
+
+test('help all lists every command', async () => {
   const o = capture();
-  assert.equal(await runCli(['help'], { stdout: o.stream, stderr: o.stream }), 0);
+  assert.equal(await runCli(['help', 'all'], { stdout: o.stream, stderr: o.stream }), 0);
   assert.match(o.out.text, /audited, isolated agent/);
   assert.doesNotMatch(o.out.text, /Phase 1|no events\/state/);
   for (const word of ['run', 'agent', 'demo', 'dashboard', 'visualize', 'doctor', '--on-breaker', '--no-plan']) assert.ok(o.out.text.includes(word), word);
@@ -164,16 +184,17 @@ test('guarded CLI flushes startup refusal on pre-work exits and begins before ex
   fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, 'startup-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const [args, expected] of [
+  for (const [args, expected, extra = {}] of [
     [['help'], 'scranton-startup-refused'],
     [['run', 'x', '--bogus'], 'scranton-startup-refused'],
     [['run', 'x', '--config', 'missing.json'], 'scranton-startup-refused'],
-    [['run', 'x', '--trusted-host'], 'scranton-startup-begun']
+    [['run', 'x', '--trusted-host'], 'scranton-startup-refused', {}],
+    [['run', 'x', '--trusted-host'], 'scranton-startup-begun', { SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'happy' }]
   ]) {
     const messages = [];
     const child = fork(path.join(ROOT, 'bin/scranton.js'), args, {
       cwd: dir, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-      env: isolationTestEnv({ SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_LEASE: 'startup-test-token' })
+      env: isolationTestEnv({ SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_LEASE: 'startup-test-token', ...extra })
     });
     child.on('message', (message) => messages.push(message));
     await new Promise((resolve, reject) => { child.once('close', resolve); child.once('error', reject); });

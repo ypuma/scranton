@@ -47,7 +47,7 @@ for (const route of ['/api/runs', '/api/projects/default/chats/default/runs']) t
     assert.deepEqual(expected, { tools: ['write', 'edit'], timeoutSeconds: 90 });
     let err = '';
     assert.equal(await runCli(['run', 'Task', '--approve', flags.approve, '--approval-timeout', flags.approvalTimeout, '--hive', path.join(dir, 'cli-hive')], {
-      cwd: dir, env: { SCRANTON_CREDENTIALS_DIR: path.join(dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(dir, 'legacy') },
+      cwd: dir, env: { SCRANTON_CREDENTIALS_DIR: path.join(dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(dir, 'legacy'), SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'happy' },
       stdout: { write() {} }, stderr: { write(s) { err += s; } }
     }), 0, err);
     assert.deepEqual(cliConfig.approvals, expected);

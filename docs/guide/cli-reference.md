@@ -6,7 +6,7 @@ Use the Team CLI, inspect durable workflow streams, and recover interrupted owne
 
 ## Run options
 
-Run `node bin/scranton.js --help` for the authoritative local command list. Examples below use `node bin/scranton.js`; substitute `scranton` if you linked the CLI.
+`node bin/scranton.js help` shows the everyday commands, `help <command>` (for example `help run`) one command with its options, and `help all` the authoritative full list. Examples below use `node bin/scranton.js`; substitute `scranton` if you linked the CLI.
 
 | Option | Meaning |
 | --- | --- |
@@ -23,6 +23,7 @@ Run `node bin/scranton.js --help` for the authoritative local command list. Exam
 | `--milestone-tokens N` | Token budget per milestone since the last human decision (default 500000; `0` disables; server 0–20000000). |
 | `--on-breaker ask\|abort\|skip\|hive` | Terminal decision (`ask`, default; aborts without a TTY), automatic decision, or file-based decision. |
 | `--timeout-min N` | Per-agent time limit (default 20 minutes). |
+| `--verbose`, `--quiet` | `run`/`demo` output level. By default, each tool call, result and milestone is one event line. `--verbose` adds Hive mail lines and each agent's raw answer text. `--quiet` also hides tool lines. `scranton agent` always streams its answer. |
 | `--permissions ask\|auto\|bypass`, `--approve TOOLS`, `--approval-timeout S` | [Access policy and tool approval settings](sandbox-and-approvals.md). |
 | `--gates STAGES`, `--conversation`, `--no-conversation` | [Team gate workflow and conversation mode](team-roles-gates.md). |
 | `--data DIR`, `--project ID`, `--chat ID` | [Registry and thread scope](projects-chats-context.md). |

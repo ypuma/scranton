@@ -6,6 +6,7 @@ import path from 'node:path';
 import { runCli } from '../../src/core/cli.js';
 import { Orchestrator } from '../../src/core/orchestrator.js';
 import { createProjectRegistry } from '../../src/core/projects.js';
+import { quotePathArgument } from '../../src/core/run-summary.js';
 
 function fixture(t) {
   const root = path.resolve('.scratch/multiproject-backend'); fs.mkdirSync(root, { recursive: true });
@@ -20,11 +21,11 @@ function io(dir) {
 test('projects CLI adds/lists/removes and chats lists using the explicit data directory', async (t) => {
   const dir = fixture(t), data = path.join(dir, 'data'), ws = path.join(dir, 'ws');
   let output = io(dir);
-  assert.equal(await runCli(['projects', 'add', 'One', '--data', data, '--workspace', ws, '--create'], output), 0);
+  assert.equal(await runCli(['projects', 'add', 'One', '--data', data, '--workspace', ws, '--create', '--json'], output), 0);
   const p = JSON.parse(output.text).project;
-  output = io(dir); assert.equal(await runCli(['projects', 'list', '--data', data], output), 0); assert.equal(JSON.parse(output.text).projects[0].id, p.id);
+  output = io(dir); assert.equal(await runCli(['projects', 'list', '--data', data, '--json'], output), 0); assert.equal(JSON.parse(output.text).projects[0].id, p.id);
   assert.equal(JSON.parse(output.text).dataDir, data);
-  output = io(dir); assert.equal(await runCli(['chats', p.id, '--data', data], output), 0); assert.deepEqual(JSON.parse(output.text).chats, []);
+  output = io(dir); assert.equal(await runCli(['chats', p.id, '--data', data, '--json'], output), 0); assert.deepEqual(JSON.parse(output.text).chats, []);
   output = io(dir); assert.equal(await runCli(['projects', 'remove', p.id, '--data', data, '--delete-history'], output), 0);
   assert.ok(fs.statSync(ws).isDirectory());
 });
@@ -37,7 +38,7 @@ test('run CLI refuses implicit data before reading workspace settings or the def
     const output = io(dir); output.env.APPDATA = appdata;
     assert.equal(await runCli(['run', 'goal', ...selection], output), 2);
     assert.match(output.text, /--project and --chat require --data or inherited SCRANTON_DATA/);
-    assert.ok(output.text.includes(`scranton run "<request>" --data "${data}" --project ${selection[0] === '--project' ? 'project-id' : '<id>'}`), output.text);
+    assert.ok(output.text.includes(`scranton run "<request>" --data ${quotePathArgument(data)} --project ${selection[0] === '--project' ? 'project-id' : '<id>'}`), output.text);
     if (selection[0] === '--chat') assert.ok(output.text.includes('--chat chat-id'));
     assert.equal(fs.existsSync(data), false);
   }
@@ -56,4 +57,18 @@ test('run CLI selects project/chat and passes bounded context string to orchestr
   assert.equal(r.listChats(p.id).length, 2);
   fs.writeFileSync(context, '{"v":1,"text":42}');
   assert.equal(await runCli(['run', '--thread-context', context, 'goal'], io(dir)), 2);
+});
+
+test('projects and chats print readable text by default and JSON with --json', async (t) => {
+  const dir = fixture(t), data = path.join(dir, 'data'), ws = path.join(dir, 'ws');
+  let output = io(dir);
+  assert.equal(await runCli(['projects', 'list', '--data', data], output), 0);
+  assert.match(output.text, /^No projects yet\. Add one: scranton projects add/);
+  output = io(dir);
+  assert.equal(await runCli(['projects', 'add', 'Readable', '--data', data, '--workspace', ws, '--create'], output), 0);
+  const id = /Project added: (\S+)/.exec(output.text)[1];
+  assert.ok(output.text.includes(`--project ${id}`));
+  output = io(dir); assert.equal(await runCli(['projects', 'list', '--data', data], output), 0);
+  assert.ok(output.text.startsWith(`${id}  Readable  `)); assert.throws(() => JSON.parse(output.text));
+  output = io(dir); assert.equal(await runCli(['chats', id, '--data', data], output), 0); assert.equal(output.text, 'No chats yet.\n');
 });

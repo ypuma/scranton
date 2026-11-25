@@ -7,6 +7,12 @@ export function quotePathArgument(value, platform = process.platform) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+export function formatCost(cost) {
+  const n = Number(cost);
+  if (!Number.isFinite(n)) return 'unknown';
+  return '$' + n.toFixed(n !== 0 && Math.abs(n) < 1 ? 4 : 2);
+}
+
 export function formatCommandScope(hiveDir, scope) {
   return scope ? `--data ${quotePathArgument(scope.dataDir)} --project ${scope.projectId} --chat ${scope.chatId}` : `--hive ${quotePathArgument(hiveDir)}`;
 }
@@ -16,7 +22,7 @@ export function formatRunSummary(orchestrator, result, durationMs, scope) {
   const milestones = state.milestones ?? [];
   const count = (status) => milestones.filter((m) => m.status === status).length;
   const lines = ['', `Outcome: ${result.status}${result.summary ? ` - ${result.summary}` : ''}`,
-    `Milestones: ${count('passed')} passed, ${count('failed')} failed, ${count('skipped')} skipped, ${count('aborted')} aborted, ${count('blocked')} blocked`];
+    `Milestones: ${['passed', 'failed', 'skipped', 'aborted', 'blocked'].filter((s, i) => i === 0 || count(s)).map((s) => `${count(s)} ${s}`).join(', ')}`];
   if (trees?.initial instanceof Map && trees.integrated instanceof Map) {
     const files = [...new Set([...trees.initial.keys(), ...trees.integrated.keys()])].filter((name) => {
       const before = trees.initial.get(name), after = trees.integrated.get(name);
@@ -44,7 +50,7 @@ export function formatRunSummary(orchestrator, result, durationMs, scope) {
     lines.push('Outside writes (not covered by undo):', ...state.outsideWrites.map(item => `  ${item.path} (${item.instanceId})`));
   }
   lines.push(`Duration: ${(durationMs / 1000).toFixed(1)} s`);
-  if (state.usage?.calls > 0) lines.push(`Usage: ${state.usage.input} input + ${state.usage.output} output tokens; recorded cost: ${state.usage.cost}`);
+  if (state.usage?.calls > 0) lines.push(`Usage: ${state.usage.input} input + ${state.usage.output} output tokens; recorded cost: ${formatCost(state.usage.cost)}`);
   else lines.push('Usage / cost: not recorded');
   lines.push(`Log: ${path.join(orchestrator.config.hiveDir, 'events.jsonl')}`);
   return lines.join('\n') + '\n';

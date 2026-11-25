@@ -97,28 +97,28 @@ Open Scranton, register a project folder, and connect your model provider under 
 
 From a Scranton checkout, use **Node.js 24**, npm, and Git. The default OS sandbox must be available before a real run: Windows requires the [native helper](native/sandbox-helper/README.md), macOS uses `sandbox-exec`, and Linux needs usable `bwrap`. See the [source setup guide](docs/guide/getting-started.md) for prerequisites, or use a [desktop package](#install).
 
-```powershell
-npm.cmd ci
+```sh
+npm ci
 node bin/scranton.js login chatgpt
 node bin/scranton.js accounts
 ```
 
-On macOS or Linux, use `npm` instead of `npm.cmd`. Choose a different [sign-in method](docs/guide/providers-and-models.md#sign-in) if you do not use ChatGPT. Team roles use Automatic unless configured. To pin a role model, for example:
+On Windows, use `npm.cmd` instead of `npm`. Choose a different [sign-in method](docs/guide/providers-and-models.md#sign-in) if you do not use ChatGPT. Team roles use Automatic unless configured. To pin a role model, for example:
 
-```powershell
+```sh
 node bin/scranton.js agent set-model dwight --provider openai --model gpt-6.2-sol --hive .scranton-hive
 ```
 
 Replace the workspace path with your own project. Back it up first: verified Team changes are written back as each milestone passes, and real runs use model quota or incur charges.
 
-```powershell
-node bin/scranton.js doctor --workspace "C:\Projects\MyApp" --hive .scranton-hive
-node bin/scranton.js run "Add a small feature with tests" --workspace "C:\Projects\MyApp" --hive .scranton-hive --sandbox scranton
+```sh
+node bin/scranton.js doctor --workspace ~/projects/my-app --hive .scranton-hive
+node bin/scranton.js run "Add a small feature with tests" --workspace ~/projects/my-app --hive .scranton-hive --sandbox scranton
 ```
 
 From a second terminal in the same checkout, open the terminal dashboard or start the read-only web dashboard at `http://127.0.0.1:1725`:
 
-```powershell
+```sh
 node bin/scranton.js dashboard --hive .scranton-hive
 node bin/scranton.js visualize --hive .scranton-hive
 ```

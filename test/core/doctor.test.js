@@ -25,14 +25,16 @@ async function doctor(t, { credentials = {}, agents = {}, sandbox = { available:
 const oauth = { type: 'oauth', access: 'FAKE_ACCESS', refresh: 'FAKE_REFRESH', expires: Date.now() + 3600000 };
 test('doctor reports credential metadata without refreshing or printing secrets', async (t) => {
   const { code, output } = await doctor(t, { credentials: { anthropic: oauth, openai: { type: 'api_key', key: 'FAKE_KEY' } } });
-  assert.equal(code, 0); assert.match(output, /Claude \(Pro\/Max\): signed_in \(oauth\)/); assert.match(output, /ChatGPT: signed_in \(api_key\)/);
+  assert.equal(code, 0); assert.match(output, /Claude \(Pro\/Max\): signed in \(oauth\)/); assert.match(output, /ChatGPT: signed in \(api_key\)/);
+  assert.match(output, /Not signed in: .*Gemini/); assert.doesNotMatch(output, /signed_out/);
   assert.match(output, /Automatic model: anthropic\/claude-opus-5-5/);
 });
 test('doctor reports Automatic unavailable and fails active roles without accounts', async (t) => {
   const { code, output } = await doctor(t);
   assert.equal(code, 1); assert.match(output, /Automatic model: unavailable; sign in to Claude, ChatGPT, Gemini, Google Antigravity or Vertex/);
-  for (const id of ['michael', 'dwight', 'angela']) assert.match(output, new RegExp(id + ': model Automatic \\(unavailable\\)'));
-  assert.doesNotMatch(output, /oscar:|hank:/);
+  for (const id of ['michael', 'dwight', 'angela']) assert.match(output, new RegExp('\\(' + id + '\\): model Automatic \\(unavailable\\)'));
+  assert.doesNotMatch(output, /oscar|hank/);
+  assert.equal(output.match(/scranton login claude/g).length, 1);
 });
 test('doctor uses the runner Automatic priority rather than catalogue ordering', async (t) => {
   const { code, output } = await doctor(t, { credentials: { openai: oauth, google: { type: 'api_key', key: 'FAKE_KEY' } } });
@@ -40,13 +42,15 @@ test('doctor uses the runner Automatic priority rather than catalogue ordering',
 });
 test('doctor verifies explicit models against own catalogue and available accounts', async (t) => {
   const { code, output } = await doctor(t, { credentials: { openai: oauth }, agents: { dwight: { provider: 'openai', model: 'unknown-model' } } });
-  assert.equal(code, 1); assert.match(output, /dwight: model openai\/unknown-model; credentials unavailable or model unknown/);
-  assert.match(output, /michael: model openai\/gpt-6.2-sol/);
+  assert.equal(code, 1); assert.match(output, /Developer \(dwight\): model openai\/unknown-model; credentials unavailable or model unknown/);
+  assert.match(output, /Planner \(michael\): model openai\/gpt-6.2-sol\n/);
 });
 test('search and shell checks are offline and native fallback is explained', async (t) => {
   const { output } = await doctor(t, { credentials: { google: { type: 'api_key', key: 'FAKE_KEY' } } });
   for (const command of ['rg', 'fd']) assert.match(output, new RegExp(command + ' not on PATH; tools use native search fallback'));
-  assert.match(output, /Git Bash:/); assert.match(output, /PowerShell:/); assert.match(output, /Node \d/);
+  assert.match(output, /bash not found on PATH/); assert.doesNotMatch(output, /Git Bash|PowerShell/); assert.match(output, /Node \d/);
+  const windows = await doctor(t, { credentials: { google: { type: 'api_key', key: 'FAKE_KEY' } }, platform: 'win32' });
+  assert.match(windows.output, /Git Bash:/); assert.match(windows.output, /PowerShell:/); assert.doesNotMatch(windows.output, /bash not found/);
 });
 test('missing native helper fails native mode but warns in explicitly trusted host', async (t) => {
   const options = { credentials: { openai: oauth }, sandbox: { available: false, reason: 'missing helper; no automatic fallback' } };
@@ -72,7 +76,7 @@ test('credential inspection failure does not suppress independent workspace diag
   let output = '';
   const code = await runDoctor({ config, env: { PATH: '' }, stdout: { write: (s) => output += s },
     auth: { listModels: async () => { throw Error('FAKE_SECRET'); } }, sandboxAvailable: async () => ({ available: true, backend: 'fake' }) });
-  assert.equal(code, 1); assert.match(output, /michael: model Automatic/); assert.match(output, /dwight: tools/); assert.match(output, /angela: tools/); assert.match(output, /workspace not writable/); assert.match(output, /check the credential store/); assert.doesNotMatch(output, /FAKE_SECRET/);
+  assert.equal(code, 1); assert.match(output, /\(michael\): model Automatic/); assert.match(output, /\(dwight\): model Automatic/); assert.match(output, /\(angela\): model Automatic/); assert.match(output, /workspace not writable/); assert.match(output, /check the credential store/); assert.doesNotMatch(output, /FAKE_SECRET/);
 });
 
 test('Docker doctor checks tool executor readiness without explicit-model rules', async t => {
@@ -80,7 +84,7 @@ test('Docker doctor checks tool executor readiness without explicit-model rules'
   assert.equal(code, 0); assert.match(output, /Docker tool executor ready: scranton-tools:24-r2/);
   assert.match(output, /Only tools run inside Docker/); assert.match(output, /credentials stay on the host/);
   const failed = await doctor(t, { mode: 'docker', credentials: { openai: oauth }, docker: { available: false, reason: 'daemon unreachable' } });
-  assert.equal(failed.code, 1); assert.match(failed.output, /daemon unreachable/); assert.match(failed.output, /angela: tools/);
+  assert.equal(failed.code, 1); assert.match(failed.output, /daemon unreachable/); assert.match(failed.output, /QA Tester \(angela\): model/);
 });
 
 test('doctor reports native Windows bash unavailable even when Git Bash is installed', async t => {

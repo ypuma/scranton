@@ -15,7 +15,8 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(root, 'case-')), hiveDir = path.join(dir, 'hive');
   let out = '', err = '';
   const stdout = { write(s) { out += s; } }, stderr = { write(s) { err += s; } };
-  const env = { SCRANTON_CREDENTIALS_DIR: path.join(dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(dir, 'pi') };
+  // Scripted mode: these tests mock Orchestrator.run, so the signed-in-account preflight does not apply.
+  const env = { SCRANTON_CREDENTIALS_DIR: path.join(dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(dir, 'pi'), SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'happy' };
   const cleanups = [];
   t.after(async () => { for (const cleanup of cleanups) await cleanup(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { dir, hiveDir, env, stdout, stderr, cleanups, out: () => out, err: () => err,

@@ -791,7 +791,7 @@ export class Orchestrator {
       const ask = createTerminalHitl({ stdin: this.stdin, stdout: this.stdout });
       choice = await ask({ title, reason, excerpt: shown, excerptLabel, feedbackTarget, skipLabel }, { signal: this.abortController.signal });
     } else {
-      choice = { decision: 'abort' };
+      choice = { decision: 'abort', unattended: true };
       this.log('warn', 'No terminal attached to ask a human - aborting (use --on-breaker skip to continue past failures)');
     }
     if (choice?.interrupted) this.abort();
@@ -800,7 +800,7 @@ export class Orchestrator {
     const response = { milestoneId, decision: choice.decision };
     if (choice.decision === 'feedback') response.feedback = choice.feedback ?? '';
     this.emit('hitl_response', response);
-    if (choice.decision === 'abort') this.abort('Aborted by the human');
+    if (choice.decision === 'abort') this.abort(choice.unattended ? 'Aborted: a human was needed but no terminal was attached' : 'Aborted by the human');
     if (choice.decision !== 'abort') this.setStatus('michael', 'waiting', 'Overseeing the run');
     return choice;
   }
