@@ -20,7 +20,7 @@ import { dwightMessage, gateBugReport, handoffBody, humanNote, planRequestBody, 
 import { startAgent, agentAppVersion } from './agent/index.js';
 import { fallbackPlan, parsePlan, planToMarkdown } from './plan.js';
 import { clip, excerpt, oneLine } from './util.js';
-import { safePath } from './worktree.js';
+import { safePath, resolveIsolationRoot } from './worktree.js';
 import { canWriteOutside, createAccess } from './access.js';
 import { discoverInstructions } from './instructions.js';
 
@@ -159,7 +159,7 @@ export class Orchestrator {
       this.instructions = discoverInstructions(config.workspace, { enabled: config.agentsMd !== false, snapshot: this.worktrees?.initial, snapshotWarnings: this.worktrees?.instructionWarnings, scratchDir: path.join(this.hive.dir, 'instruction-discovery'), exclude: [this.hive.dir] });
       this.emit('run_started', { instructions: this.instructions.summary, request: this.request, workspace: config.workspace, maxFailedCycles: config.maxFailedCycles, maxStalledCycles: config.maxStalledCycles ?? DEFAULT_MAX_STALLED_CYCLES, milestoneTokenBudget: config.milestoneTokenBudget ?? DEFAULT_MILESTONE_TOKEN_BUDGET, execution: { ...config.execution, workflow: this.workflow }, roles: auditedRoles, prompts: promptAudit(config, this.promptSnapshot) });
       started = true;
-      this.access = createAccess({ permissions: config.permissions ?? 'ask', home: this.home, hiveDir: this.hive.dir, dataDir: config.dataDir ?? config.settingsDir, env: { ...process.env, ...this.extraEnv }, humanTexts: [this.request], emit: (type, fields) => this.emit(type, fields) });
+      this.access = createAccess({ permissions: config.permissions ?? 'ask', home: this.home, hiveDir: this.hive.dir, dataDir: config.dataDir ?? config.settingsDir, env: { ...process.env, ...this.extraEnv }, humanTexts: [this.request], isolationRoot: resolveIsolationRoot({ hiveDir: this.hive.dir }), emit: (type, fields) => this.emit(type, fields) });
       for (const warning of this.instructions.warnings) this.log('warn', warning.message);
       this.#checkAbort();
       for (const w of config.warnings ?? []) this.log('warn', w);
@@ -766,7 +766,7 @@ export class Orchestrator {
 
     let choice;
     if (this.onBreaker === 'abort' || this.onBreaker === 'skip') {
-      choice = { decision: this.onBreaker };
+      choice = { decision: this.onBreaker, policy: true };
       this.log('warn', `--on-breaker ${this.onBreaker}: deciding automatically`);
     } else if (this.onBreaker === 'hive') {
       const file = safePath(this.hive.dir, 'human/request.json');
@@ -797,10 +797,10 @@ export class Orchestrator {
     if (choice?.interrupted) this.abort();
     this.#checkAbort();
     if (!HITL_OPTIONS.includes(choice?.decision)) choice = { decision: 'abort' };
-    const response = { milestoneId, decision: choice.decision };
+    const response = { milestoneId, decision: choice.decision, ...(choice.policy ? { by: 'policy' } : {}) };
     if (choice.decision === 'feedback') response.feedback = choice.feedback ?? '';
     this.emit('hitl_response', response);
-    if (choice.decision === 'abort') this.abort(choice.unattended ? 'Aborted: a human was needed but no terminal was attached' : 'Aborted by the human');
+    if (choice.decision === 'abort') this.abort(choice.unattended ? 'Aborted: a human was needed but no terminal was attached' : choice.policy ? 'Aborted automatically (--on-breaker abort)' : 'Aborted by the human');
     if (choice.decision !== 'abort') this.setStatus('michael', 'waiting', 'Overseeing the run');
     return choice;
   }

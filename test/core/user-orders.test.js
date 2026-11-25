@@ -535,3 +535,23 @@ test('a symlinked .env is skipped and normal credential masks are cached across 
   assert.equal(scan.mock.calls.filter(c => c.arguments[0] === s.outside).length, 1);
   assert.equal((await runTool('ls', { path: link }, s.ctx())).isError, true);
 });
+
+test('requests into Scranton isolation storage are refused at once, while the own checkout inside it stays usable', async t => {
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(base, 'iso-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const iso = path.join(dir, 'iso'), own = path.join(iso, 'run', 'w1'), shadow = path.join(iso, 'run', 'shadow', '.git');
+  for (const p of [own, shadow, path.join(dir, 'home')]) fs.mkdirSync(p, { recursive: true });
+  const events = [];
+  const access = createAccess({ permissions: 'bypass', home: path.join(dir, 'home'), hiveDir: path.join(dir, 'hive'), dataDir: path.join(dir, 'data'), env: {}, isolationRoot: iso, emit: (type, fields) => events.push({ type, ...fields }) });
+  for (const mode of ['read', 'write']) {
+    const request = access.prepare({ path: shadow, mode, reason: 'compare with the previous state' }, { root: own, writable: true, instanceId: 'angela-m1', agent: 'angela' });
+    assert.equal(request.refused, true); assert.equal(request.ask, false, 'no approval wait, even in bypass');
+    const result = await access.decide(request, null);
+    assert.equal(result.isError, true); assert.match(result.content, /private isolation storage/);
+  }
+  assert.equal(events.filter(e => e.type === 'access_decision').every(e => e.decision === 'denied'), true);
+  assert.equal(access.prepare({ path: path.join(own, 'src'), mode: 'read', reason: 'own files' }, { root: own, writable: true, instanceId: 'angela-m1', agent: 'angela' }).already, true);
+  const child = createAccess({ ...access.snapshot(), env: {} });
+  assert.equal(child.prepare({ path: shadow, mode: 'read', reason: 'again' }, { root: own, writable: false, instanceId: 'angela-m1', agent: 'angela' }).refused, true, 'the snapshot carries the isolation root to child agents');
+});

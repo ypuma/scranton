@@ -27,6 +27,14 @@ test('overview lists project files and skips internal, private and linked entrie
   assert.doesNotMatch(text, /sandbox-owned|\.git|node_modules|\.env|linked/);
 });
 
+test('only private checkouts are told that git is unavailable', (t) => {
+  const shared = workspace(t); shared.put('a.js');
+  assert.doesNotMatch(workspaceOverview(shared.dir), /Git is not available/);
+  const isolated = workspace(t); isolated.put('a.js'); isolated.put('.scranton-sandbox-owned');
+  assert.match(workspaceOverview(isolated.dir), /Git is not available in this private checkout/);
+  assert.doesNotMatch(workspaceOverview(isolated.dir), /^- \.scranton-sandbox-owned$/m);
+});
+
 test('overview is bounded and says when it is cut', (t) => {
   const w = workspace(t);
   for (let i = 0; i < 230; i++) w.put(`f${String(i).padStart(3, '0')}.txt`);

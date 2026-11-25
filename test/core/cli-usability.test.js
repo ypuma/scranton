@@ -291,10 +291,11 @@ test('successful recovery removes the stale human request but a refused live rec
 
 test('fix2: fresh dead PID and foreign-host owners never auto-recover', async (t) => {
   const os = await import('node:os');
+  // One mock per test: a second mock.method on the same method restores to the first mock and leaks it.
+  successful(t);
   for (const [age, host] of [[0, os.hostname()], [120000, 'another-host']]) {
     const f = fixture(t), lease = orphan(f, await deadPid(), { at: new Date(Date.now() - age).toISOString() });
     const file = path.join(f.hive, 'control/owner.json'); fs.writeFileSync(file, JSON.stringify({ ...lease, host }));
-    successful(t);
     assert.equal(await runCli(['run', 'next', ...f.args], f.io), 1, f.io.err);
     assert.equal(readRunLease(f.hive).token, lease.token);
     assert.match(f.io.err, /process not found here/); assert.match(f.io.err, /heartbeat \d+ seconds old/);
@@ -348,4 +349,12 @@ test('fix3 item7: corrupt or empty ownership directs manual recovery in one line
     assert.equal(f.io.err, 'scranton: The owner record is unreadable; follow the manual procedure in docs/CONTROL.md, section 6 (Unreadable owner record).\n');
     assert.equal(f.io.out, ''); assert.equal(fs.readFileSync(file, 'utf8'), text);
   }
+});
+
+test('an --on-breaker abort is reported as automatic, not as a human decision', async (t) => {
+  const f = fixture(t); f.io.env.SCRANTON_FAKE_SCENARIO = 'breaker';
+  assert.equal(await runCli(['run', 'Build a tiny todo CLI', '--max-cycles', '1', '--on-breaker', 'abort', ...f.args], f.io), 1, f.io.err);
+  assert.match(f.io.err, /Outcome: aborted - Aborted automatically \(--on-breaker abort\)/);
+  assert.match(f.io.out, /Decided automatically: abort/);
+  assert.doesNotMatch(f.io.out + f.io.err, /Human decided|Aborted by the human/);
 });

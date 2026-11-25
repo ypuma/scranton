@@ -71,7 +71,11 @@ export function orderedPath(file, texts, home = os.homedir()) {
   return null;
 }
 
-export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir, dataDir, env = process.env, emit = () => {}, humanTexts = [], events = [], protectedRoots: suppliedRoots } = {}) {
+export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir, dataDir, env = process.env, emit = () => {}, humanTexts = [], events = [], protectedRoots: suppliedRoots, isolationRoot: suppliedIsolation = null } = {}) {
+  // Private checkouts live inside the isolation root, so it cannot be a masked protected root; requests into
+  // it (outside the agent's own checkout) are refused at once instead of waiting for an approval nobody can give.
+  let isolationRoot = typeof suppliedIsolation === 'string' && path.isAbsolute(suppliedIsolation) ? path.resolve(suppliedIsolation) : null;
+  if (isolationRoot) { try { isolationRoot = fs.realpathSync.native(isolationRoot); } catch { /* Not created yet; keep the lexical path. */ } }
   if (!['ask', 'auto', 'bypass'].includes(permissions)) throw Error('permissions must be ask, auto or bypass');
   const rootsFor = (values, category) => [...new Set(values.filter(Boolean).flatMap(configuredPaths))].map(p => ({ path: p, category }));
   const protectedRoots = suppliedRoots ?? [
@@ -97,7 +101,7 @@ export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir
   for (const e of events) observe(e.type, e);
   return {
     permissions, home, protectedRoots, observe,
-    snapshot: () => ({ permissions, home, protectedRoots: structuredClone(protectedRoots), humanTexts: [...texts] }),
+    snapshot: () => ({ permissions, home, protectedRoots: structuredClone(protectedRoots), humanTexts: [...texts], isolationRoot }),
     roots: () => structuredClone(grants.map(({ ready, ...grant }) => grant)),
     prepare(args, { root, writable, instanceId, agent }) {
       const file = accessPath(args.path, home);
@@ -107,13 +111,14 @@ export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir
       if (category !== (already ? null : protectedPath(file, protectedRoots))) throw Error('Use the direct path instead of a protected path alias');
       const request = { instanceId, agent, path: file, mode: args.mode, reason: args.reason, protected: category };
       const quote = category ? null : orderedPath(file, texts, home);
-      const refused = args.mode === 'write' && (!writable || insideStateRoot(file, protectedRoots, lexical));
+      const internal = Boolean(isolationRoot) && !already && (containsPath(isolationRoot, file) || containsPath(isolationRoot, lexical));
+      const refused = internal || args.mode === 'write' && (!writable || insideStateRoot(file, protectedRoots, lexical));
       let realHome;
       try { realHome = accessPath(home, home); } catch { /* Use the lexical home if inaccessible. */ }
       const broad = isBroad(file, home, realHome);
       if (!already || refused) emit('access_request', request);
       const automatic = !category && !broad && (permissions === 'bypass' || args.mode === 'read' && (permissions === 'auto' || quote !== null));
-      return { ...request, quote, refused, already, ask: !refused && !already && !automatic,
+      return { ...request, quote, refused, internal, already, ask: !refused && !already && !automatic,
         by: quote !== null && args.mode === 'read' ? 'order' : 'mode' };
     },
     async decide(request, reply) {
@@ -126,7 +131,7 @@ export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir
       const masks = granted ? await register(decision, request.protected) : null;
       emit('access_decision', decision);
       const shellWarning = masks === null ? '; not added to macOS/Linux shell permissions because the shell exclusions could not be verified' : '';
-      return { content: granted ? `Granted ${mode} access to ${request.path}${mode === 'write' ? '; outside writes are not covered by undo' : ''}${shellWarning}` : request.refused ? 'Access refused: read-only role or scranton-state write' : 'Access denied by the human', isError: !granted, details: decision };
+      return { content: granted ? `Granted ${mode} access to ${request.path}${mode === 'write' ? '; outside writes are not covered by undo' : ''}${shellWarning}` : request.internal ? "Access refused: this is Scranton's private isolation storage (snapshots and history), not project data. Use your own checkout and the changed files listed in your message." : request.refused ? 'Access refused: read-only role or scranton-state write' : 'Access denied by the human', isError: !granted, details: decision };
     },
   };
 }

@@ -29,7 +29,10 @@ export function workspaceOverview(root) {
   };
   walk(root, '', 0);
   const shown = files.slice(0, MAX_LISTED);
-  const intro = 'Your working directory is the project root. Tool paths are relative to it; there is no /workspace prefix.';
+  // Private checkouts carry the sandbox marker; their .git points into isolation storage the sandbox hides.
+  const isolated = fs.existsSync(path.join(root, '.scranton-sandbox-owned'));
+  const intro = 'Your working directory is the project root. Tool paths are relative to it; there is no /workspace prefix.' +
+    (isolated ? '\nGit is not available in this private checkout: Scranton tracks the changes itself, and gates receive the changed files in their message. Do not run git commands or request access to Scranton storage.' : '');
   if (!files.length) return `${intro}\nIt contains no project files yet.`;
   const more = files.length > shown.length ? `\n- ... and ${files.length - shown.length} more` : '';
   const note = complete ? '' : ' (partial listing)';

@@ -32,7 +32,7 @@ Every event: `{ "v": 1, "seq": <int, starts at 1, strictly increasing within a r
 | progress_check | milestoneId: string, cycle: number, verdict: "progress" \| "stalled", source: "rule" \| "michael", rule: "no_change" \| "repeat" \| null, reason: string (<=300 chars), changed: boolean \| null (unknown), stalledCycles: number, maxStalledCycles: number, tokens: number, tokenBudget: number |
 | circuit_breaker | milestoneId: string, state: "tripped" \| "reset", failedCycles: number, maxFailedCycles: number; when tripped also cause: "stalled" \| "budget" \| "limit", stalledCycles: number, maxStalledCycles: number, tokens: number, tokenBudget: number |
 | hitl_request | milestoneId: string \| null, reason: string, options: string[] |
-| hitl_response | milestoneId: string \| null, decision: "feedback" \| "retry" \| "skip" \| "abort", feedback?: string |
+| hitl_response | milestoneId: string \| null, decision: "feedback" \| "retry" \| "skip" \| "abort", feedback?: string, by?: "policy" (additive: set when `--on-breaker abort\|skip` decided without a human) |
 | milestone_finished | milestoneId: string, status: "passed" \| "skipped" \| "failed" \| "aborted" |
 | run_finished | status: "success" \| "partial" \| "aborted" \| "failed", summary: string |
 | log | level: "info" \| "warn" \| "error", message: string |
