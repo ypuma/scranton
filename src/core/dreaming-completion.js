@@ -4,6 +4,7 @@ import childProcess from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { killTree, helperEnv } from './process-tree.js';
 import { credentialsDirectory } from './credentials/store.js';
+import { REFLECTION_SIZE } from './dreaming/reflection.js';
 
 const helper = fileURLToPath(new URL('../../tools/dreaming-complete.js', import.meta.url));
 const invalid = () => new Error('Invalid dreaming completion request');
@@ -17,7 +18,7 @@ export function validateDreamingRequest({ model, system, user, maxOutputTokens =
   }
   if (!model || typeof model !== 'object' || Array.isArray(model) || Object.keys(model).some((k) => !['provider', 'model'].includes(k)) ||
       ['provider', 'model'].some((k) => typeof model[k] !== 'string' || !model[k] || model[k].length > 256 || /[\s\x00-\x1f\x7f]/.test(model[k])) ||
-      typeof system !== 'string' || typeof user !== 'string' || !user.trim() || system.length + user.length > 12000 ||
+      typeof system !== 'string' || typeof user !== 'string' || !user.trim() || system.length + user.length > REFLECTION_SIZE.inputChars ||
       !Number.isInteger(maxOutputTokens) || maxOutputTokens < 256 || maxOutputTokens > 4096 ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) throw invalid();
   return { model: { ...model }, system, user, maxOutputTokens, timeoutMs };
@@ -25,7 +26,7 @@ export function validateDreamingRequest({ model, system, user, maxOutputTokens =
 
 export function validateDreamingResult(result, maxOutputTokens) {
   if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).some((k) => !['text', 'usage'].includes(k)) ||
-      typeof result.text !== 'string' || !result.text.trim() || result.text.length > 4096) throw failed();
+      typeof result.text !== 'string' || !result.text.trim() || result.text.length > REFLECTION_SIZE.outputChars) throw failed();
   const usage = result.usage;
   if (usage !== null && (!usage || typeof usage !== 'object' || Array.isArray(usage) ||
       Object.keys(usage).some((k) => !['inputTokens', 'outputTokens', 'costUsd'].includes(k)) ||

@@ -1,3 +1,4 @@
+import { responsesRequest } from '../../../src/core/llm/openai-responses.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLLM } from '../../../src/core/llm/index.js';
@@ -98,7 +99,7 @@ for (const mode of ['direct', 'chatgpt']) test(`OpenAI subscription ${mode} shap
   await llm.complete(m, { ...context, messages: [...context.messages, first, { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: 'result' }] }, { temperature: 0.7, maxTokens: 4000 });
   const r = local.requests[1];
   assert.equal(r.url, mode === 'direct' ? '/responses' : '/codex/responses'); assert.equal(r.headers.authorization, 'Bearer fake-oauth');
-  assert.equal(r.body.max_output_tokens, undefined); assert.equal(r.body.temperature, undefined);
+  assert.equal(r.body.max_output_tokens, mode === 'direct' ? 4000 : undefined); assert.equal(r.body.temperature, undefined);
   assert.ok(r.body.input.some(item => item.encrypted_content === 'sig'));
   assert.ok(r.body.input.some(item => item.type === 'function_call_output' && item.call_id === 'call-1'));
   if (mode === 'chatgpt') { assert.equal(r.headers['chatgpt-account-id'], 'account-1'); assert.equal(r.headers['openai-beta'], 'responses=experimental'); assert.equal(r.headers.originator, 'scranton'); assert.equal(r.body.instructions, context.systemPrompt); }
@@ -130,4 +131,13 @@ test('missing auth and unsupported APIs fail without network; explicit auth bypa
   assert.equal((await llm.complete(m, context)).error.code, 'AUTH_REQUIRED'); assert.equal(fetched, false);
   assert.equal((await llm.complete({ ...m, api: 'invalid' }, context)).stopReason, 'error'); assert.equal(fetched, false);
   assert.equal((await llm.complete(m, context, { auth: { type: 'api_key', key: 'fake' } })).error.transient, true); assert.equal(fetched, true);
+});
+
+test('OpenAI Responses keeps the output cap for direct OAuth and omits it only for the ChatGPT backend', () => {
+  const model = { id: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', reasoning: true, maxTokens: 128000 };
+  const context = { systemPrompt: 's', messages: [{ role: 'user', content: 'hi' }] };
+  const direct = responsesRequest(model, context, { maxTokens: 2048 }, { type: 'oauth', access: 'x', mode: 'direct' });
+  assert.equal(direct.url, 'https://api.openai.com/v1/responses'); assert.equal(direct.body.max_output_tokens, 2048);
+  const chatgpt = responsesRequest(model, context, { maxTokens: 2048 }, { type: 'oauth', access: 'x', mode: 'chatgpt', accountId: 'acct' });
+  assert.equal(chatgpt.url, 'https://chatgpt.com/backend-api/codex/responses'); assert.equal(chatgpt.body.max_output_tokens, undefined);
 });

@@ -17,10 +17,9 @@ export function responsesRequest(model, context, options, auth) {
   }
   const body = { model: model.id, input, stream: true, store: false };
   if (context.tools?.length) body.tools = context.tools.map(t => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters, strict: false }));
-  if (auth.type !== 'oauth') {
-    body.max_output_tokens = Math.max(16, options.maxTokens ?? model.maxTokens);
-    if (options.temperature !== undefined) body.temperature = options.temperature;
-  }
+  // Only the ChatGPT backend rejects an output cap (verified: direct OAuth accepts it); subscription tokens never send temperature.
+  if (!legacy) body.max_output_tokens = Math.max(16, options.maxTokens ?? model.maxTokens);
+  if (auth.type !== 'oauth' && options.temperature !== undefined) body.temperature = options.temperature;
   if (model.reasoning) {
     const level = options.reasoning ?? 'off';
     const effort = model.thinkingLevelMap?.[level] ?? (level === 'off' ? 'none' : level === 'max' ? 'xhigh' : level);

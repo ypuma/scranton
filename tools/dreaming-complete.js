@@ -4,6 +4,7 @@ import { createCompletionClient, completionUsage, completionError } from './comp
 export { validateCompletionPayload as validateDreamingPayload } from './completion-client.js';
 import { pathToFileURL } from 'node:url';
 import { validateDreamingRequest, validateDreamingResult } from '../src/core/dreaming-completion.js';
+import { REFLECTION_SIZE } from '../src/core/dreaming/reflection.js';
 
 export async function runDreamingCompletion(input, { env = process.env, clientFactory = createCompletionClient } = {}) {
   const controller = new AbortController();
@@ -28,7 +29,7 @@ export async function runDreamingCompletion(input, { env = process.env, clientFa
       if (!message || message.role !== 'assistant' || !Array.isArray(message.content) ||
           message.content.some((block) => !block || !['text', 'thinking'].includes(block.type) ||
             (block.type === 'text' ? typeof block.text !== 'string' : typeof block.thinking !== 'string')) ||
-          message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n').length > 4096) throw Error();
+          message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n').length > REFLECTION_SIZE.outputChars) throw Error();
       if (event.type === 'done') {
         if (event.reason !== 'stop' || message.stopReason !== 'stop') throw Error();
         final = message;

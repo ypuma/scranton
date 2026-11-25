@@ -1,4 +1,5 @@
 import './isolation-test-root.js';
+import { REFLECTION_SIZE } from '../../src/core/dreaming/reflection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -15,7 +16,7 @@ const request = { model: 'offline/model/with-slash', system: 'System only', user
 test('request has hard bounds and exact identity, never a default model', () => {
   assert.deepEqual(validateDreamingRequest(request).model, { provider: 'offline', model: 'model/with-slash' });
   assert.equal(validateDreamingRequest(request).maxOutputTokens, 2048);
-  for (const patch of [{ model: '' }, { model: 'model' }, { model: 'bad name/id' }, { user: '' }, { system: 'x'.repeat(12000) },
+  for (const patch of [{ model: '' }, { model: 'model' }, { model: 'bad name/id' }, { user: '' }, { system: 'x'.repeat(REFLECTION_SIZE.inputChars) },
     { maxOutputTokens: 255 }, { maxOutputTokens: 4097 }, { maxOutputTokens: 256.1 }, { timeoutMs: 60001 }, { timeoutMs: 0 }]) {
     assert.throws(() => validateDreamingRequest({ ...request, ...patch }), /Invalid dreaming completion request/);
   }
@@ -31,13 +32,22 @@ test('one fresh own LLM request has no tools and includes cache usage without es
   assert.deepEqual(llm.calls[0].context, { systemPrompt: request.system, messages: [{ role: 'user', content: request.user }], tools: [] });
   assert.equal(closed, true);
 });
-for (const turn of [{ toolCalls: [{ name: 'bash', arguments: {} }] }, { text: 'partial', stopReason: 'length' }, { text: 'x'.repeat(4097) }, { text: 'error', error: { status: 503 } }, { text: 'tokens', usage: { input: 1, output: 2049 } }]) test('Dreaming fails closed on ' + JSON.stringify(turn).slice(0, 100), async () => {
+for (const turn of [{ toolCalls: [{ name: 'bash', arguments: {} }] }, { text: 'partial', stopReason: 'length' }, { text: 'x'.repeat(REFLECTION_SIZE.outputChars + 1) }, { text: 'error', error: { status: 503 } }, { text: 'tokens', usage: { input: 1, output: 2049 } }]) test('Dreaming fails closed on ' + JSON.stringify(turn).slice(0, 100), async () => {
   await assert.rejects(runDreamingCompletion(request, { clientFactory: async () => ({ model: {}, llm: createScriptedProvider([turn]), close() {} }) }));
 });
 test('payload validation refuses tools and missing or overridden caps', () => {
   for (const [api, payload] of [['openai-responses', {}], ['openai-completions', { max_tokens: 9999 }], ['anthropic-messages', { max_tokens: 256, tools: [{}] }], ['google-generative', { generationConfig: { maxOutputTokens: 256 }, tools: [{}] }]]) assert.throws(() => validateDreamingPayload(api, payload, 256));
   for (const [api, payload] of [['openai-responses', { max_output_tokens: 256 }], ['anthropic-messages', { max_tokens: 256 }], ['google-generative', { generationConfig: { maxOutputTokens: 256 } }], ['google-antigravity', { request: { generationConfig: { maxOutputTokens: 256 } } }]]) validateDreamingPayload(api, payload, 256);
 });
+test('ChatGPT subscription backend may omit the server cap, but never adds tools; other endpoints still need it', () => {
+  const codex = 'https://chatgpt.com/backend-api/codex/responses';
+  validateDreamingPayload('openai-responses', { model: 'gpt-6-luna', tool_choice: 'auto' }, 256, codex);
+  assert.throws(() => validateDreamingPayload('openai-responses', { tools: [{}] }, 256, codex));
+  assert.throws(() => validateDreamingPayload('openai-responses', { max_output_tokens: 9999 }, 256, codex));
+  assert.throws(() => validateDreamingPayload('openai-responses', {}, 256, 'https://api.openai.com/v1/responses'));
+  assert.throws(() => validateDreamingPayload('openai-responses', {}, 256, 'https://evil.example/backend-api/codex/responses'), 'only the real ChatGPT backend is exempt');
+});
+
 test('own credentials and LLM send the bounded tool-less payload to loopback', async (t) => {
   const f = await bridgeFixture(t);
   const result = await runDreamingCompletion({ ...request, model: 'offline/test', maxOutputTokens: 256 }, { clientFactory: (ref, cap) => createCompletionClient(ref, cap, { credentialsFactory: () => createCredentials({ env: f.env }) }) });
@@ -53,7 +63,7 @@ for (const helper of ['tools/dreaming-complete.js']) test(helper + ' stdin/stdou
   assert.deepEqual(large, { code: 1, stdout: '', stderr: '' });
 });
 test('wire result rejects additional/tool keys, invalid usage and overlong text', () => {
-  for (const result of [{ text: '', usage: null }, { text: 'x'.repeat(4097), usage: null }, { text: 'x', usage: null, tools: [] },
+  for (const result of [{ text: '', usage: null }, { text: 'x'.repeat(REFLECTION_SIZE.outputChars + 1), usage: null }, { text: 'x', usage: null, tools: [] },
     { text: 'x' }, { text: 'x', usage: { inputTokens: 1, outputTokens: 2049 } },
     { text: 'x', usage: { inputTokens: 1, outputTokens: 1, costUsd: -1 } }]) assert.throws(() => validateDreamingResult(result, 2048));
 });

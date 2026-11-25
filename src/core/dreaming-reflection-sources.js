@@ -1,11 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { redact, boundedRedact } from './dreaming/reflection.js';
+import { redact, boundedRedact, REFLECTION_SIZE } from './dreaming/reflection.js';
 
 const hash = (v) => createHash('sha256').update(v).digest('hex');
 const id = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
+// Short parts keep their full text; what they leave unused goes to longer parts (water-filling).
+function share(lengths, budget = REFLECTION_SIZE.runChars, cap = REFLECTION_SIZE.partChars) {
+  const out = lengths.map(() => 0);
+  let open = lengths.map((n, i) => i).filter((i) => lengths[i] > 0), left = budget;
+  while (open.length) {
+    const fair = Math.floor(left / open.length);
+    const fits = open.filter((i) => Math.min(lengths[i], cap) <= fair);
+    if (!fits.length) { for (const i of open) out[i] = Math.min(fair, cap); break; }
+    for (const i of fits) { out[i] = Math.min(lengths[i], cap); left -= out[i]; }
+    open = open.filter((i) => !fits.includes(i));
+  }
+  return out;
+}
 const unavailable = 'Some reflection sources were missing, unsafe, malformed or over limit; they were excluded.';
 const fail = () => { throw Error('Unavailable reflection source'); };
 
@@ -82,8 +95,12 @@ export function createDreamingReflectionSources({ dataDir, projectId, env = proc
       parts.push({ role: 'user', text: start.request, at: start.ts });
       const reply = r.rows.findLast((e) => e.type === 'run_reply' && !e.truncated);
       if (reply) parts.push({ role: 'assistant', text: reply.text, at: reply.ts });
-      parts.push({ role: 'outcome', text: `Recorded Team terminal status: ${end.status}.`, at: end.ts });
-      for (const e of r.rows.filter((e) => e.type === 'agent_finished' && Number.isInteger(e.exitCode)).slice(-3)) parts.push({ role: 'outcome', text: `Recorded agent process exit code: ${e.exitCode}. This alone does not prove task correctness.`, at: e.ts });
+      // Gate verdicts are model-written claims (assistant role), not recorded outcomes; the last failure carries the lesson.
+      const verdicts = r.rows.filter((e) => e.type === 'cycle_result' && typeof e.reason === 'string' && e.reason.trim() && typeof e.milestoneId === 'string' && Number.isInteger(e.cycle));
+      for (const e of [...new Set([verdicts.findLast((v) => v.result === 'failed'), verdicts.at(-1)])].filter(Boolean).sort((x, y) => x.seq - y.seq))
+        parts.push({ role: 'assistant', text: `Gate report for ${e.milestoneId} cycle ${e.cycle}: ${e.reason}`, at: e.ts });
+      const exits = r.rows.filter((e) => e.type === 'agent_finished' && Number.isInteger(e.exitCode)).slice(-3).map((e) => e.exitCode);
+      parts.push({ role: 'outcome', text: `Recorded Team terminal status: ${end.status}.${exits.length ? ` Last agent exit codes: ${exits.join(', ')} (exit codes alone do not prove correctness).` : ''}`, at: end.ts });
       // The canonical archive locator also names the still-live original journal.
       const source = { ...r.source, path: `${hive}/runs/${start.runId}/events.jsonl` };
       runs.push({ key: `team:${start.runId}:${hive}`, at: end.ts, parts, sources: [source] });
@@ -118,10 +135,10 @@ export function createDreamingReflectionSources({ dataDir, projectId, env = proc
     const signals = [];
     const selected = [...new Map(runs.map((r) => [r.key, r])).values()].filter((r) => Number.isFinite(Date.parse(r.at))).sort((a, b) => b.at.localeCompare(a.at) || a.key.localeCompare(b.key)).slice(0, 4);
     for (const run of selected) {
-      let remaining = 1000;
-      const parts = run.parts.slice(0, 8), cap = Math.min(400, Math.floor(1000 / Math.max(1, parts.length)));
+      const parts = run.parts.slice(0, 8), cleaned = parts.map((part) => clean(part.text)), allowance = share(cleaned.map((t) => t.length));
+      let remaining = REFLECTION_SIZE.runChars;
       for (const [i, part] of parts.entries()) {
-        const text = boundedRedact(clean(part.text), Math.min(cap, remaining));
+        const text = boundedRedact(cleaned[i], Math.min(allowance[i], remaining));
         if (!text || !Number.isFinite(Date.parse(part.at))) continue;
         remaining -= text.length;
         const sources = part.sources ?? run.sources;

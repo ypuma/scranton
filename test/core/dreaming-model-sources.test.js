@@ -1,3 +1,4 @@
+import { REFLECTION_SIZE } from '../../src/core/dreaming/reflection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,7 +14,7 @@ test('reflection collects real Team corrections separately from assistant claims
   assert.deepEqual(f.source.collectReflection(), input);
   assert.equal(input.signals[0].role, 'user'); assert.match(input.signals[0].text, /^Correction:/);
   assert.ok(input.signals.some((s) => s.role === 'assistant' && s.text.includes('believe')));
-  assert.ok(input.signals.some((s) => s.role === 'outcome' && s.text.includes('does not prove task correctness')));
+  assert.ok(input.signals.some((s) => s.role === 'outcome' && s.text.includes('exit codes alone do not prove correctness')));
   for (const s of input.signals) {
     assert.match(s.runId, /^[a-f0-9]{64}$/); assert.equal(s.sources[0].sha256, hash(fs.readFileSync(file)));
     assert.equal(path.isAbsolute(s.sources[0].path), false);
@@ -48,7 +49,7 @@ test('four most recent completed runs and eight signals per run stay within the 
   for (let i = 0; i < 6; i++) f.team('r' + i, Array.from({ length: 50 }, () => ({ type: 'hitl_response', decision: 'feedback', feedback: 'x'.repeat(400) })), `2026-11-${10 + i}T12:00:00.000Z`);
   const input = f.source.collectReflection(), groups = new Map();
   for (const s of input.signals) groups.set(s.runId, (groups.get(s.runId) ?? 0) + s.text.length);
-  assert.equal(groups.size, 4); assert.ok(input.signals.length <= 32); assert.ok([...groups.values()].every((n) => n <= 1000));
+  assert.equal(groups.size, 4); assert.ok(input.signals.length <= 32); assert.ok([...groups.values()].every((n) => n <= REFLECTION_SIZE.runChars));
   assert.ok(input.signals.every((s) => Date.parse(s.at) >= Date.parse('2026-11-12')));
   assert.ok(input.signals.some((s) => s.role === 'assistant')); assert.ok(input.signals.some((s) => s.role === 'outcome'));
 });
@@ -112,6 +113,40 @@ test('historical references are fully redacted before per-run excerpt budgeting'
     for (const source of s.sources) assert.equal(source.sha256, hash(fs.readFileSync(path.join(f.dataDir, source.path))));
   }
   assert.equal(groups.size, 4);
-  assert.ok([...groups.values()].every((n) => n <= 1000));
+  assert.ok([...groups.values()].every((n) => n <= REFLECTION_SIZE.runChars));
   assert.deepEqual(collectInput(supplied, () => true).signals, supplied.signals);
+});
+
+test('a realistic run keeps the full request and correction and most of the reply; exit codes share one outcome line', (t) => {
+  const f = fixture(t);
+  const request = 'Add CSV export to the reports page. ' + 'Keep German number formats and write tests. '.repeat(6);
+  const feedback = 'Correction: never change the public API names; the mobile app depends on them. ' + 'Add aliases only. '.repeat(8);
+  const reply = 'Done. ' + 'Added exportCsv() in the reports module; tests cover separators and umlauts. '.repeat(28);
+  const file = f.events(path.join(f.chat.hiveDir, 'runs', 'csv', 'events.jsonl'), [
+    { type: 'run_started', request }, { type: 'hitl_response', decision: 'feedback', feedback }, { type: 'run_reply', text: reply },
+    ...Array.from({ length: 5 }, () => ({ type: 'agent_finished', agent: 'dwight', exitCode: 0 })), { type: 'run_finished', status: 'success' }], 'csv');
+  assert.ok(fs.existsSync(file));
+  const { signals } = f.source.collectReflection();
+  const text = (role, start) => signals.find((s) => s.role === role && s.text.startsWith(start))?.text;
+  assert.equal(text('user', 'Add CSV'), request.trim());
+  assert.equal(text('user', 'Correction:'), feedback.trim());
+  assert.ok(text('assistant', 'Done.').length >= 1400, 'reply is no longer cut to an even 1/8 share');
+  const outcomes = signals.filter((s) => s.role === 'outcome');
+  assert.equal(outcomes.length, 1); assert.match(outcomes[0].text, /success\. Last agent exit codes: 0, 0, 0/);
+  assert.ok(signals.reduce((n, s) => n + s.text.length, 0) <= REFLECTION_SIZE.runChars);
+});
+
+test('gate verdicts reach reflection as assistant claims: the last failure and the final verdict only', (t) => {
+  const f = fixture(t);
+  f.events(path.join(f.chat.hiveDir, 'runs', 'gates', 'events.jsonl'), [
+    { type: 'run_started', request: 'Add CSV export.' },
+    { type: 'cycle_result', milestoneId: 'm1', cycle: 1, result: 'failed', failedCycles: 1, reason: 'The QA Tester reported [TEST_FAILED]: umlauts break the CSV encoding.' },
+    { type: 'cycle_result', milestoneId: 'm1', cycle: 2, result: 'failed', failedCycles: 2, reason: 'The QA Tester reported [TEST_FAILED]: separator is a comma, expected semicolon.' },
+    { type: 'cycle_result', milestoneId: 'm1', cycle: 3, result: 'passed', failedCycles: 0, reason: 'PASS: semicolon separator and UTF-8 BOM verified.' },
+    { type: 'run_finished', status: 'success' }], 'gates');
+  const gates = f.source.collectReflection().signals.filter((s) => s.text.startsWith('Gate report'));
+  assert.deepEqual(gates.map((s) => [s.role, s.text]), [
+    ['assistant', 'Gate report for m1 cycle 2: The QA Tester reported [TEST_FAILED]: separator is a comma, expected semicolon.'],
+    ['assistant', 'Gate report for m1 cycle 3: PASS: semicolon separator and UTF-8 BOM verified.']]);
+  assert.ok(f.source.collectReflection().signals.every((s) => s.role !== 'outcome' || !s.text.includes('Gate report')));
 });

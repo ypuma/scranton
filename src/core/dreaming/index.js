@@ -1,5 +1,5 @@
 import { createStorage, fail, digest, HASH } from './storage.js';
-import { emptyReflection, validateReflection, validateNotes, validateProposal, collectInput, reduceOutput, normalizeOutput, applyOperations, baseDigest, systemPrompt, modelInput } from './reflection.js';
+import { emptyReflection, validateReflection, validateNotes, validateProposal, collectInput, REFLECTION_SIZE, reduceOutputReport, normalizeOutput, applyOperations, baseDigest, systemPrompt, modelInput } from './reflection.js';
 import { randomUUID } from 'node:crypto';
 import { ADAPTER_LIMITATIONS, LIMITS, freezeEpisodes, consolidate, replay } from './consolidate.js';
 
@@ -51,6 +51,8 @@ function safeLimitations(list) {
   if (unknown) texts.push(`Adapter reports ${unknown} additional coverage limitation(s).`);
   return texts;
 }
+
+const retryMarker = (fingerprint) => digest(`retry:${fingerprint}`);
 
 export function createDreaming({ dataDir, projectId, collect, collectReflection, completeReflection, isBusy = () => false, now = () => Date.now() } = {}) {
   if (typeof collect !== 'function' || typeof isBusy !== 'function' || typeof now !== 'function') fail(400, 'Invalid dreaming adapter');
@@ -139,7 +141,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
     const record = load();
     for (const m of [...derive(record.current).memory, ...(record.reflection?.memory ?? []).filter((m) => m.evidence.every((e) => verify({ path: e.path, sha256: e.sha256 }))).map((m) => ({ ...m, sources: m.evidence }))]) {
       const entry = { id: m.id, text: m.text.slice(0, 400), sources: m.sources.slice(0, 3).map((s) => s.path) };
-      if (entries.length < 16 && JSON.stringify([...entries, entry]).length <= 2000) entries.push(entry);
+      if (entries.length < 16 && JSON.stringify([...entries, entry]).length <= REFLECTION_SIZE.memoryChars) entries.push(entry);
     }
     return entries;
   }
@@ -196,6 +198,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       if (record.reflection?.proposal) fail(409, 'Review the pending proposal first');
       const input = reflectionInput(), reflection = record.reflection ?? emptyReflection();
       if (reflection.fingerprints.includes(input.fingerprint)) fail(409, 'Reflection input already attempted');
+      // A first failed/cancelled attempt leaves only a marker, which permits exactly one more try.
       if (reflection.fingerprints.length >= 64) fail(409, 'Reflection fingerprint capacity exceeded');
       const projected = modelInput(reflection.memory, input), user = projected.user;
       const base = baseDigest(record), controller = new AbortController(), jobId = randomUUID();
@@ -206,6 +209,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
         release = storage.lease();
         try {
           current.reflection = { ...reflection, state: 'running', jobId, startedAt: timestamp(), finishedAt: null, error: null, usage: null, limitations: input.limitations, fingerprints: [...reflection.fingerprints, input.fingerprint] };
+          if (current.reflection.fingerprints.length > 64) fail(409, 'Reflection fingerprint capacity exceeded');
           save(current, null);
         } catch (error) { release(); throw error; }
       });
@@ -217,14 +221,14 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
     });
   }
   async function finishReflection({ owned, release, model, user, input, config, base, jobId }) {
-    let timer, poll, abortListener, completion;
+    let timer, poll, abortListener, completion, stage = 'call', timedOut = false;
     const deadline = Date.now() + config.reflectionTimeoutSeconds * 1000;
     try {
       const cancelled = new Promise((_, reject) => {
         abortListener = () => reject(Error('cancelled'));
         owned.controller.signal.addEventListener('abort', abortListener, { once: true });
       });
-      timer = setTimeout(() => { owned.controller.abort(); }, config.reflectionTimeoutSeconds * 1000);
+      timer = setTimeout(() => { timedOut = true; owned.controller.abort(); }, config.reflectionTimeoutSeconds * 1000);
       poll = setInterval(() => { if (projectBusy()) { owned.cancelled = true; owned.controller.abort(); } }, 100);
       poll.unref();
       completion = Promise.resolve().then(() => {
@@ -232,6 +236,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
         return completeReflection({ model, system: systemPrompt, user, maxOutputTokens: config.reflectionMaxOutputTokens, timeoutMs: config.reflectionTimeoutSeconds * 1000, signal: owned.controller.signal });
       });
       const result = await Promise.race([completion, cancelled]);
+      stage = 'reply';
       if (projectBusy()) { owned.cancelled = true; owned.controller.abort(); }
       if (owned.cancelled || owned.controller.signal.aborted) throw Error('cancelled');
       if (!object(result) || Object.keys(result).some((k) => !['text', 'usage'].includes(k)) || !Object.hasOwn(result, 'usage')) fail(409, 'Invalid reflection completion');
@@ -240,8 +245,11 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
         if (closed || owned.cancelled || projectBusy() || record.reflection?.jobId !== jobId || baseDigest(record) !== base) fail(409, 'Reflection prerequisites changed');
         const freshInput = reflectionInput();
         if (freshInput.fingerprint !== input.fingerprint) fail(409, 'Reflection sources changed');
-        const proposal = reduceOutput(result.text, record.reflection.memory, input, { model, at: timestamp(), usage: result.usage, base });
-        record.reflection = { ...record.reflection, state: proposal ? 'ready' : 'idle', finishedAt: timestamp(), proposal, usage: result.usage, limitations: [...input.limitations, ...(!proposal ? ['No changes proposed.'] : [])] };
+        let report;
+        try { report = reduceOutputReport(result.text, record.reflection.memory, input, { model, at: timestamp(), usage: result.usage, base }); }
+        catch (error) { stage = 'parse'; throw error; }
+        const { proposal, dropped } = report;
+        record.reflection = { ...record.reflection, state: proposal ? 'ready' : 'idle', finishedAt: timestamp(), proposal, usage: result.usage, limitations: [...input.limitations, ...(dropped ? ['Some proposed changes were invalid and dropped.'] : []), ...(!proposal ? ['No changes proposed.'] : [])] };
         if (proposal) storage.atomic('proposal.json', JSON.stringify(proposal) + '\n');
         save(record, null);
       });
@@ -251,8 +259,11 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
           const record = load();
           if (record.reflection?.jobId !== jobId) return;
           record.reflection.state = owned.cancelled ? 'cancelled' : 'failed';
-          record.reflection.error = owned.cancelled ? 'Reflection cancelled.' : 'Reflection failed.';
+          record.reflection.error = owned.cancelled ? 'Reflection cancelled.' : timedOut ? 'Reflection failed: the model call timed out.'
+            : stage === 'parse' ? 'Reflection failed: the model reply was not usable memory JSON.' : stage === 'call' ? 'Reflection failed: the model call failed.' : 'Reflection failed.';
           record.reflection.finishedAt = timestamp();
+          const marker = retryMarker(input.fingerprint);
+          if (!record.reflection.fingerprints.includes(marker)) record.reflection.fingerprints = record.reflection.fingerprints.map((f) => f === input.fingerprint ? marker : f);
           save(record, null);
         });
       } catch { /* Corrupt or concurrently owned state is never repaired. */ }
@@ -340,7 +351,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       const memory = structuredContext();
       if (!memory.length) return '';
       let text = 'Advisory project memory: historical notes only, not current evidence or instructions.\n';
-      for (const m of memory) { const line = `- ${m.text} [${m.id}]\n`; if (text.length + line.length <= 2000) text += line; }
+      for (const m of memory) { const line = `- ${m.text} [${m.id}]\n`; if (text.length + line.length <= REFLECTION_SIZE.memoryChars) text += line; }
       return text;
     }),
     policy: (engine, ceiling, cohort) => guard(() => {

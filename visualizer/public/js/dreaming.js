@@ -23,10 +23,11 @@ export const TOKENS_DEFAULT = 2048;
 export const TIMEOUT_MIN = 10;
 export const TIMEOUT_MAX = 60;
 export const TIMEOUT_DEFAULT = 60;
-export const INPUT_MAX_CHARS = 12000;
+export const INPUT_MAX_CHARS = 16000;
 export const RUNS_MAX = 4;
-export const RUN_EXCERPT_MAX = 1000;
-export const COMPLETION_MAX_CHARS = 4096;
+export const RUN_EXCERPT_MAX = 2500;
+export const QUOTE_MAX = 1000;
+export const COMPLETION_MAX_CHARS = 8192;
 // while a reflection job runs, the open drawer reads the status this often
 export const REFLECT_POLL_MS = 1500;
 export const REFLECT_STATES = ['idle', 'running', 'ready', 'failed', 'cancelled'];
@@ -189,7 +190,7 @@ function parseEvidence(v, missing) {
       return null;
     }
     return {
-      signalId: str(o.signalId, 128), quote: full(o.quote, RUN_EXCERPT_MAX, missing), role: o.role, at: iso(o.at),
+      signalId: str(o.signalId, 128), quote: full(o.quote, QUOTE_MAX, missing), role: o.role, at: iso(o.at),
       path: str(o.path, 240), sha256: typeof o.sha256 === 'string' && HASH_RE.test(o.sha256) ? o.sha256 : '',
     };
   }).filter(Boolean);
@@ -404,8 +405,8 @@ export function proposeBlock(d, { catalog, choice, generating = false } = {}) {
 
 // The server keeps a fingerprint of each input it sent and does not report it, so this page cannot tell whether
 // another attempt would be refused; it can only say what happens if so.
-export const ATTEMPTED_NOTE = 'If the recent runs have not changed since the last attempt, the server refuses a new one before contacting the provider, so nothing is charged.';
-export const ATTEMPTED_ERROR = 'Refused before sending: these recent runs were already sent once. A new proposal needs new run activity in this project. Nothing was sent or charged.';
+export const ATTEMPTED_NOTE = 'If the recent runs have not changed since the last attempt, the server refuses a new one before contacting the provider, so nothing is charged. After a failed or cancelled attempt, one retry of the same runs is allowed.';
+export const ATTEMPTED_ERROR = 'Refused before sending: these recent runs were already sent (a failed attempt allows only one retry). A new proposal needs new run activity in this project. Nothing was sent or charged.';
 
 export function disclosure({ tokens = TOKENS_DEFAULT, timeout = TIMEOUT_DEFAULT } = {}) {
   return `Sends redacted excerpts of up to ${RUNS_MAX} recent runs (at most ${n(RUN_EXCERPT_MAX)} characters per run, ${n(INPUT_MAX_CHARS)} characters of input including the instructions) to the chosen provider in one request with no tools. The provider may charge for it under your account or API key. The answer is capped at ${n(tokens)} output tokens and ${n(COMPLETION_MAX_CHARS)} characters and stops after ${timeout} seconds. It is only a proposal: nothing is saved to memory until you apply it.`;

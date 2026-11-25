@@ -1,3 +1,4 @@
+import { REFLECTION_SIZE } from '../../src/core/dreaming/reflection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +10,7 @@ import { resolveReflectionModel } from '../../src/core/dreaming-reflection-sourc
 
 test('registry wires real reflection adapter, review, source revalidation and rollback into bounded advisory context', async (t) => {
   const f = fixture(t), sourceFile = f.team(); let calls = 0;
-  const dream = f.registry.dreaming(f.project.id, { completeReflection: async (r) => { calls++; assert.ok(r.system.length + r.user.length <= 12000); return f.completion(); } }); f.onClose(() => dream.close());
+  const dream = f.registry.dreaming(f.project.id, { completeReflection: async (r) => { calls++; assert.ok(r.system.length + r.user.length <= REFLECTION_SIZE.inputChars); return f.completion(); } }); f.onClose(() => dream.close());
   assert.equal(dream.status().reflectionEnabled, false); assert.equal(dream.status().reflectionModel, null);
   assert.equal(dream.status().reflectionMaxOutputTokens, 2048); assert.equal(dream.status().reflectionTimeoutSeconds, 60);
   dream.preview(); dream.sweep(); assert.equal(calls, 0);
@@ -18,7 +19,7 @@ test('registry wires real reflection adapter, review, source revalidation and ro
   const p = ready.reflection.proposal; assert.ok(p); assert.deepEqual(dream.structuredContext(), []);
   assert.throws(() => dream.applyProposal('wrong'), { status: 409 });
   const applied = dream.applyProposal(p.id); assert.equal(applied.reflection.memory.length, 1);
-  const memory = dream.structuredContext(); assert.ok(memory.length); assert.ok(JSON.stringify(memory).length <= 2000);
+  const memory = dream.structuredContext(); assert.ok(memory.length); assert.ok(JSON.stringify(memory).length <= REFLECTION_SIZE.memoryChars);
   const history = buildPipelineHistory({ dataDir: f.dataDir, projectId: f.project.id, chatId: f.pipeline.id, projectMemory: memory });
   assert.deepEqual(history.runs, []); assert.ok(Buffer.byteLength(JSON.stringify(history)) <= 32768);
   fs.appendFileSync(sourceFile, '\n'); assert.deepEqual(dream.structuredContext(), []);
@@ -103,6 +104,22 @@ test('non-JSON reflection CLI reports state and exact proposal ID; usage lists r
   assert.match(errors, /propose\|apply\|reject\|cancel/);
 });
 
+test('reflection CLI shows the proposed notes with a review command, and an unavailable model gets login help', async (t) => {
+  const f = fixture(t); f.team(); let output = '', errors = '';
+  const io = { cwd: f.dir, env: {}, auth: f.auth, completeReflection: async () => f.completion(), stdout: { write: (s) => output += s }, stderr: { write: (s) => errors += s } };
+  const args = ['--data', f.dataDir, '--project', f.project.id];
+  assert.equal(await runCli(['dreaming', 'propose', ...args, '--model', 'fixture/scripted'], io), 0, errors);
+  const id = /proposalId: ([a-z0-9-]+)/.exec(output)[1];
+  assert.match(output, /^  add [a-z]+: .+/m);
+  assert.ok(output.includes(`--proposal ${id}`)); assert.match(output, /Review: scranton dreaming apply\|reject/);
+  assert.doesNotMatch(output, /replay worlds|policy adoption/);
+  errors = '';
+  const signedOut = { ...io, auth: { listModels: async () => ({ providers: [] }), listAccounts: async () => [] } };
+  assert.equal(await runCli(['dreaming', 'propose', ...args, '--model', 'openai/gpt-6-luna'], signedOut), 2);
+  assert.match(errors, /openai\/gpt-6-luna is not available/); assert.match(errors, /scranton login chatgpt/);
+  assert.doesNotMatch(errors, /Run "scranton help" for usage/);
+});
+
 test('historical-heavy valid runs and boundary display output succeed through service apply', async (t) => {
   const { redact } = await import('../../src/core/dreaming/reflection.js');
   const f = fixture(t);
@@ -111,12 +128,12 @@ test('historical-heavy valid runs and boundary display output succeed through se
   const field = (max) => 'H2 E1 ' + 'x'.repeat(max - 6);
   const dream = f.registry.dreaming(f.project.id, { completeReflection: async (r) => {
     calls++;
-    assert.ok(r.system.length + r.user.length <= 12000);
+    assert.ok(r.system.length + r.user.length <= REFLECTION_SIZE.inputChars);
     const { signals } = JSON.parse(r.user);
     assert.ok(signals.every((s) => redact(s.text) === s.text));
     const s = signals.find((s) => s.role === 'user');
     const text = JSON.stringify({ summary: field(400), operations: [{ text: field(400), evidence: [{ quote: s.text, signalId: s.id }], reason: field(400), title: field(80), type: 'feedback', targetIds: [], action: 'add' }] });
-    assert.ok(text.length <= 4096);
+    assert.ok(text.length <= REFLECTION_SIZE.outputChars);
     return { text, usage: null };
   } });
   f.onClose(() => dream.close());

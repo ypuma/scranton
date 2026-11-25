@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createDreaming } from '../../../src/core/dreaming/index.js';
 import { digest } from '../../../src/core/dreaming/storage.js';
-import { collectInput, reduceOutput, applyOperations, emptyReflection, validateReflection, boundedRedact, redact } from '../../../src/core/dreaming/reflection.js';
+import { REFLECTION_SIZE, collectInput, reduceOutput, reduceOutputReport, normalizeOutput, applyOperations, emptyReflection, validateReflection, boundedRedact, redact } from '../../../src/core/dreaming/reflection.js';
 
 const at = '2026-11-15T12:00:00.000Z';
 const signal = () => ({ id: digest('signal'), runId: digest('run'), role: 'user', text: 'Use offline tests for this project.', at, sources: [{ path: 'projects/project/chats/chat/hive/run.json', sha256: digest('source') }] });
@@ -102,7 +102,7 @@ test('schema/type/target/role/output/capacity safety guards fail closed', () => 
     { evidence: Array(4).fill(add().evidence[0]) },
     { action: 'remove', targetIds: ['unknown'], type: null, title: null, text: null, evidence: [] }
   ]) assert.throws(() => reduce(output([add(patch)])));
-  assert.throws(() => reduce('x'.repeat(4097)));
+  assert.throws(() => reduce('x'.repeat(REFLECTION_SIZE.outputChars + 1)));
   assert.throws(() => reduce('{"summary":"x","operations":[],"extra":1}'));
   assert.throws(() => reduce(output(Array(13).fill(add()))));
   const assistant = signal(); assistant.role = 'assistant';
@@ -110,7 +110,7 @@ test('schema/type/target/role/output/capacity safety guards fail closed', () => 
   assert.equal(reduce(output([])), null);
   assert.throws(() => collectInput({ signals: [signal()], limitations: [] }, () => false));
   assert.throws(() => collectInput({ signals: Array.from({ length: 5 }, (_, i) => ({ ...signal(), id: digest(String(i)), runId: digest('run' + i) })), limitations: [] }, () => true));
-  assert.throws(() => collectInput({ signals: [{ ...signal(), text: 'x'.repeat(600) }, { ...signal(), id: digest('s2'), text: 'x'.repeat(401) }], limitations: [] }, () => true));
+  assert.throws(() => collectInput({ signals: [{ ...signal(), text: 'x'.repeat(REFLECTION_SIZE.partChars) }, { ...signal(), id: digest('s2'), text: 'x'.repeat(REFLECTION_SIZE.runChars - REFLECTION_SIZE.partChars + 1) }], limitations: [] }, () => true));
   const r = emptyReflection(); r.memory = [{ instruction: 'bad' }]; assert.throws(() => validateReflection(r));
 });
 
@@ -130,7 +130,7 @@ test('propose preflight is synchronous, running visible, no owner lock across aw
   assert.throws(() => other.propose({ model: 'fake/model' }), statusCode(409));
   assert.throws(() => f.api.configure({ enabled: true }), statusCode(409));
   await Promise.resolve();
-  assert.ok(request.system.length + request.user.length <= 12000);
+  assert.ok(request.system.length + request.user.length <= REFLECTION_SIZE.inputChars);
   assert.equal(request.timeoutMs, 60000); assert.equal(request.maxOutputTokens, 2048);
   resolve({ text: output(), usage: null });
   const ready = await pending;
@@ -156,7 +156,7 @@ test('explicit apply persists notes, restart, bounded context, exact rollback an
   const restarted = createDreaming(f.options);
   assert.deepEqual(restarted.status().reflection.memory, accepted.reflection.memory);
   assert.equal(restarted.structuredContext().length, 1);
-  assert.ok(JSON.stringify(restarted.structuredContext()).length <= 2000);
+  assert.ok(JSON.stringify(restarted.structuredContext()).length <= REFLECTION_SIZE.memoryChars);
   assert.match(restarted.context(), /^Advisory/);
   const restored = f.api.rollback();
   assert.deepEqual(restored.reflection.memory, []);
@@ -186,7 +186,7 @@ test('stale sources fail at apply and disappear at injection', async (t) => {
   assert.deepEqual(f.api.structuredContext(), []); assert.equal(f.api.context(), '');
 });
 
-test('failure/noop/rejection/cancellation never promote or repeat charges', async (t) => {
+test('failure/noop/rejection/cancellation never promote; only failure and cancellation allow one retry', async (t) => {
   for (const kind of ['failure', 'noop', 'reject', 'cancel']) {
     let resolve, calls = 0;
     const f = fixture(t, async () => { calls++; if (kind === 'failure') throw Error('password=private'); if (kind === 'cancel') return new Promise((done) => { resolve = done; }); return { text: kind === 'noop' ? output([]) : output(), usage: null }; });
@@ -201,8 +201,15 @@ test('failure/noop/rejection/cancellation never promote or repeat charges', asyn
     assert.equal(f.api.status().reflection.memory.length, 0);
     assert.equal(f.api.status().reflection.proposal, null);
     assert.ok(!JSON.stringify(f.api.status()).includes('private'));
+    if (kind === 'failure' || kind === 'cancel') {
+      const retry = f.api.propose({ model: 'fake/model' }); await Promise.resolve();
+      if (kind === 'cancel') { f.api.cancelReflection(); resolve({ text: output(), usage: null }); }
+      assert.notEqual((await retry).reflection.state, 'ready');
+      assert.equal(calls, 2, 'exactly one retry of the same input');
+    }
     assert.throws(() => f.api.propose({ model: 'fake/model' }), statusCode(409));
-    assert.equal(calls, 1);
+    assert.equal(calls, kind === 'failure' || kind === 'cancel' ? 2 : 1);
+    assert.equal(f.api.status().reflection.memory.length, 0);
   }
 });
 
@@ -299,7 +306,7 @@ test('maximum accepted memory remains visible, bounded and repeatedly pruneable'
     const supplied = JSON.parse(r.user);
     assert.deepEqual(supplied.memory.map((n) => n.id), targets);
     assert.ok(supplied.memory.every((n) => n.text.length > 0));
-    assert.ok(r.system.length + r.user.length <= 12000);
+    assert.ok(r.system.length + r.user.length <= REFLECTION_SIZE.inputChars);
     assert.ok(supplied.signals.every((s) => !Object.hasOwn(s, 'sources')));
     return { text: output([add({ action: 'remove', targetIds: targets, type: null, title: null, text: null, evidence: [] })]), usage: null };
   });
@@ -392,21 +399,21 @@ test('boundary display fields redact then bound without relaxing raw limits or q
   assert.throws(() => reduce(output([add({ evidence: [{ signalId: s.id, quote: 'H2 E1' }] })]), [], collectInput({ signals: [s], limitations: [] }, () => true)));
 });
 
-test('six expanded operations apply without reusing the model wire cap; tampering still fails closed', async (t) => {
-  const wire = output(Array.from({ length: 6 }, (_, i) => add({
+test('twelve expanded operations apply without reusing the model wire cap; tampering still fails closed', async (t) => {
+  const wire = output(Array.from({ length: 12 }, (_, i) => add({
     title: `Observation ${i + 1}: ` + 'E1 H2 '.repeat(5),
     text: `Observation ${i + 1}: ` + 'E1 H2 '.repeat(15),
     reason: 'Historical grounding: ' + 'E1 H2 '.repeat(15)
   })));
-  assert.ok(wire.length <= 4096);
+  assert.ok(wire.length <= REFLECTION_SIZE.outputChars);
   const f = fixture(t, async () => ({ text: wire, usage: null }));
   const ready = await f.api.propose({ model: 'fake/model' });
   assert.equal(ready.reflection.state, 'ready');
   const proposal = ready.reflection.proposal;
   const raw = { summary: proposal.summary, operations: proposal.operations.map(({ action, targetIds, type, title, text, reason, evidence }) => ({ action, targetIds, type, title, text, reason, evidence: evidence.map(({ signalId, quote }) => ({ signalId, quote })) })) };
-  assert.ok(JSON.stringify(raw).length > 4096);
+  assert.ok(JSON.stringify(raw).length > REFLECTION_SIZE.outputChars);
   const candidate = applyOperations([], proposal);
-  assert.equal(candidate.length, 6);
+  assert.equal(candidate.length, 12);
   assert.ok(Buffer.byteLength(JSON.stringify(candidate)) < 16384);
   const statePath = path.join(f.dir, 'state.json'), proposalPath = path.join(f.dir, 'proposal.json');
   const stateBytes = fs.readFileSync(statePath), proposalBytes = fs.readFileSync(proposalPath);
@@ -425,9 +432,44 @@ test('six expanded operations apply without reusing the model wire cap; tamperin
   const accepted = f.api.applyProposal(proposal.id);
   assert.deepEqual(accepted.reflection.memory, candidate);
   assert.equal(accepted.reflection.proposal, null);
-  const oversized = wire.padEnd(4097, ' ');
+  const oversized = wire.padEnd(REFLECTION_SIZE.outputChars + 1, ' ');
   assert.throws(() => reduce(oversized), statusCode(409));
   const rejected = fixture(t, async () => ({ text: oversized, usage: null }));
   assert.equal((await rejected.api.propose({ model: 'fake/model' })).reflection.state, 'failed');
   assert.deepEqual(rejected.api.status().reflection.memory, []);
+});
+
+test('small-model replies: fences, prose and loose quotes are grounded to exact source text', () => {
+  const fenced = reduce('```json\n' + output() + '\n```');
+  assert.equal(fenced.operations.length, 1);
+  assert.equal(reduce('Here is the JSON:\n' + output() + '\nDone.').operations.length, 1);
+  for (const quote of ['"Use offline tests"', 'use offline tests', '...Use offline tests...', '\u201cUse offline tests\u201d']) {
+    assert.equal(reduce(output([add({ evidence: [{ signalId: signal().id, quote }] })])).operations[0].evidence[0].quote, 'Use offline tests', quote);
+  }
+  const { targetIds, ...noTargets } = add();
+  assert.equal(reduce(output([noTargets])).operations.length, 1);
+  assert.throws(() => reduce('no json here'));
+});
+
+test('one fabricated operation is dropped while valid ones survive; all-invalid still fails closed', () => {
+  const fabricated = add({ title: 'Fabricated', evidence: [{ signalId: signal().id, quote: 'Fabricated preference' }] });
+  const report = reduceOutputReport(output([add(), fabricated]), [], input(), { model: 'fake/model', at, usage: null, base: digest('base') });
+  assert.equal(report.dropped, 1); assert.equal(report.proposal.operations.length, 1);
+  assert.equal(report.proposal.operations[0].title, 'Offline testing');
+  assert.throws(() => reduce(output([fabricated])));
+  // Strict revalidation (apply) still refuses anything the lenient path would only repair.
+  const loose = { summary: 'x', operations: [add({ evidence: [{ signalId: signal().id, quote: 'use offline tests' }] })] };
+  assert.throws(() => normalizeOutput(loose, [], input(), { model: 'fake/model', at, usage: null, base: digest('base') }));
+});
+
+test('reflection status names why it failed and notes dropped changes', async (t) => {
+  const failing = fixture(t, async () => { throw Error('network down'); });
+  assert.equal((await failing.api.propose({ model: 'fake/model' })).reflection.error, 'Reflection failed: the model call failed.');
+  const garbage = fixture(t, async () => ({ text: 'I cannot help with that.', usage: null }));
+  assert.equal((await garbage.api.propose({ model: 'fake/model' })).reflection.error, 'Reflection failed: the model reply was not usable memory JSON.');
+  const mixed = fixture(t, async () => ({ text: output([add(), add({ title: 'Fake', evidence: [{ signalId: signal().id, quote: 'Never said' }] })]), usage: null }));
+  const ready = await mixed.api.propose({ model: 'fake/model' });
+  assert.equal(ready.reflection.state, 'ready');
+  assert.ok(ready.reflection.limitations.includes('Some proposed changes were invalid and dropped.'));
+  assert.equal(mixed.api.applyProposal(ready.reflection.proposal.id).reflection.memory.length, 1);
 });

@@ -115,7 +115,7 @@ test('wording: model refs, Generate prerequisites, the disclosure, usage and rou
   assert.match(proposeBlock(parseDreaming(status('core', { state: 'busy' }), 'core'), { catalog: CATALOG, choice: c }), /idle/);
   assert.match(proposeBlock(parseDreaming(status('core', { reflection: reflection({ state: 'ready', proposal: proposal() }) }), 'core'), { catalog: CATALOG, choice: c }), /pending proposal/);
   const text = disclosure({ tokens: 2048, timeout: 60 });
-  for (const part of [/redacted excerpts/, /up to 4 recent runs/, /1,000 characters per run/, /12,000 characters of input/, /may charge/, /2,048 output tokens/, /4,096 characters/, /60 seconds/, /nothing is saved to memory until you apply it/]) assert.match(text, part);
+  for (const part of [/redacted excerpts/, /up to 4 recent runs/, /2,500 characters per run/, /16,000 characters of input/, /may charge/, /2,048 output tokens/, /8,192 characters/, /60 seconds/, /nothing is saved to memory until you apply it/]) assert.match(text, part);
   assert.equal(usageText(null), 'Usage: not reported.');
   assert.equal(usageText({ inputTokens: 1800, outputTokens: 240, costUsd: null }), 'Usage: 1,800 input tokens \u00b7 240 output tokens.', 'no cost is invented');
   assert.match(usageText({ inputTokens: null, outputTokens: 5, costUsd: 0.002 }), /\$0\.002 reported cost/);
@@ -536,10 +536,16 @@ test('a repeated attempt on unchanged runs: the hint says what the server does, 
   assert.match(h.$('dreams-propose-hint').textContent, /refuses a new one before contacting the provider, so nothing is charged/);
   await h.$('dreams-propose').fire('click');
   const r = await h.confirms[0].action();
-  assert.match(r.error, /^Refused before sending: these recent runs were already sent once\..*Nothing was sent or charged\.$/);
+  assert.match(r.error, /^Refused before sending: these recent runs were already sent \(a failed attempt allows only one retry\)\..*Nothing was sent or charged\.$/);
   assert.equal(h.$('dreams-reflect-state').textContent, 'Cancelled');
 
   const fresh = harness({ over: { reflectionModel: 'anthropic/claude-x' } });
   await fresh.open();
   assert.doesNotMatch(fresh.$('dreams-propose-hint').textContent, /refuses/, 'no attempt yet, no warning');
+});
+
+test('the disclosure states the same limits the server enforces', async () => {
+  const { REFLECTION_SIZE } = await import('../../src/core/dreaming/reflection.js');
+  const ui = await import('../../visualizer/public/js/dreaming.js');
+  assert.deepEqual([ui.RUN_EXCERPT_MAX, ui.INPUT_MAX_CHARS, ui.COMPLETION_MAX_CHARS], [REFLECTION_SIZE.runChars, REFLECTION_SIZE.inputChars, REFLECTION_SIZE.outputChars]);
 });

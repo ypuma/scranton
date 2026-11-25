@@ -46,7 +46,7 @@ Set a project-wide share of the model window (default **10%**, range **1–50%**
 | --- | --- |
 | Team planning (Planner) | Model-specific budget; section allowances and detailed turns scale with it (at most **12** detailed turns); transport at most **800000 characters**. |
 | Team implementation (Developer) | One tenth of its effective budget, at least **250**, at most **2000 tokens**, never above its own budget; notes and condensed own turns, no other chats, memory, or replies. |
-| Stored project notes / Dreaming source | **16000 characters / 65536 bytes** for notes; **2000 characters** for Dreaming before pack budgeting. |
+| Stored project notes / Dreaming source | **16000 characters / 65536 bytes** for notes; **6000 characters** for Dreaming before pack budgeting (pack share 2000 at the default budget). |
 | Other chats | At most **6 chats × 3 turns**; leftover budget only. |
 | Pipeline prompt | **4000–18750 estimated tokens** for history and context together under the engine prompt budget, not the full model window. |
 | Pipeline transport with `budget` | Notes **16000 code points**, earlier turns **64 × 240**, other chats **6 × 3 × 240**; Python allows **65536 UTF-8 bytes** for `context`, **262144 bytes** overall; Node also enforces its computed byte allowances. |

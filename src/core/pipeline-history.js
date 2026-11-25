@@ -1,3 +1,4 @@
+import { REFLECTION_SIZE } from './dreaming/reflection.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { LIMITS } from './context/limits.js';
@@ -167,7 +168,7 @@ export function buildPipelineHistory({ dataDir, projectId, chatId, redact = (tex
   for (const item of Array.isArray(projectMemory) ? projectMemory.slice(0, 16) : []) {
     if (!object(item) || typeof item.id !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(item.id) || typeof item.text !== 'string' || !Array.isArray(item.sources) || !item.sources.length || item.sources.some((s) => typeof s !== 'string' || s.length > 240 || !/^projects\//.test(s))) continue;
     const entry = { id: item.id, text: text(item.text, 400), sources: item.sources.slice(0, 3).map((s) => text(s, 240)) };
-    if (JSON.stringify([...project_memory, entry]).length <= 2000) project_memory.push(entry);
+    if (JSON.stringify([...project_memory, entry]).length <= REFLECTION_SIZE.memoryChars) project_memory.push(entry);
   }
   const wireBytes = allowance ? Math.max(LIMITS.pipelineBytes, allowance.historyBytes + allowance.contextBytes) : LIMITS.pipelineBytes;
   const contextBytes = allowance ? Math.max(LIMITS.pipelineContextBytes, allowance.contextBytes) : LIMITS.pipelineContextBytes;
