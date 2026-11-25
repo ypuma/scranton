@@ -490,7 +490,7 @@ export class Orchestrator {
             stage = 0;
             phase = 'angela';
             needDeliver = true;
-            inbox = { kind: 'handoff', from: 'dwight', body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: 'angela', definition: this.roleMap.angela }), summary: `${this.#subject('dwight')} finished ${m.id}: ${summaryLine(r.text)}` };
+            inbox = { kind: 'handoff', from: 'dwight', body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: 'angela', definition: this.roleMap.angela, changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }) ?? null, changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null }), summary: `${this.#subject('dwight')} finished ${m.id}: ${summaryLine(r.text)}` };
           } else {
             try {
               if (this.worktrees) await this.worktrees.snapshotWorktree({ agent: 'dwight', milestoneId: m.id });
@@ -522,7 +522,7 @@ export class Orchestrator {
                 const preparation = preparations[i];
                 if (preparation.status === 'rejected') throw preparation.reason;
                 if (preparation.value) throw preparation.value;
-                this.#deliver({ to: agent, milestone: m.id, cycle, ...inbox, body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: agent, definition: this.roleMap[agent], isolation: this.config.execution.isolation, docker: this.config.execution.sandbox?.mode === 'docker', changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }) }) });
+                this.#deliver({ to: agent, milestone: m.id, cycle, ...inbox, body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: agent, definition: this.roleMap[agent], isolation: this.config.execution.isolation, docker: this.config.execution.sandbox?.mode === 'docker', changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }), changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null }) });
                 const result = await this.#runAgent(agent, { milestone: m.id, cycle });
                 this.emit('gate_result', { milestoneId: m.id, cycle, stage, agent, instanceId: `${agent}-${m.id}`, result: !result.ok ? 'error' : result.keyword === 'BLOCKED' ? 'blocked' : result.keyword === this.passes[agent] ? 'passed' : 'failed', keyword: result.keyword ?? null });
                 return result;

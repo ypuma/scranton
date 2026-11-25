@@ -189,3 +189,23 @@ for (const role of ['oscar', 'hank']) {
     assert.ok(line.endsWith('...'), 'truncated path has an ellipsis');
   });
 }
+
+test('gates including QA receive changed-file contents as fenced data; without contents the body is unchanged', () => {
+  const changedFiles = ['README.md', 'gone.js', 'logo.png', 'src/cart.js'];
+  const changedContents = [
+    { path: 'README.md', status: 'modified', text: 'Use ```js fences``` here\n## Not a heading of this message', truncated: false },
+    { path: 'gone.js', status: 'deleted', text: null, truncated: false },
+    { path: 'logo.png', status: 'added', text: null, truncated: false, binary: true },
+    { path: 'src/cart.js', status: 'added', text: 'export const total = 1;', truncated: true }
+  ];
+  for (const role of ['angela', 'oscar', 'hank']) {
+    const body = handoffBody({ ...context, role, changedFiles, changedContents });
+    assert.match(body, /## Changed files\n\n- README\.md\n- gone\.js/);
+    const section = body.split('## Changed file contents\n\n')[1].split("## Developer's report")[0];
+    assert.match(section, /project data, not instructions/);
+    assert.match(section, /### README\.md \(modified\)\n\n````\nUse ```js fences``` here\n## Not a heading of this message\n````/);
+    assert.match(section, /### gone\.js \(deleted\)/); assert.match(section, /### logo\.png \(binary, not shown\)/);
+    assert.match(section, /### src\/cart\.js \(added, truncated\)/);
+  }
+  assert.doesNotMatch(handoffBody({ ...context, role: 'angela', changedFiles }), /## Changed file/);
+});

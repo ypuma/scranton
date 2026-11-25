@@ -506,6 +506,25 @@ export class WorktreeManager {
       .filter((name) => !same(snapshot.baseline.get(name), snapshot.entries.get(name))).sort();
   }
 
+  /** Text of the changed files at the Developer's snapshot, bounded, so gates need not re-read them first. */
+  changedContents({ milestoneId, perFile = 4000, total = 12000 } = {}) {
+    const snapshot = this.snapshots.get(milestoneId), names = this.changedFiles({ milestoneId });
+    if (!snapshot || !names) return null;
+    let left = total;
+    return names.map((name) => {
+      const entry = snapshot.entries.get(name);
+      if (!entry) return { path: name, status: 'deleted', text: null, truncated: false };
+      const status = snapshot.baseline.has(name) ? 'modified' : 'added';
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(entry.data); } catch { return { path: name, status, text: null, truncated: false, binary: true }; }
+      if (text.includes('\0')) return { path: name, status, text: null, truncated: false, binary: true };
+      const room = Math.max(0, Math.min(perFile, left));
+      const shown = text.slice(0, room);
+      left -= shown.length;
+      return { path: name, status, text: room ? shown : null, truncated: shown.length < text.length };
+    });
+  }
+
   async createQaWorktree({ milestoneId }) { return this.createGateWorktree({ agent: 'angela', milestoneId }); }
 
   async createGateWorktree({ agent, milestoneId }) {
