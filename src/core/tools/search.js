@@ -76,7 +76,7 @@ async function binaryLines(binary, args, ctx, cwd, consume, codes = [0]) {
 
 export async function grep(args, ctx) {
   if (!ctx.binaries?.rg && workerData?.tool !== 'native-grep') return fallbackSearch(args, ctx);
-  const base = resolveToolPath(ctx, args.path ?? '.');
+  const base = resolveToolPath(ctx, args.path || '.');
   const directory = fs.statSync(base).isDirectory();
   const limit = args.limit ?? 100, context = args.context ?? 0;
   const rows = [], maxLength = limitsFor(ctx).grepMaxLineLength;
@@ -137,8 +137,11 @@ export async function grep(args, ctx) {
   return listOutput(rows, ctx, { limit: Number.MAX_SAFE_INTEGER, noun: 'matches', empty: 'No matches found', notices });
 }
 
+// Scranton's sandbox ownership marker is not project content.
+const internal = (relative) => path.basename(relative.replace(/\/$/, '')) === '.scranton-sandbox-owned';
+
 export async function find(args, ctx) {
-  const base = resolveToolPath(ctx, args.path ?? '.');
+  const base = resolveToolPath(ctx, args.path || '.');
   const matcher = globMatcher(args.pattern, { nocase: args.pattern === args.pattern.toLowerCase() });
   let entries;
   if (ctx.binaries?.fd) {
@@ -150,18 +153,19 @@ export async function find(args, ctx) {
       let file;
       try { file = resolveToolPath(ctx, path.resolve(base, line)); } catch { return; }
       const relative = relativePath(base, file);
-      if (matcher(relative)) entries.push(relative + (directory ? '/' : ''));
+      if (matcher(relative) && !internal(relative)) entries.push(relative + (directory ? '/' : ''));
     });
-  } else entries = walk(base, ctx).filter((name) => matcher(name.replace(/\/$/, '')));
+  } else entries = walk(base, ctx).filter((name) => matcher(name.replace(/\/$/, '')) && !internal(name));
   entries.sort(compare);
   return listOutput(entries, ctx, { limit: args.limit ?? 1000, noun: 'results', empty: 'No files found matching pattern' });
 }
 
 export async function ls(args, ctx) {
-  const base = resolveToolPath(ctx, args.path ?? '.');
+  const base = resolveToolPath(ctx, args.path || '.');
   const entries = fs.readdirSync(base, { withFileTypes: true }).sort((a, b) => compare(a.name.toLowerCase(), b.name.toLowerCase()) || compare(a.name, b.name));
   const lines = entries.flatMap((entry) => {
     try { resolveToolPath(ctx, path.join(base, entry.name)); } catch { return []; }
+    if (internal(entry.name)) return [];
     return entry.name + (entry.isDirectory() ? '/' : '');
   });
   return listOutput(lines, ctx, { limit: args.limit ?? 500, noun: 'entries', empty: '(empty directory)' });

@@ -295,3 +295,26 @@ test('sandbox shell capabilities bypass host discovery and reject unsupported sh
   bad(await f.call('powershell', {command: 'ignored'}, ctx), /powershell is not available in this sandbox/);
   assert.equal(calls.length, 1);
 });
+
+test('listing tools treat an empty path as the working directory and hide the sandbox marker', async (t) => {
+  const f = fixture(t); f.put('hello.js', 'hi'); f.put('.scranton-sandbox-owned', ''); f.put('sub/.scranton-sandbox-owned', '');
+  for (const args of [{ path: '' }, {}]) assert.equal(ok(await f.call('ls', args)).content, 'hello.js\nsub/');
+  assert.equal(ok(await f.call('find', { path: '', pattern: '**/*' })).content, 'hello.js\nsub/');
+  assert.match(ok(await f.call('grep', { path: '', pattern: 'hi' })).content, /hello\.js/);
+  bad(await f.call('read', { path: '' }), /path length must be at least 1/);
+});
+
+test('shell timeout is documented in seconds where models read it', () => {
+  for (const name of ['bash', 'powershell']) {
+    const timeout = toolDefinitions([name])[0].parameters.properties.timeout;
+    assert.match(timeout.description, /Seconds, not milliseconds/);
+  }
+});
+
+test('a shell timeout above the 1800 s cap is read as milliseconds instead of failing the call', async (t) => {
+  const f = fixture(t), shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  const result = ok(await f.call(shell, { command: 'echo done', timeout: 120000 }));
+  assert.match(result.content, /done/); assert.match(result.content, /timeout 120000 read as milliseconds: 120 seconds/);
+  for (const timeout of [1801, 9999, 1800001]) bad(await f.call(shell, { command: 'echo no', timeout }), /at most 1800 \(seconds\)/);
+  assert.doesNotMatch(ok(await f.call(shell, { command: 'echo plain', timeout: 30 })).content, /milliseconds/);
+});

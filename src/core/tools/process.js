@@ -84,12 +84,21 @@ export async function shell(name, args, ctx) {
     }
   };
   const command = name === 'powershell' ? `try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n${args.command}` : args.command;
-  const result = await launch(config.file, [...config.args, command], ctx, { cwd, timeout: args.timeout ?? 120, onStdout: (chunk) => append(stdout.write(chunk)), onStderr: (chunk) => append(stderr.write(chunk)) });
+  // Models often pass milliseconds (60000, 120000); values from 10000 up cannot be meant as seconds here.
+  // Rejecting costs a full model round trip. Ambiguous values just above the cap are still refused.
+  let timeout = args.timeout ?? 120, timeoutNote = '';
+  if (timeout > 1800) {
+    if (timeout < 10000 || timeout / 1000 > 1800) throw new Error('arguments.timeout must be at most 1800 (seconds)');
+    timeoutNote = `\n\n[timeout ${args.timeout} read as milliseconds: ${timeout / 1000} seconds]`;
+    timeout /= 1000;
+  }
+  const result = await launch(config.file, [...config.args, command], ctx, { cwd, timeout, onStdout: (chunk) => append(stdout.write(chunk)), onStderr: (chunk) => append(stderr.write(chunk)) });
   append(stdout.end()); append(stderr.end());
   const cut = truncate(output, limits, true);
   dropped ||= cut.truncated; output = cut.content;
   if (dropped) output += `\n\n[Showing last ${limits.maxLines} lines / ${limits.maxBytes} bytes. Refine command output or raise ctx.limits; full output is not saved.]`;
   if (result.reason) output += `\n\n${result.reason}`;
   else if (result.code !== 0) output += `\n\n${result.code === null ? 'Command terminated without an exit code' : `Command exited with code ${result.code}`}`;
+  output += timeoutNote;
   return { content: output || '(no output)', isError: Boolean(result.reason) || result.code !== 0, details: { exitCode: result.code, truncated: dropped } };
 }
