@@ -63,6 +63,25 @@ export async function write(args, ctx) {
   });
 }
 
+// Name the likely cause so the model's next attempt succeeds instead of repeating the same oldText.
+// Matching stays exact: an automatic repair could misread legitimate escapes in code.
+function notFoundHint(base, old) {
+  if (/\\[nt]/.test(old)) {
+    const decoded = old.replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+    if (decoded !== old && base.includes(decoded)) return ' Your oldText contains literal \\n or \\t escape sequences where the file has real line breaks or tabs; send real newlines and tabs.';
+  }
+  const first = old.split('\n').map((l) => l.trim()).find(Boolean);
+  if (!first) return '';
+  const lines = base.split('\n');
+  let at = lines.findIndex((l) => l.trim() === first);
+  if (at < 0) at = lines.findIndex((l) => l.includes(first));
+  if (at < 0) return '';
+  const shown = lines[at].length > 160 ? `${lines[at].slice(0, 157)}...` : lines[at];
+  const lead = old.split('\n').find((l) => l.trim());
+  const whitespace = lines[at].trim() === first && lines[at] !== lead ? ' (only its leading or trailing whitespace differs)' : '';
+  return ` Its first line resembles line ${at + 1}${whitespace}: ${JSON.stringify(shown)}; read the file again around there and copy the text exactly.`;
+}
+
 export async function edit(args, ctx) {
   const file = resolveToolPath(ctx, args.path, { mutation: true });
   return mutation(file, () => {
@@ -78,7 +97,7 @@ export async function edit(args, ctx) {
       const multiple = args.edits.length > 1;
       if (!old) throw new Error(`${multiple ? `edits[${editIndex}].oldText` : 'oldText'} must not be empty in ${args.path}.`);
       const start = base.indexOf(old);
-      if (start < 0) throw new Error(multiple ? `Could not find edits[${editIndex}] in ${args.path}. The oldText must match exactly including all whitespace and newlines.` : `Could not find the exact text in ${args.path}. The old text must match exactly including all whitespace and newlines.`);
+      if (start < 0) throw new Error((multiple ? `Could not find edits[${editIndex}] in ${args.path}. The oldText must match exactly including all whitespace and newlines.` : `Could not find the exact text in ${args.path}. The old text must match exactly including all whitespace and newlines.`) + notFoundHint(base, old));
       let occurrences = 0;
       for (let at = base.indexOf(old); at >= 0; at = base.indexOf(old, at + 1)) occurrences++;
       if (occurrences > 1) throw new Error(multiple ? `Found ${occurrences} occurrences of edits[${editIndex}] in ${args.path}. Each oldText must be unique. Please provide more context to make it unique.` : `Found ${occurrences} occurrences of the text in ${args.path}. The text must be unique. Please provide more context to make it unique.`);

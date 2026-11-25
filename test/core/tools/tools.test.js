@@ -324,3 +324,15 @@ test('shell cwd "" means the working directory instead of a failed call', async 
   f.put('marker.txt', 'here');
   assert.match(ok(await f.call(shell, { command: process.platform === 'win32' ? 'Get-Content marker.txt' : 'cat marker.txt', cwd: '' })).content, /here/);
 });
+
+test('edit misses name the likely cause and the nearest line, without guessing a repair', async (t) => {
+  const f = fixture(t);
+  const usage = "const USAGE = `usage:\n  ship <orderId> <sku>:<qty>\n  report\n  low`;\n\nfunction run() {\n    return 0;\n}\n";
+  f.put('cli.js', usage);
+  const escaped = bad(await f.call('edit', { path: 'cli.js', edits: [{ oldText: '  ship <orderId> <sku>:<qty>\\n  report', newText: 'x' }] }), /literal \\n or \\t escape sequences/);
+  assert.match(escaped.content, /^Could not find the exact text in cli\.js\./);
+  const indented = bad(await f.call('edit', { path: 'cli.js', edits: [{ oldText: '\treturn 0;\n}', newText: 'x' }] }), /resembles line 7 \(only its leading or trailing whitespace differs\): "    return 0;"/);
+  assert.ok(indented);
+  assert.doesNotMatch(bad(await f.call('edit', { path: 'cli.js', edits: [{ oldText: 'nowhere in this file', newText: 'x' }] })).content, /resembles|escape/);
+  assert.equal(f.get('cli.js'), usage, 'a miss never changes the file');
+});
