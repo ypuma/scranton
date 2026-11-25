@@ -318,3 +318,9 @@ test('a shell timeout above the 1800 s cap is read as milliseconds instead of fa
   for (const timeout of [1801, 9999, 1800001]) bad(await f.call(shell, { command: 'echo no', timeout }), /at most 1800 \(seconds\)/);
   assert.doesNotMatch(ok(await f.call(shell, { command: 'echo plain', timeout: 30 })).content, /milliseconds/);
 });
+
+test('shell cwd "" means the working directory instead of a failed call', async (t) => {
+  const f = fixture(t), shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  f.put('marker.txt', 'here');
+  assert.match(ok(await f.call(shell, { command: process.platform === 'win32' ? 'Get-Content marker.txt' : 'cat marker.txt', cwd: '' })).content, /here/);
+});

@@ -12,6 +12,7 @@ import { selectModel } from './model.js';
 import { errorText } from '../redact.js';
 import { canWriteOutside, createAccess } from '../access.js';
 import { runAgentWorkflow, definitionsFor } from './workflow.js';
+import { workspaceOverview } from './overview.js';
 
 export { AUTOMATIC_MODELS, selectModel } from './model.js';
 export { describeTool } from './workflow.js';
@@ -117,7 +118,9 @@ export function startAgent(options) {
     if (approvals && (!Array.isArray(approvals.tools) || !approvals.tools.every(t => typeof t === 'string') || !Number.isFinite(approvals.timeoutSeconds) || approvals.timeoutSeconds <= 0)) throw new Error('Invalid tool approvals configuration');
     const agentId = options.agentId ?? config.id ?? 'dwight';
     const instruct = text => text.includes(AGENT_MESSAGE) ? text : `${AGENT_MESSAGE}\n\n${text}`;
-    const message = instruct(options.message ?? (options.messages ? '' : await fs.readFile(options.hive.inboxPath(agentId), 'utf8')));
+    const freshInbox = !options.messages && options.overview !== false;
+    const inbox = options.message ?? (options.messages ? '' : await fs.readFile(options.hive.inboxPath(agentId), 'utf8'));
+    const message = freshInbox && !inbox.includes(AGENT_MESSAGE) ? `${AGENT_MESSAGE}\n\n${workspaceOverview(path.resolve(options.cwd))}\n\n${inbox}` : instruct(inbox);
     const messages = options.messages ? structuredClone(options.messages) : [{ role: 'user', content: message }];
     const firstUser = messages.find(item => item.role === 'user');
     if (typeof firstUser?.content === 'string') firstUser.content = instruct(firstUser.content);
@@ -125,7 +128,8 @@ export function startAgent(options) {
       if (!firstUser.content.some(block => block.type === 'text' && block.text.includes(AGENT_MESSAGE))) firstUser.content.unshift({ type: 'text', text: AGENT_MESSAGE });
     } else if (options.messages) messages.unshift({ role: 'user', content: AGENT_MESSAGE });
     const systemPrompt = options.systemPrompt ?? (options.systemPromptFile ? await fs.readFile(options.systemPromptFile, 'utf8') : '');
-    const script = await createAgentScript(options.scripted, { ...options, systemPrompt, agentId, message, env: binding.env });
+    // Scripted scenarios parse the inbox; the overview is model context, not part of their deterministic input.
+    const script = await createAgentScript(options.scripted, { ...options, systemPrompt, agentId, message: instruct(inbox), env: binding.env });
     if (script) { binding.llm = script.llm; binding.spawn ??= options.dependencies?.spawn ?? script.spawn; }
     const credentials = options.credentials ?? options.dependencies?.credentials ?? (options.model || options.llm || script || options.dependencies?.llm ? null : await registration.getCredentials());
     const model = options.model ?? script?.model ?? selectModel(config, credentials);

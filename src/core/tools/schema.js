@@ -5,7 +5,7 @@ const file = string({ minLength: 1 });
 const range = { path: file, limit: integer() };
 // Models often send "" for "here"; listing tools treat it like an omitted path.
 const listing = { path: string({ description: 'Directory or file to search; empty or omitted means the working directory.' }), limit: integer() };
-const shell = object({ command: string({ minLength: 1 }), timeout: { type: 'number', exclusiveMinimum: 0, description: 'Seconds, not milliseconds (default 120, at most 1800).' }, cwd: file }, ['command']);
+const shell = object({ command: string({ minLength: 1 }), timeout: { type: 'number', exclusiveMinimum: 0, description: 'Seconds, not milliseconds (default 120, at most 1800).' }, cwd: string({ description: 'Relative to the working directory; empty or omitted means the working directory.' }) }, ['command']);
 const replacement = object({ oldText: string(), newText: string() }, ['oldText', 'newText']);
 const definitions = [
   ['request_access', 'Request run-wide access to an absolute outside path (or ~/path). Scranton verifies human orders and asks for approval when needed. Outside writes are not covered by undo.', object({ path: file, mode: string({ enum: ['read', 'write'] }), reason: string({ minLength: 1 }) }, ['path', 'mode', 'reason'])],
