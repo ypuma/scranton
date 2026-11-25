@@ -30,10 +30,10 @@ function setup(t, { mode = '', milestones = plan, hitl, onBreaker = 'abort', max
   const orchestrator = new Orchestrator({ config, onBreaker, hitl, stdin: { isTTY: false }, stdout: { isTTY: false, write() {} },
     startRunner: options => {
       const role = options.agentId, milestone = options.milestone, cycle = options.cycle;
-      fs.appendFileSync(log, JSON.stringify({ type: 'start', role, milestone, cycle, sessionId: options.sessionId, instance: options.instanceId, cwd: options.cwd, hasM1: fs.existsSync(path.join(options.cwd, 'm1.txt')) }) + '\n');
+      fs.appendFileSync(log, JSON.stringify({ type: 'start', role, milestone, cycle, sessionId: options.sessionId, instance: options.instanceId, cwd: options.cwd, hasM1: fs.existsSync(path.join(options.cwd, 'm1.txt')), hasM2: fs.existsSync(path.join(options.cwd, 'm2.txt')), message: options.message }) + '\n');
       const gate = role === 'angela';
-      if (gate) fs.writeFileSync(path.join(options.cwd, 'qa-only.txt'), milestone);
-      const text = role === 'michael' ? '```json\n' + JSON.stringify({milestones}) + '\n```\n[PLAN_READY]' : mode === 'blocked' ? '[BLOCKED]' : role === 'dwight' ? '[TASK_COMPLETE]' : mode === 'flaky' && cycle === 1 ? '[TEST_FAILED]' : '[TEST_PASSED]';
+      if (gate) fs.writeFileSync(path.join(options.cwd, 'qa-only.txt'), String(milestone));
+      const text = role === 'michael' ? '```json\n' + JSON.stringify({milestones}) + '\n```\n[PLAN_READY]' : mode === 'blocked' ? '[BLOCKED]' : role === 'dwight' ? '[TASK_COMPLETE]' : mode === 'flaky' && cycle === 1 ? '[TEST_FAILED]' : mode === 'combined-fails' && !milestone ? 'npm test: 1 failing\n[TEST_FAILED]' : '[TEST_PASSED]';
       const turns = [];
       if (role === 'dwight' && mode !== 'blocked') turns.push({delayMs: delays ? 180 : 0, toolCalls: [{id: 'write', name: 'write', arguments: {path: milestone + '.txt', content: milestone}}]});
       turns.push({text, delayMs: delays && role !== 'michael' ? 240 : 0});
@@ -331,4 +331,43 @@ test('chat attempt limit gives accepted spool IDs a bounded rejected transcript 
   assert.equal(fs.readdirSync(router.spool).length, 0);
   assert.equal(router.instances.get('dwight-m1').queue.length, 1, 'rejected attempt is not sent');
   await router.close();
+});
+
+const pair = [{ title: 'One', dependsOn: [] }, { title: 'Two', dependsOn: [] }];
+
+test('parallel milestones are told what their checkout lacks, and QA checks the combined result once', async (t) => {
+  const { config, log, orchestrator } = setup(t, { milestones: pair, delays: false });
+  const result = await orchestrator.run('Build independent files');
+  assert.equal(result.status, 'success', result.summary);
+  const starts = readLog(log).filter((e) => e.type === 'start');
+  for (const [id, other] of [['m1', 'm2'], ['m2', 'm1']]) for (const role of ['dwight', 'angela']) {
+    const inbox = starts.find((e) => e.role === role && e.milestone === id).message;
+    assert.match(inbox, new RegExp(`## Parallel milestones[\\s\\S]*${other} runs in parallel and is not in it`), `${role}-${id}`);
+    assert.match(inbox, /never report \[BLOCKED\] because another milestone's changes are missing/);
+  }
+  const check = starts.filter((e) => e.role === 'angela' && !e.milestone);
+  assert.equal(check.length, 1);
+  assert.match(check[0].message, /# Integration check: the combined result[\s\S]*m1, m2 ran in parallel/);
+  assert.ok(check[0].hasM1 && check[0].hasM2, 'the check runs on the integrated result');
+  const events = readEvents(config.hiveDir);
+  assert.ok(events.find((e) => e.type === 'log' && /Integration check passed/.test(e.message)));
+  assert.ok(events.findIndex((e) => e.type === 'agent_finished' && e.instanceId === 'angela') > events.findLastIndex((e) => e.type === 'milestone_integrated'));
+  assert.equal(fs.existsSync(path.join(config.workspace, 'qa-only.txt')), false, 'the check cannot change the workspace');
+});
+
+test('a failed check of the combined result makes the run partial instead of success', async (t) => {
+  const { orchestrator } = setup(t, { milestones: pair, delays: false, mode: 'combined-fails' });
+  const result = await orchestrator.run('Build independent files');
+  assert.equal(result.status, 'partial');
+  assert.match(result.summary, /^All 2 milestones passed, but the integration check failed: \[TEST_FAILED\] npm test: 1 failing$/);
+});
+
+test('no extra check when a later milestone builds on all parallel work, or nothing runs in parallel', async (t) => {
+  for (const [milestones, maxParallel] of [[plan, 2], [pair, 1]]) {
+    const { log, orchestrator } = setup(t, { milestones, maxParallel, delays: false });
+    assert.equal((await orchestrator.run('Build files')).status, 'success');
+    const starts = readLog(log).filter((e) => e.type === 'start');
+    assert.equal(starts.filter((e) => e.role === 'angela' && !e.milestone).length, 0);
+    if (maxParallel === 1) assert.doesNotMatch(starts.find((e) => e.role === 'dwight').message, /Parallel milestones/);
+  }
 });

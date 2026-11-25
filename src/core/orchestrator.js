@@ -16,7 +16,7 @@ import { pollStop, rejectResponse, waitForResponse } from './file-control.js';
 import { EventRecorder } from './events.js';
 import { HITL_OPTIONS, createTerminalHitl, isInteractive } from './hitl.js';
 import { Hive } from './hive.js';
-import { dwightMessage, gateBugReport, handoffBody, humanNote, planRequestBody, progressRequestBody, summaryLine } from './messages.js';
+import { dwightMessage, gateBugReport, handoffBody, humanNote, integrationCheckBody, planRequestBody, progressRequestBody, summaryLine } from './messages.js';
 import { startAgent, agentAppVersion } from './agent/index.js';
 import { fallbackPlan, parsePlan, planToMarkdown } from './plan.js';
 import { clip, excerpt, oneLine } from './util.js';
@@ -208,6 +208,7 @@ export class Orchestrator {
         status: incomplete === 0 ? 'success' : 'partial',
         summary: incomplete === 0 ? `All ${passed} milestone${passed === 1 ? '' : 's'} passed` : counts.map(([status, count]) => `${count} ${status}`).join(', ')
       };
+      if (incomplete === 0 && passed > 1 && this.integrationGap && this.worktrees && this.gates.includes('angela')) result = await this.#integrationCheck(plan, result);
       }
       }
     } catch (err) {
@@ -269,7 +270,12 @@ export class Orchestrator {
   }
 
   #publishPlan(plan) {
-    this.coordination = (this.config.execution?.maxParallel ?? 1) > 1 && Orchestrator.independentPair(plan.milestones);
+    const parallel = (this.config.execution?.maxParallel ?? 1) > 1 ? Orchestrator.unordered(plan.milestones) : new Map();
+    this.parallelTo = parallel;
+    this.coordination = [...parallel.values()].some((ids) => ids.length > 0);
+    // A milestone that builds on all others is gated on the final combined result already.
+    const reach = Orchestrator.prerequisites(plan.milestones);
+    this.integrationGap = this.coordination && !plan.milestones.some((m) => reach.get(m.id).size === plan.milestones.length - 1);
     this.hive.writePlan({ runId: this.runId, request: this.request, plan, markdown: planToMarkdown(this.request, plan) });
     this.emit('plan_ready', { milestones: plan.milestones });
   }
@@ -342,6 +348,28 @@ export class Orchestrator {
     } finally { this.chat.finish('michael'); }
   }
 
+  // Parallel milestones were each verified without the others' changes; check their combination once.
+  async #integrationCheck(plan, result) {
+    this.#register('angela');
+    try {
+      this.setStatus('angela', 'thinking', 'Checking the combined result...');
+      this.#deliver({ to: 'angela', from: 'michael', kind: 'handoff', body: integrationCheckBody({ request: this.request, milestones: plan.milestones, parallel: this.parallelTo }), summary: 'Integration check of the parallel milestones' });
+      const r = await this.#runAgent('angela', { milestone: null, cycle: null });
+      if (r.text) this.reports.set('angela-integration', r.text);
+      if (r.ok && r.keyword === 'TEST_PASSED') {
+        this.log('info', `Integration check passed: ${summaryLine(r.text) || 'the combined result works'}`);
+        return result;
+      }
+      const reason = !r.ok ? `the QA Tester could not run: ${r.failure.message}` : `[${r.keyword ?? 'no status keyword'}] ${summaryLine(r.text)}`;
+      this.log('warn', `Integration check failed: ${reason}`);
+      return { status: 'partial', summary: `${result.summary}, but the integration check failed: ${reason}` };
+    } catch (err) {
+      if (err instanceof RunAborted || this.aborting) throw err;
+      this.log('warn', `Integration check unavailable: ${err.message}`);
+      return { status: 'partial', summary: `${result.summary}, but the integration check could not run: ${err.message}` };
+    } finally { this.chat.finish('angela'); }
+  }
+
   // ---- milestones -----------------------------------------------------------------------
 
   async #runMilestone(m, index, total, completed) {
@@ -366,7 +394,9 @@ export class Orchestrator {
     };
     this.emit('milestone_started', { milestoneId: m.id, index, total, title: m.title });
     this.setStatus('michael', 'waiting', `Overseeing ${m.id}: ${m.title}`);
-    const ctx = { milestone: m, request: this.request, completed, chatContext: this.developerContext };
+    // Shared mode has one working tree, so parallel milestones do see each other there.
+    const parallel = this.worktrees ? this.parallelTo?.get(m.id) ?? [] : [];
+    const ctx = { milestone: m, request: this.request, completed, chatContext: this.developerContext, parallel };
     let stage = 0;
     let cycle = 0;
     let failed = 0;
@@ -491,7 +521,7 @@ export class Orchestrator {
             stage = 0;
             phase = 'angela';
             needDeliver = true;
-            inbox = { kind: 'handoff', from: 'dwight', body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: 'angela', definition: this.roleMap.angela, changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }) ?? null, changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null }), summary: `${this.#subject('dwight')} finished ${m.id}: ${summaryLine(r.text)}` };
+            inbox = { kind: 'handoff', from: 'dwight', body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: 'angela', definition: this.roleMap.angela, changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }) ?? null, changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null, parallel }), summary: `${this.#subject('dwight')} finished ${m.id}: ${summaryLine(r.text)}` };
           } else {
             try {
               if (this.worktrees) await this.worktrees.snapshotWorktree({ agent: 'dwight', milestoneId: m.id });
@@ -523,7 +553,7 @@ export class Orchestrator {
                 const preparation = preparations[i];
                 if (preparation.status === 'rejected') throw preparation.reason;
                 if (preparation.value) throw preparation.value;
-                this.#deliver({ to: agent, milestone: m.id, cycle, ...inbox, body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: agent, definition: this.roleMap[agent], isolation: this.config.execution.isolation, docker: this.config.execution.sandbox?.mode === 'docker', changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }), changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null }) });
+                this.#deliver({ to: agent, milestone: m.id, cycle, ...inbox, body: handoffBody({ milestone: m, request: this.request, cycle, dwightReport, role: agent, definition: this.roleMap[agent], isolation: this.config.execution.isolation, docker: this.config.execution.sandbox?.mode === 'docker', changedFiles: this.worktrees?.changedFiles({ milestoneId: m.id }), changedContents: this.worktrees?.changedContents({ milestoneId: m.id }) ?? null, parallel }) });
                 const result = await this.#runAgent(agent, { milestone: m.id, cycle });
                 this.emit('gate_result', { milestoneId: m.id, cycle, stage, agent, instanceId: `${agent}-${m.id}`, result: !result.ok ? 'error' : result.keyword === 'BLOCKED' ? 'blocked' : result.keyword === this.passes[agent] ? 'passed' : 'failed', keyword: result.keyword ?? null });
                 return result;
@@ -620,12 +650,23 @@ export class Orchestrator {
   #concurrent() { return this.coordination === true; }
 
   static independentPair(milestones) {
+    return [...Orchestrator.unordered(milestones).values()].some((ids) => ids.length > 0);
+  }
+
+  /** Every milestone's transitive prerequisites. */
+  static prerequisites(milestones) {
     const reach = new Map(milestones.map((m, i) => [m.id, new Set(m.dependsOn ?? (i ? [milestones[i - 1].id] : []))]));
     for (let changed = true; changed;) {
       changed = false;
       for (const deps of reach.values()) for (const dep of [...deps]) for (const next of reach.get(dep) ?? []) if (!deps.has(next)) { deps.add(next); changed = true; }
     }
-    return milestones.some((a, i) => milestones.slice(i + 1).some((b) => !reach.get(a.id).has(b.id) && !reach.get(b.id).has(a.id)));
+    return reach;
+  }
+
+  /** For each milestone, the milestones with no prerequisite path either way: they may run beside it. */
+  static unordered(milestones) {
+    const reach = Orchestrator.prerequisites(milestones);
+    return new Map(milestones.map((a) => [a.id, milestones.filter((b) => b.id !== a.id && !reach.get(a.id).has(b.id) && !reach.get(b.id).has(a.id)).map((b) => b.id)]));
   }
 
   #deliver({ to, from, kind, body, summary, milestone = null, cycle = null }) {

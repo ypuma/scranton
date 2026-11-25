@@ -20,6 +20,7 @@ export function planRequestBody(request, conversation = false) {
     '# Planning request',
     '',
     'Break the following request into 1-7 small, independently testable milestones with explicit dependsOn prerequisite IDs. Use [] only for genuinely independent, non-overlapping work.',
+    'Write each milestone\'s acceptance criteria so they can be checked with only its own changes and its dependsOn prerequisites; Scranton verifies the combined result of parallel milestones itself.',
     'Inspect the workspace (your current directory) first if it already contains code.',
     '',
     ...(conversation ? ['## Direct answer', '', 'If the request is a question, inquiry about the codebase, or needs no file changes, inspect the workspace with your read tools, answer directly, and end with [ANSWER_READY] on its own last line. Do NOT output a milestones JSON block. If changes are needed, plan milestones as normal and end with [PLAN_READY]. Never create or modify files while answering.', ''] : []),
@@ -51,14 +52,22 @@ const DWIGHT_INTRO = {
   feedback: 'A human intervened. Follow their feedback, then make sure every acceptance criterion holds.'
 };
 
+// Parallel milestones do not see each other's changes; say so, so nobody waits for or blocks on them.
+function parallelSection(parallel) {
+  if (!Array.isArray(parallel) || !parallel.length) return [];
+  return ['## Parallel milestones', '', `Your checkout contains this milestone's prerequisites and its own changes only. ${parallel.map((id) => String(id).replace(/[^\w-]/g, '')).join(', ')} run${parallel.length === 1 ? 's' : ''} in parallel and ${parallel.length === 1 ? 'is' : 'are'} not in it. Scranton checks the combined result after the last milestone. Judge every criterion against this checkout, including any that mention the integrated or combined result, and never report [BLOCKED] because another milestone's changes are missing.`];
+}
+
 /** The Developer's inbox. Sessions are fresh per run, so every message carries the full milestone context. */
-export function dwightMessage({ kind, milestone: m, request, completed = [], angelaReport = null, gateReports = null, humanFeedback = null, note = null, chatContext = '' }) {
+export function dwightMessage({ kind, milestone: m, request, completed = [], angelaReport = null, gateReports = null, humanFeedback = null, note = null, chatContext = '', parallel = null }) {
   const parts = [`# ${kind === 'task' ? 'Task' : kind === 'bug_report' ? 'Bug report' : 'Feedback'}: milestone ${m.id} - ${m.title}`, '', DWIGHT_INTRO[kind === 'bug_report' && !gateReports ? 'legacy_bug_report' : kind]];
   if (humanFeedback) parts.push('', '## Human feedback', '', humanFeedback);
   if (note) parts.push('', `## Note from ${roleInSentence('michael')}`, '', note);
   if (gateReports) for (const { agent, text, name, title } of gateReports) parts.push('', `## ${name ?? ROLE_NAMES[agent]}'s ${title ?? { oscar: 'Review', hank: 'Security', angela: 'QA' }[agent]} report`, '', text);
   if (angelaReport) parts.push('', `## ${ROLE_NAMES.angela}'s last QA report`, '', angelaReport);
   parts.push('', '## Milestone', '', m.description, '', '## Acceptance criteria', '', criteriaList(m));
+  const concurrent = parallelSection(parallel);
+  if (concurrent.length) parts.push('', ...concurrent);
   parts.push('', '## Overall request (context only)', '', request);
   if (completed.length) parts.push('', '## Already completed milestones', '', completed.map((c) => `- ${c}`).join('\n'));
   if (typeof chatContext === 'string' && chatContext.trim()) parts.push('', '## Conversation so far (context only; your task is the milestone above)', '', '<conversation-context>', chatContext.replace(/<\s*\/?\s*conversation-context\s*>/gi, '[conversation-context]'), '</conversation-context>');
@@ -83,7 +92,7 @@ function contentsSection(contents) {
   return out;
 }
 
-export function handoffBody({ milestone: m, request, cycle, dwightReport, role = 'angela', definition = null, changedFiles = null, changedContents = null, isolation = 'worktree', docker = false }) {
+export function handoffBody({ milestone: m, request, cycle, dwightReport, role = 'angela', definition = null, changedFiles = null, changedContents = null, isolation = 'worktree', docker = false, parallel = null }) {
   const purpose = { oscar: 'review milestone', hank: 'security audit of milestone', angela: 'verify milestone' }[role] ?? (definition?.kind === 'gate' ? 'review milestone' : null);
   const instruction = {
     oscar: `${Developer} reports the milestone as complete. Review the changes for correctness, edge cases, error handling, regressions, maintainability, and test coverage; do not create or modify files in the project.`,
@@ -120,6 +129,7 @@ export function handoffBody({ milestone: m, request, cycle, dwightReport, role =
     '',
     criteriaList(m),
     '',
+    ...(parallel?.length ? [...parallelSection(parallel), ''] : []),
     ...guidance,
     ...files,
     ...contentsSection(changedContents),
@@ -127,6 +137,29 @@ export function handoffBody({ milestone: m, request, cycle, dwightReport, role =
     '',
     dwightReport,
     '',
+    '## Overall request (context only)',
+    '',
+    request
+  ].join('\n');
+}
+
+/** The QA Tester's one check of the combined result after milestones that ran in parallel all passed. */
+export function integrationCheckBody({ request, milestones, parallel }) {
+  const together = [...new Set([...parallel].flatMap(([id, ids]) => (ids.length ? [id, ...ids] : [])))].sort();
+  return [
+    '# Integration check: the combined result',
+    '',
+    `Every milestone passed its own gates, but ${together.join(', ')} ran in parallel and were each verified without the others' changes. Your checkout is the combined result Scranton integrated into the workspace. Verify that it works as a whole; do not create or modify files in the project.`,
+    '',
+    '- Run the project\'s complete automated test suite.',
+    '- Check criteria that span milestones, and smoke-run the program where the parallel milestones meet.',
+    '- Do not re-verify each criterion that passed in isolation.',
+    '',
+    'End with [TEST_PASSED] when the combination works, or [TEST_FAILED] with the failing command and output.',
+    '',
+    '## Milestones',
+    '',
+    ...milestones.map((m) => `### ${m.id} - ${m.title}\n\n${criteriaList(m)}\n`),
     '## Overall request (context only)',
     '',
     request
