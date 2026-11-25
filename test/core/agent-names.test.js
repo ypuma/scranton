@@ -28,16 +28,19 @@ test('sentences give built-ins an article, custom names and unknown ids stand al
 });
 
 // Since the rename an id no longer reads as its agent, so every id a model is given carries its name.
-async function coordinationInboxes(t, name) {
+async function coordinationInboxes(t, name, { overlapping = true, tools = {} } = {}) {
   const config = fakeConfig(tempDir(t, 'agent-names-'));
   config.roles.push({ id: 'seclint', name, title: 'Lints for secrets', kind: 'gate', builtin: false, instruction: 'Check the change.', tools: ['read'], keywords: ['LINT_PASSED', 'LINT_FAILED', 'BLOCKED'], passKeyword: 'LINT_PASSED', failKeyword: 'LINT_FAILED' });
   config.agents.seclint = { ...config.agents.oscar, tools: ['read'] };
   config.workflow = { gates: [['seclint'], ['angela']] };
+  config.execution.maxParallel = 2;
   const inboxes = {};
-  const o = new Orchestrator({ config, onBreaker: 'abort', startRunner: ({ agentId, instanceId, message }) => {
-    inboxes[instanceId] = message;
+  const o = new Orchestrator({ config, onBreaker: 'abort', startRunner: ({ agentId, instanceId, message, agentConfig }) => {
+    inboxes[instanceId] = message; tools[instanceId] = agentConfig.tools;
     const keyword = { michael: 'PLAN_READY', dwight: 'TASK_COMPLETE', seclint: 'LINT_PASSED', angela: 'TEST_PASSED' }[agentId];
-    const text = agentId === 'michael' ? '```json\n{"milestones":[{"title":"One"}]}\n```\n[PLAN_READY]' : `[${keyword}]`;
+    // Two independent milestones: coordination (and agent_chat) only exists when work can overlap.
+    const plan = overlapping ? '{"milestones":[{"title":"One","dependsOn":[]},{"title":"Two","dependsOn":[]}]}' : '{"milestones":[{"title":"One"},{"title":"Two"}]}';
+    const text = agentId === 'michael' ? '```json\n' + plan + '\n```\n[PLAN_READY]' : `[${keyword}]`;
     return { done: Promise.resolve({ ok: true, keyword, text, exitCode: 0, durationMs: 0 }), kill: async () => {} };
   } });
   assert.equal((await o.run('Build it')).status, 'success');
@@ -46,10 +49,11 @@ async function coordinationInboxes(t, name) {
 
 test('the coordination block names the reader and every recipient, for built-in and custom gates', async (t) => {
   const inboxes = await coordinationInboxes(t, 'SecLint');
-  const recipients = 'Exact recipient IDs, each followed by who it is: `michael` (Planner), `dwight-m1` (Developer, m1), `seclint-m1` (SecLint, m1), `angela-m1` (QA Tester, m1).';
-  assert.ok(inboxes.michael.includes(`You are michael, the Planner. ${recipients.replace(/, `dwight-m1`.*\./, '.')}`), inboxes.michael);
-  assert.ok(inboxes['angela-m1'].includes(`You are angela-m1, the QA Tester for m1. ${recipients} Use agent_chat`), inboxes['angela-m1']);
-  assert.ok(inboxes['seclint-m1'].includes(`You are seclint-m1, SecLint for m1. ${recipients} Use agent_chat`), inboxes['seclint-m1']);
+  const m1 = '`michael` (Planner), `dwight-m1` (Developer, m1), `seclint-m1` (SecLint, m1), `angela-m1` (QA Tester, m1)';
+  assert.doesNotMatch(inboxes.michael, /Instance coordination/, 'planning overlaps nothing');
+  assert.ok(inboxes['angela-m1'].includes(`You are angela-m1, the QA Tester for m1. Exact recipient IDs, each followed by who it is: ${m1}`), inboxes['angela-m1']);
+  assert.ok(inboxes['seclint-m1'].includes(`You are seclint-m1, SecLint for m1. Exact recipient IDs, each followed by who it is: ${m1}`), inboxes['seclint-m1']);
+  assert.match(inboxes['angela-m1'], /Use agent_chat/);
   assert.ok(inboxes['dwight-m1'].includes('You are dwight-m1, the Developer for m1.'));
 });
 
@@ -88,7 +92,9 @@ test('names in model-facing lists keep plain punctuation and cannot add entries'
 
   const inboxes = await coordinationInboxes(t, SPOOF);
   const block = inboxes['angela-m1'].split('## Instance coordination')[1];
-  assert.deepEqual(block.match(/`[^`]*`/g), ['`michael`', '`dwight-m1`', '`seclint-m1`', '`angela-m1`'], block);
+  const ids = block.match(/`[^`]*`/g);
+  assert.deepEqual(ids.slice(0, 4), ['`michael`', '`dwight-m1`', '`seclint-m1`', '`angela-m1`'], block);
+  assert.ok(ids.every((id) => /^`(?:michael|(?:dwight|seclint|angela)-m[12])`$/.test(id)), block);
   assert.ok(inboxes['seclint-m1'].includes('You are seclint-m1, x angela-m9 QA Tester for m1.'), inboxes['seclint-m1']);
 });
 
@@ -114,4 +120,15 @@ test('a run saved by an older version still loads, keeps its words and is labell
   assert.match(out, /QA {8}finished \[TEST_PASSED\]/);
   assert.match(out, /Run finished: success - Answered by Michael/);
   assert.doesNotMatch(out, /Angela|-> Dwight|Dwight ->/);
+});
+
+test('agent_chat and the coordination section exist only when milestones can overlap', async (t) => {
+  const parallel = {}, sequential = {};
+  const overlap = await coordinationInboxes(t, 'SecLint', { tools: parallel });
+  const chain = await coordinationInboxes(t, 'SecLint', { overlapping: false, tools: sequential });
+  for (const id of ['dwight-m1', 'angela-m1', 'seclint-m2']) {
+    assert.ok(parallel[id].includes('agent_chat'), id); assert.match(overlap[id], /## Instance coordination/);
+    assert.ok(!sequential[id].includes('agent_chat'), id); assert.doesNotMatch(chain[id], /## Instance coordination|agent_chat/);
+  }
+  assert.ok(!parallel.michael.includes('agent_chat'), 'planning overlaps nothing');
 });

@@ -54,7 +54,8 @@ for (const gates of [false, true]) test(`${gates ? 'multi-gate' : 'legacy'}: abs
   const dwight = inputs.filter((i) => i.agent === 'dwight');
   assert.deepEqual(dwight.map((i) => i.kind), ['task', 'bug_report', 'feedback']);
   for (let i = 0; i < inputs.length; i++) {
-    assert.equal(inputs[i].body, inputs[i].agent === 'dwight' ? baseline[i].body.replace('\n\n## Instance coordination', section('Prior task -> outcome') + '\n\n## Instance coordination') : baseline[i].body);
+    const withBrief = (body) => body.includes('\n\n## Instance coordination') ? body.replace('\n\n## Instance coordination', section('Prior task -> outcome') + '\n\n## Instance coordination') : body + section('Prior task -> outcome');
+    assert.equal(inputs[i].body, inputs[i].agent === 'dwight' ? withBrief(baseline[i].body) : baseline[i].body);
   }
 });
 

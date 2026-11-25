@@ -269,6 +269,7 @@ export class Orchestrator {
   }
 
   #publishPlan(plan) {
+    this.coordination = (this.config.execution?.maxParallel ?? 1) > 1 && Orchestrator.independentPair(plan.milestones);
     this.hive.writePlan({ runId: this.runId, request: this.request, plan, markdown: planToMarkdown(this.request, plan) });
     this.emit('plan_ready', { milestones: plan.milestones });
   }
@@ -615,11 +616,24 @@ export class Orchestrator {
 
   // ---- agents and mail ------------------------------------------------------------------
 
+  // Decided once per plan (not from timing): some pair of milestones may run at the same time.
+  #concurrent() { return this.coordination === true; }
+
+  static independentPair(milestones) {
+    const reach = new Map(milestones.map((m, i) => [m.id, new Set(m.dependsOn ?? (i ? [milestones[i - 1].id] : []))]));
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const deps of reach.values()) for (const dep of [...deps]) for (const next of reach.get(dep) ?? []) if (!deps.has(next)) { deps.add(next); changed = true; }
+    }
+    return milestones.some((a, i) => milestones.slice(i + 1).some((b) => !reach.get(a.id).has(b.id) && !reach.get(b.id).has(a.id)));
+  }
+
   #deliver({ to, from, kind, body, summary, milestone = null, cycle = null }) {
     this.#checkAbort();
     const instanceId = milestone && (kind === 'progress' || ['dwight', ...this.workflow.gates.flat()].includes(to)) ? `${to}-${milestone}` : to;
     const reader = `${roleInSentence(to, promptName(this.names[to], to))}${instanceId === to ? '' : ` for ${milestone}`}`;
-    if (to !== 'human' && kind !== 'report_request') body += `\n\n## Instance coordination\n\nYou are ${instanceId}, ${reader}. Exact recipient IDs, each followed by who it is: ${this.chat?.recipients() ?? ''}. Use agent_chat for short coordination; queued is not delivered.\n`;
+    // agent_chat only helps while other milestones run at the same time; otherwise it is dead text on every call.
+    if (to !== 'human' && kind !== 'report_request' && this.#concurrent()) body += `\n\n## Instance coordination\n\nYou are ${instanceId}, ${reader}. Exact recipient IDs, each followed by who it is: ${this.chat?.recipients() ?? ''}. Use agent_chat for short coordination; queued is not delivered.\n`;
     const file = this.hive.deliver({ to: instanceId, from, kind, runId: this.runId, milestone, cycle, body });
     this.emit('hive_write', { from, to, file, kind, summary, instanceId, milestoneId: milestone, cycle });
   }
@@ -645,7 +659,8 @@ export class Orchestrator {
     const invocationKey = `${baseKey}/${attempt > 1 && purpose === 'plan' ? 'plan-retry/' : ''}attempt-${attempt}`;
     this.emit('instance_started', { ...instance, instanceId, invocationKey, worktree: this.worktrees ? instance.worktree : null });
     const role = this.roleMap[agentId];
-    const agentConfig = { ...this.config.agents[agentId], id: agentId, kind: role.kind, keywords: progress ? ['PROGRESS', 'STALLED'] : role.keywords };
+    const configured = this.config.agents[agentId];
+    const agentConfig = { ...configured, ...(this.#concurrent() && configured.tools && !configured.tools.includes('agent_chat') ? { tools: [...configured.tools, 'agent_chat'] } : {}), id: agentId, kind: role.kind, keywords: progress ? ['PROGRESS', 'STALLED'] : role.keywords };
     const writable = canWriteOutside(agentConfig);
     let sandbox, tempDir;
     try {

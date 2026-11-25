@@ -110,7 +110,7 @@ test('agent: isolated single run writes an audited inbox and prints text + keywo
   const inbox = parseMessage(fs.readFileSync(path.join(r.dir, 'hive', 'dwight', 'inbox.md'), 'utf8'));
   assert.deepEqual([inbox.header.from, inbox.header.kind], ['human', 'task']);
   assert.match(inbox.body, /^implement something small/);
-  assert.match(inbox.body, /You are dwight/);
+  assert.doesNotMatch(inbox.body, /Instance coordination|agent_chat/, 'a single agent has nobody to coordinate with');
   assert.ok(fs.existsSync(path.join(r.dir, 'hive', 'events.jsonl')));
   assert.ok(fs.existsSync(path.join(r.dir, 'hive', 'state.json')));
   assert.equal(fs.existsSync(path.join(r.dir, 'hive', 'control', 'owner.json')), false);
