@@ -272,19 +272,7 @@ fn supervise(handle: tauri::AppHandle) {
     });
 }
 
-// WebKitGTK's DMABUF renderer stalls painting and the first keystrokes on NVIDIA's proprietary driver.
-// An explicit WEBKIT_DISABLE_DMABUF_RENDERER (including "0") always wins.
-#[cfg(target_os = "linux")]
-fn linux_webkit_workarounds() {
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia").exists() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    }
-}
-
 fn main() {
-    // Before any thread or webview exists, so the environment change is not racy.
-    #[cfg(target_os = "linux")]
-    linux_webkit_workarounds();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
