@@ -14,7 +14,9 @@ Choose your package from the [latest release](https://github.com/ypuma/scranton/
 
 macOS and Linux packages have only been verified in automated CI: native builds, sandbox tests, and packaged app-server and Pipeline smoke tests. They have not been installed and tested on real machines. Installation, Linux desktop GUI behavior, and the macOS and Linux update flows are unverified.
 
-Keep Git available. Team uses Seatbelt on macOS and requires an installed, usable `bwrap` on Linux. [Dictation](voice.md) and the [Pipeline Scranton sandbox](pipeline.md#check-and-setup-sandboxes) are Windows-only; Pipeline runs on macOS and Linux need Docker or explicit trusted host execution. Host execution is not OS isolation.
+Keep Git available. Team uses Seatbelt on macOS and requires an installed, usable `bwrap` on Linux; the [Pipeline Scranton sandbox](pipeline.md#check-and-setup-sandboxes) also uses `bwrap` on Linux. [Dictation](voice.md) is Windows-only, and Pipeline runs on macOS need Docker or explicit trusted host execution. Host execution is not OS isolation.
+
+On Linux with NVIDIA's proprietary driver, the app sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before its window opens, because WebKitGTK's DMABUF renderer can make the window lag, including a delay on the first keystroke. Set the variable yourself (for example to `0`) to override it. If typing still lags on another GPU, try starting the app with `WEBKIT_DISABLE_DMABUF_RENDERER=1` or `WEBKIT_DISABLE_COMPOSITING_MODE=1` and report which one helps.
 
 ## Dashboards
 
