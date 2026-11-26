@@ -1,5 +1,5 @@
 """Small cross-process file lock used for append-only journals."""
-import os
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -22,12 +22,12 @@ def file_lock(path: Path) -> Iterator[None]:
         while True:
             try:
                 stream.seek(0)
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
                     msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -37,9 +37,9 @@ def file_lock(path: Path) -> Iterator[None]:
             yield
         finally:
             stream.seek(0)
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)

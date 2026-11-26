@@ -60,6 +60,7 @@ def _read_log(log_path: str, run_dir: Path, redactor: Redactor, limit: int) -> t
     non-regular files, swaps during the read and binary content. -> (redacted text, truncated) or None."""
     import os
     import stat
+    import sys
 
     try:
         root = run_dir.resolve(strict=True)
@@ -69,8 +70,11 @@ def _read_log(log_path: str, run_dir: Path, redactor: Redactor, limit: int) -> t
             return None
         chain = [root, *reversed(path.parents[:len(path.parents) - len(root.parents) - 1]), path]
         def safe() -> bool:
-            return all(not p.is_symlink() and not (p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                       if os.name == "nt" else False) for p in chain)
+            if any(p.is_symlink() for p in chain):
+                return False
+            if sys.platform == "win32":
+                return not any(p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT for p in chain)
+            return True
         if not safe():
             return None
         before = path.stat()

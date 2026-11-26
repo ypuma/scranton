@@ -5,6 +5,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -47,7 +48,12 @@ class ProcResult:
 
 
 class _Job:
+    api: Any
+    handle: Any
+
     def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Job Objects exist only on Windows")
         from ctypes import wintypes as w
 
         class Basic(ctypes.Structure):
@@ -65,7 +71,7 @@ class _Job:
                         ("job_mem", ctypes.c_size_t), ("peak_process", ctypes.c_size_t),
                         ("peak_job", ctypes.c_size_t)]
 
-        self.api: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         self.api.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
         self.api.CreateJobObjectW.restype = w.HANDLE
         self.api.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
@@ -79,7 +85,9 @@ class _Job:
             raise OSError("Cannot create process Job Object")
 
     def assign_resume(self, proc: subprocess.Popen[bytes]) -> None:
-        handle = proc._handle  # type: ignore[attr-defined]
+        if sys.platform != "win32":
+            raise OSError("Job Objects exist only on Windows")
+        handle = proc._handle  # type: ignore[attr-defined, unused-ignore]  # Windows-only field
         if not self.api.AssignProcessToJobObject(self.handle, int(handle)):
             raise OSError("Cannot assign process to Job Object")
         ntdll: Any = ctypes.WinDLL("ntdll")
@@ -118,7 +126,7 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
         comspec, tail_arg = shim
         command = f'"{comspec}" /d /s /c {tail_arg}'
     started = time.monotonic()
-    job = _Job() if os.name == "nt" else None
+    job = _Job() if sys.platform == "win32" else None
     proc: subprocess.Popen[bytes] | None = None
     tail = bytearray()
     log = bytearray()
@@ -172,9 +180,9 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
         # Close ownership even on normal parent exit: a daemon grandchild is not allowed to escape.
         if job:
             job.close()
-        else:
+        elif sys.platform != "win32":
             try:
-                os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         proc.wait(timeout=10)
