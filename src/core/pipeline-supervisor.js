@@ -23,6 +23,19 @@ const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function pipelineFields(value, allowed) {
   if (!object(value) || Object.keys(value).some((k) => !allowed.includes(k))) throw fail(400, 'Unexpected request field');
 }
+// Catalogue list prices, so the engine can estimate cost; unknown or ambiguous models stay unpriced (null cost).
+export function pipelinePricing(choices, catalog = llmModels) {
+  const pricing = {}, ambiguous = new Set();
+  for (const choice of Object.values(choices ?? {})) {
+    const cost = catalog.find((m) => m.provider === choice.provider && m.id === choice.model)?.cost;
+    if (!cost || !Number.isFinite(cost.input) || !Number.isFinite(cost.output) || cost.input < 0 || cost.output < 0) { ambiguous.add(choice.model); continue; }
+    const price = { input_per_mtok: cost.input, output_per_mtok: cost.output }, prior = pricing[choice.model];
+    if (prior && (prior.input_per_mtok !== price.input_per_mtok || prior.output_per_mtok !== price.output_per_mtok)) ambiguous.add(choice.model);
+    pricing[choice.model] = price;
+  }
+  for (const model of ambiguous) delete pricing[model];
+  return pricing;
+}
 export function tokenizePipelineCommand(text) {
   if (typeof text !== 'string' || text.length > 8192 || /[\0\r\n]/.test(text)) throw fail(400, 'Invalid command');
   const argv = []; let token = '', quote = '', begun = false;
@@ -297,7 +310,8 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     const { models, extra } = await credentials(body.models);
     await nativeMode();
     const image = await dockerImage();
-    const operator = { schema: 1, ...settings, models, limits: { max_replans: body.replans ?? 1 }, execution: { max_parallel_steps: body.parallelSteps ?? 1 }, sandbox: { mode: sandbox.mode, ...(sandbox.mode === 'docker' ? { docker: { image } } : sandbox.mode === 'scranton' ? { windows_mode: windowsMode } : {}) }, checks, setup, ...(checks.length ? {} : { allow_no_checks: true }), approvals: body.approvals ?? { plan: 'always' }, review: { enabled: body.review ?? true } };
+    const pricing = pipelinePricing(body.models);
+    const operator = { schema: 1, ...settings, models, ...(Object.keys(pricing).length ? { pricing } : {}), limits: { max_replans: body.replans ?? 1 }, execution: { max_parallel_steps: body.parallelSteps ?? 1 }, sandbox: { mode: sandbox.mode, ...(sandbox.mode === 'docker' ? { docker: { image } } : sandbox.mode === 'scranton' ? { windows_mode: windowsMode } : {}) }, checks, setup, ...(checks.length ? {} : { allow_no_checks: true }), approvals: body.approvals ?? { plan: 'always' }, review: { enabled: body.review ?? true } };
     if (scrub(JSON.stringify(operator)) !== JSON.stringify(operator)) throw fail(400, 'Configuration must not contain credentials');
     return { operator, extra, trustHost };
   }
