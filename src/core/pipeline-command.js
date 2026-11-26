@@ -136,9 +136,10 @@ export async function probePipelineNative(spec, { windowsMode, ...options } = {}
     }
     const result = unavailablePipelineNative(fallback, native.platform);
     for (const mode of windowsMode ? [windowsMode] : ['low', 'strict']) {
-      const p = native[mode], backend = mode === 'low' ? 'low-integrity' : 'appcontainer', checkNetwork = mode === 'low' ? 'allow' : 'none';
+      const linux = native.platform === 'linux';
+      const p = native[mode], backend = linux ? 'bubblewrap' : mode === 'low' ? 'low-integrity' : 'appcontainer', checkNetwork = linux || mode === 'strict' ? 'none' : 'allow';
       if (p?.protocol !== 1 || p.windows_mode !== mode) continue;
-      if (native.platform === 'win32' && p.available === true && p.reason === null && p.backend === backend && p.check_network === checkNetwork && p.setup_network_allowed === (mode === 'low')) {
+      if (['win32', 'linux'].includes(native.platform) && p.available === true && p.reason === null && p.backend === backend && p.check_network === checkNetwork && p.setup_network_allowed === (mode === 'low')) {
         result.modes[mode] = { available: true, reason: null, backend, checkNetwork, setupNetworkAllowed: p.setup_network_allowed };
       } else if (p.available === false && typeof p.reason === 'string' && p.reason.trim()) {
         result.modes[mode].reason = p.reason.trim().slice(0, 1024);

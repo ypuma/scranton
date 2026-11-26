@@ -21,7 +21,9 @@ from .process import CHECK_ENV, ProcResult, StopSignal, run_process, scrubbed_en
 
 WindowsMode = Literal["low", "strict"]
 BINDING = "SCRANTON_PIPELINE_NATIVE_COMMAND"
-WINDOWS_ONLY = "Scranton sandbox for Pipeline is available on Windows only in this version"
+WINDOWS_ONLY = "Scranton sandbox for Pipeline is available on Windows and Linux only in this version"
+BWRAP_MISSING = "bubblewrap (bwrap) is not installed or cannot create user namespaces; install bubblewrap or use Docker"
+BWRAP_CANARY = "Linux sandbox canary failed its filesystem boundary; check bubblewrap and user namespace support"
 RUNNER_MISSING = f"runner_missing: {BINDING} must name the installed runner and its executable as absolute files"
 CONTROL_KEYS = frozenset({"SYSTEMROOT", "WINDIR", "PATHEXT", "PATH", "TEMP", "TMP", "USERPROFILE",
                           "LOCALAPPDATA", "APPDATA", "HOME", "SCRANTON_SANDBOX_HELPER", "SCRANTON_CREDENTIALS_DIR"})
@@ -110,6 +112,8 @@ def _control(verb: str, *flags: str, cwd: Path, timeout: float = 30) -> dict[str
 def probe_native(mode: WindowsMode, scratch: Path) -> dict[str, Any]:
     unavailable = {"protocol": 1, "available": False, "backend": None, "windows_mode": mode,
                    "check_network": None, "setup_network_allowed": False}
+    if sys.platform == "linux":
+        return _probe_linux(mode, scratch, unavailable)
     if sys.platform != "win32":
         return {**unavailable, "reason": WINDOWS_ONLY}
     if binding() is None:
@@ -141,6 +145,10 @@ def check_native(mode: WindowsMode | None) -> dict[str, Any]:
 
 def describe_native(cfg: SandboxConfig, setup_network: bool = False, *, ready: bool = True) -> dict[str, Any]:
     strict = cfg.windows_mode == "strict"
+    if sys.platform == "linux":
+        return {"mode": "scranton", "image": None, "windows_mode": cfg.windows_mode,
+                "backend": "bubblewrap" if ready else None, "isolated": ready,
+                "check_network": "none" if ready else None, "setup_network": setup_network and not strict}
     return {"mode": "scranton", "image": None, "windows_mode": cfg.windows_mode,
             "backend": ("appcontainer" if strict else "low-integrity") if ready else None,
             "isolated": ready, "check_network": ("none" if strict else "allow") if ready else None,
@@ -183,6 +191,62 @@ def _executable(argv: Sequence[str], workspace: Path) -> list[str]:
     return [executable, *argv[1:]]
 
 
+# Home entries that commonly hold credentials; Team's Linux sandbox masks the same names.
+LINUX_SECRET_DIRS = (".ssh", ".aws", ".azure", ".config", ".pi", ".gnupg", ".docker", ".kube")
+LINUX_SECRET_FILES = (".git-credentials", ".netrc", ".npmrc", ".pypirc")
+
+
+def _bwrap() -> str | None:
+    found = shutil.which("bwrap")
+    return str(Path(found).resolve()) if found and Path(found).is_absolute() else None
+
+
+def bubblewrap_argv(bwrap: str, *, root: Path, argv: Sequence[str], network: bool, masked: Sequence[Path] = (),
+                    home: Path | None = None) -> list[str]:
+    """Read-only host, writable root only, private /tmp, hidden credentials, session sockets and Scranton state."""
+    dirs, files = [], []
+    for name in LINUX_SECRET_DIRS if home else ():
+        path = home / name if home else Path()
+        if path.is_dir() and not path.is_symlink():
+            dirs.append(str(path))
+    for name in LINUX_SECRET_FILES if home else ():
+        path = home / name if home else Path()
+        if path.is_file() and not path.is_symlink():
+            files.append(str(path))
+    for path in masked:
+        # A masked parent of root is fine: root is bound back in after the masks.
+        if path.is_dir() and not path.is_symlink() and not path.resolve().is_relative_to(root):
+            dirs.append(str(path))
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    hidden = ["/run", "/run/user", *([runtime] if runtime.startswith("/") and runtime != "/" else [])]
+    mask = [arg for d in dirs for arg in ("--tmpfs", d)] + [arg for f in files for arg in ("--ro-bind", "/dev/null", f)]
+    return [bwrap, "--die-with-parent", "--new-session", "--unshare-user", "--unshare-pid", "--unshare-ipc",
+            "--unshare-uts", *([] if network else ["--unshare-net"]), "--ro-bind", "/", "/", "--dev", "/dev",
+            "--proc", "/proc", "--tmpfs", "/tmp", *mask, *[arg for d in hidden for arg in ("--tmpfs", d)],
+            "--bind", str(root), str(root), *[arg for d in dirs for arg in ("--remount-ro", d)],
+            "--chdir", str(root), "--", *argv]
+
+
+def _probe_linux(mode: WindowsMode, scratch: Path, unavailable: dict[str, Any]) -> dict[str, Any]:
+    bwrap = _bwrap()
+    if bwrap is None:
+        return {**unavailable, "reason": BWRAP_MISSING}
+    try:
+        root, outside = scratch / "root", scratch / "outside"
+        root.mkdir(parents=True, exist_ok=True)
+        outside.mkdir(parents=True, exist_ok=True)
+        shell = shutil.which("sh") or "/bin/sh"
+        canary = f"echo in > {root / 'in'} && ! (echo out > {outside / 'out'}) 2>/dev/null"
+        result = run_process(bubblewrap_argv(bwrap, root=root, argv=[shell, "-c", canary], network=False),
+                             cwd=root, env=scrubbed_env(os.environ, ()), timeout_s=30, tail_bytes=2048)
+        if result.exit_code == 0 and (root / "in").is_file() and not (outside / "out").exists():
+            return {"protocol": 1, "available": True, "backend": "bubblewrap", "windows_mode": mode,
+                    "check_network": "none", "setup_network_allowed": mode == "low", "reason": None}
+        return {**unavailable, "reason": BWRAP_MISSING if result.exit_code not in (0, 1) else BWRAP_CANARY}
+    except (OSError, EngineError):
+        return {**unavailable, "reason": BWRAP_MISSING}
+
+
 class NativeSandbox:
     def __init__(self, cfg: SandboxConfig, workspace: Path, run_dir: Path) -> None:
         self.cfg = cfg
@@ -210,6 +274,10 @@ class NativeSandbox:
                     p.mkdir(exist_ok=True)
                     _plain(p)
             self.control.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "linux":
+                self._allocate_linux()
+                write_bytes_atomic(self._identity_path(), self._identity())
+                return
             result = _control("allocate", "--path", str(self.workspace), cwd=self.control)
             if (result.keys() != {"protocol", "path", "marker"} or not isinstance(result["path"], str)
                     or Path(result["path"]) != self.workspace or result["marker"] != SANDBOX_MARKER
@@ -218,6 +286,45 @@ class NativeSandbox:
             write_bytes_atomic(self._identity_path(), self._identity())
         except OSError:
             raise failure("ownership") from None
+
+    def _allocate_linux(self) -> None:
+        # No privileged runner on Linux: an empty private directory plus the marker is the whole allocation.
+        self.workspace.mkdir(mode=0o700)
+        _plain(self.workspace)
+        with open(self.workspace / SANDBOX_MARKER, "xb") as stream:
+            stream.write(os.urandom(16))
+
+    def _masked(self) -> list[Path]:
+        # Other runs' workspaces and every chat's Hive and Pipeline state stay out of view.
+        masked = [self.workspace.parent]
+        run_dir = self.control.parent
+        if len(run_dir.parents) > 5 and run_dir.parents[5].name == "projects" and run_dir.parents[3].name == "chats":
+            masked.append(run_dir.parents[5])
+        else:
+            masked.append(run_dir)
+        credentials = os.environ.get("SCRANTON_CREDENTIALS_DIR")
+        if credentials and Path(credentials).is_absolute():
+            masked.append(Path(credentials))
+        return masked
+
+    def _run_linux(self, argv: Sequence[str], *, timeout_s: float, log_path: Path, network: bool,
+                   stop: StopSignal | None, tail_bytes: int, max_log_bytes: int) -> ProcResult:
+        bwrap = _bwrap()
+        if bwrap is None:
+            raise failure(BWRAP_MISSING)
+        if network and self.cfg.windows_mode == "strict":
+            raise failure("policy")
+        self.verify_ownership()
+        try:
+            payload_argv = _executable(argv, self.workspace)
+        except (OSError, ValueError):
+            raise failure("launch") from None
+        home = os.environ.get("HOME")
+        command = bubblewrap_argv(bwrap, root=self.workspace, argv=payload_argv, network=network, masked=self._masked(),
+                                  home=Path(home) if home and Path(home).is_absolute() else None)
+        env = {**scrubbed_env(os.environ, self.cfg.env_passthrough, CHECK_ENV), "TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp"}
+        return run_process(command, cwd=self.workspace, env=env, timeout_s=timeout_s, log_path=log_path, stop=stop,
+                           tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
 
     def _identity(self) -> bytes:
         for p in self.workspace.parents:
@@ -261,6 +368,9 @@ class NativeSandbox:
     def run(self, argv: Sequence[str], *, timeout_s: float, log_path: Path, network: bool = False,
             stop: StopSignal | None = None, tail_bytes: int = 8192, max_log_bytes: int = 5000000,
             writable_state: bool = False) -> ProcResult:
+        if sys.platform == "linux":
+            return self._run_linux(argv, timeout_s=timeout_s, log_path=log_path, network=network, stop=stop,
+                                   tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
         started = time.monotonic()
         command = binding()
         if command is None:

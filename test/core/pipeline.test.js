@@ -170,3 +170,23 @@ test('Pipeline fake normal runs report exact sandbox config, image defaults and 
     });
   }
 });
+
+test('native probe accepts bubblewrap only from a Linux engine, and only with its exact shape', async (t) => {
+  const { probePipelineNative } = await import('../../src/core/pipeline-command.js');
+  const dir = fs.mkdtempSync(path.join(path.resolve('.scratch'), 'pipeline-probe-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = (native) => {
+    const file = path.join(dir, `engine-${Math.random().toString(36).slice(2)}.mjs`);
+    fs.writeFileSync(file, `process.stdout.write(${JSON.stringify(JSON.stringify({ native }))})`);
+    return { argv: [process.execPath, file] };
+  };
+  const mode = (m) => ({ protocol: 1, available: true, backend: 'bubblewrap', windows_mode: m, check_network: 'none', setup_network_allowed: m === 'low', reason: null });
+  const linux = await probePipelineNative(engine({ platform: 'linux', low: mode('low'), strict: mode('strict') }));
+  assert.equal(linux.available, true);
+  assert.deepEqual(linux.modes.low, { available: true, reason: null, backend: 'bubblewrap', checkNetwork: 'none', setupNetworkAllowed: true });
+  assert.equal(linux.modes.strict.setupNetworkAllowed, false);
+  const spoofed = await probePipelineNative(engine({ platform: 'darwin', low: mode('low'), strict: mode('strict') }));
+  assert.equal(spoofed.available, false, 'another platform cannot claim the Linux backend');
+  const wrongNetwork = await probePipelineNative(engine({ platform: 'linux', low: { ...mode('low'), check_network: 'allow' }, strict: mode('strict') }));
+  assert.equal(wrongNetwork.modes.low.available, false);
+});
