@@ -13,6 +13,15 @@ export function formatCost(cost) {
   return '$' + n.toFixed(n !== 0 && Math.abs(n) < 1 ? 4 : 2);
 }
 
+/** The Notes section of a gate report, one bounded line; null when it has none. */
+export function reportNotes(text) {
+  const match = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*|\*\*)Notes\b:?(?:\*\*)?:?[ \t]*([\s\S]*)$/i.exec(String(text ?? ''));
+  if (!match) return null;
+  const body = match[1].replace(/\n[ \t]*\[[A-Z][A-Z0-9_]*\][\s\S]*$/, '').replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!body) return null;
+  return body.length > 400 ? `${body.slice(0, 397)}...` : body;
+}
+
 export function formatCommandScope(hiveDir, scope) {
   return scope ? `--data ${quotePathArgument(scope.dataDir)} --project ${scope.projectId} --chat ${scope.chatId}` : `--hive ${quotePathArgument(hiveDir)}`;
 }
@@ -23,6 +32,9 @@ export function formatRunSummary(orchestrator, result, durationMs, scope) {
   const count = (status) => milestones.filter((m) => m.status === status).length;
   const lines = ['', `Outcome: ${result.status}${result.summary ? ` - ${result.summary}` : ''}`,
     `Milestones: ${['passed', 'failed', 'skipped', 'aborted', 'blocked'].filter((s, i) => i === 0 || count(s)).map((s) => `${count(s)} ${s}`).join(', ')}`];
+  // QA findings that did not fail a milestone would otherwise stay buried in the Hive.
+  const notes = [...(orchestrator.reports ?? new Map())].filter(([id]) => (orchestrator.gates ?? []).some((gate) => id.startsWith(`${gate}-`))).flatMap(([id, text]) => { const note = reportNotes(text); return note ? [`  ${id}: ${note}`] : []; });
+  if (notes.length) lines.push('Notes from the gates (did not fail a milestone):', ...notes);
   if (trees?.initial instanceof Map && trees.integrated instanceof Map) {
     const files = [...new Set([...trees.initial.keys(), ...trees.integrated.keys()])].filter((name) => {
       const before = trees.initial.get(name), after = trees.integrated.get(name);
