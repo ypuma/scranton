@@ -43,7 +43,7 @@ export const HELP = `Project Scranton - durable multi-agent harness
 
 Usage:
   scranton run "<request>" [options]       Plan, build and test a request (${ROLE_NAMES.michael}, ${ROLE_NAMES.dwight}, ${ROLE_NAMES.angela})
-  scranton agent <michael|dwight|oscar|hank|angela> "<task>" [--workspace DIR]
+  scranton agent <michael|dwight|oscar|hank|angela> "<task>" [--workspace DIR | --data DIR --project ID [--chat ID]]
                                            ${AGENT_IDS.slice(0, 3).map(roleWithId).join(', ')},
                                            ${AGENT_IDS.slice(3).map(roleWithId).join(', ')}
                                            Run one audited, isolated agent; private changes are not integrated
@@ -295,7 +295,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (command === 'relay') return await cmdRelay(rest, values, { stdout, stderr });
     if (['origin', 'target-port', 'tls-cert', 'tls-key', 'listen-ip'].some((key) => values[key] !== undefined)) throw new UsageError('Relay options are only valid for relay');
     if (values['single-hive'] && (values.data || values.project || values.chat)) throw new UsageError('--single-hive conflicts with registry options');
-    const registryRun = !values['single-hive'] && command === 'run' && Boolean(values.data || env.SCRANTON_DATA);
+    const registryRun = !values['single-hive'] && Boolean(values.data || env.SCRANTON_DATA) && (command === 'run' || (command === 'agent' && Boolean(values.project)));
+    if (command === 'agent' && !registryRun && (values.project || values.chat)) throw new UsageError(values.project ? '--project requires --data or inherited SCRANTON_DATA' : '--chat requires --data DIR --project ID');
     if (command === 'run' && !registryRun && (values.project || values.chat)) {
       throw new UsageError(`--project and --chat require --data or inherited SCRANTON_DATA. Use: scranton run "<request>" --data ${quotePathArgument(terminalText(defaultDataDir(env)))} --project ${terminalText(values.project || '<id>')}${values.chat ? ` --chat ${terminalText(values.chat)}` : ''}`);
     }
@@ -339,7 +340,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       case 'run':
         return await cmdRun(rest.join(' '), values, config, io);
       case 'agent':
-        return await cmdAgent(rest[0], rest.slice(1).join(' '), config, io);
+        return await cmdAgent(rest[0], rest.slice(1).join(' '), values, config, io);
       case 'demo':
         return await cmdDemo(values, io);
       case 'dashboard':
@@ -901,15 +902,8 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
     } catch { throw new UsageError('Invalid thread context file'); }
   }
   if (config.dataDir) {
-    if (!values.project) throw new UsageError('--data run requires --project');
-    if (values.hive || values.workspace) throw new UsageError('Registry runs use the project workspace and chat hive');
-    const registry = createProjectRegistry({ dataDir: config.dataDir });
-    const project = registry.getProject(values.project);
-    const chat = values.chat ? registry.getChat(project.id, values.chat) : registry.createChat(project.id, { title: derivedChatTitle(request) });
-    if (chat.engine === 'pipeline') throw new UsageError('This chat uses the pipeline engine');
-    scope = { dataDir: registry.dataDir, projectId: project.id, chatId: chat.id };
-    stderr.write(`Project: ${project.id}; chat: ${chat.id}; continue: scranton run "<request>" --data ${quotePathArgument(config.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
-    config = runOptions(loadConfig({ cwd: PACKAGE_ROOT, env, flags: { ...toFlags(values), config: undefined, workspace: project.workspace, hive: chat.hiveDir } }), values);
+    let registry, project, chat;
+    ({ registry, project, chat, scope, acquire, config } = registryTarget('run', request, values, config, { stderr, env }));
     let memory = '';
     try {
       const dream = registry.dreaming(project.id);
@@ -927,13 +921,6 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
       threadContext = pack.text;
       developerContext = pack.developer;
     } else if (contextVersion === 1) threadContext = teamDreamingContext(threadContext, memory);
-    acquire = (hive, info) => registry.locked(() => {
-      registry.getChat(project.id, chat.id);
-      if (readRunLease(hive)) throw Object.assign(Error('Chat is already owned'), { code: 'EEXIST' });
-      const running = registry.listProjects().flatMap((p) => registry.listChats(p.id)).filter((c) => readRunLease(c.hiveDir)).length;
-      if (running >= config.maxConcurrentRuns) throw Object.assign(Error('too_many_runs'), { status: 429 });
-      return acquireRunLease(hive, info);
-    });
     registry.updateChat(project.id, chat.id, {});
   }
   if (!(env.SCRANTON_FAKE_MODE === '1' && env.SCRANTON_FAKE_SCENARIO)) {
@@ -955,6 +942,29 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
   });
   await begin();
   return execute(orchestrator, request, { stderr, stdout, stdin, quiet: rawTextHidden(values), env, acquire, scope });
+}
+
+// A Registry project's workspace and a chat Hive; the same lease rules for run and agent.
+function registryTarget(command, request, values, config, { stderr, env }) {
+  if (!values.project) throw new UsageError(`--data ${command} requires --project`);
+  if (values.hive || values.workspace) throw new UsageError(`Registry ${command === 'run' ? 'runs' : 'agents'} use the project workspace and chat hive`);
+  const registry = createProjectRegistry({ dataDir: config.dataDir });
+  const project = registry.getProject(values.project);
+  const chat = values.chat ? registry.getChat(project.id, values.chat) : registry.createChat(project.id, { title: derivedChatTitle(request) });
+  if (chat.engine === 'pipeline') throw new UsageError('This chat uses the pipeline engine');
+  const scope = { dataDir: registry.dataDir, projectId: project.id, chatId: chat.id };
+  stderr.write(command === 'run'
+    ? `Project: ${project.id}; chat: ${chat.id}; continue: scranton run "<request>" --data ${quotePathArgument(config.dataDir)} --project ${project.id} --chat ${chat.id}\n`
+    : `Project: ${project.id}; chat: ${chat.id}\n`);
+  const resolved = runOptions(loadConfig({ cwd: PACKAGE_ROOT, env, flags: { ...toFlags(values), config: undefined, workspace: project.workspace, hive: chat.hiveDir } }), values);
+  const acquire = (hive, info) => registry.locked(() => {
+    registry.getChat(project.id, chat.id);
+    if (readRunLease(hive)) throw Object.assign(Error('Chat is already owned'), { code: 'EEXIST' });
+    const running = registry.listProjects().flatMap((p) => registry.listChats(p.id)).filter((c) => readRunLease(c.hiveDir)).length;
+    if (running >= resolved.maxConcurrentRuns) throw Object.assign(Error('too_many_runs'), { status: 429 });
+    return acquireRunLease(hive, info);
+  });
+  return { registry, project, chat, scope, acquire, config: resolved };
 }
 
 // Event lines already narrate tools and results; raw model text duplicates them.
@@ -982,15 +992,17 @@ async function cmdDemo(values, { stdout, stderr, stdin, env, cwd, begin }) {
   return execute(orchestrator, scenario === 'question' ? 'How does the Team orchestrator handle a request?' : 'Build a tiny todo CLI', { stderr, stdout, stdin, quiet: rawTextHidden(values), env });
 }
 
-async function cmdAgent(agentId, task, config, { stdout, stderr, env, begin }) {
+async function cmdAgent(agentId, task, values, config, { stdout, stderr, env, begin }) {
   if (!AGENT_IDS.includes(agentId)) throw new UsageError(`agent needs one of: ${AGENT_IDS.map(roleWithId).join(', ')}`);
   if (!task.trim()) throw new UsageError(`agent ${agentId} needs a task, e.g. scranton agent ${agentId} "say hi"`);
+  let acquire, scope;
+  if (values.project) ({ scope, acquire, config } = registryTarget('agent', task, values, config, { stderr, env }));
   // Standalone agents retain the same lease and sandbox guarantees as a run.
   const orchestrator = new Orchestrator({ config, noPlan: true, extraEnv: env, stdout,
     listener: createTerminalLog({ stream: stdout, env }) });
   orchestrator.standaloneAgent = agentId;
   await begin();
-  return execute(orchestrator, task, { stderr, env });
+  return execute(orchestrator, task, { stderr, env, ...(acquire ? { acquire, scope } : {}) });
 }
 
 async function loadUiModule(rel, what, stderr) {

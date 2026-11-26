@@ -38,7 +38,7 @@ Files must be valid UTF-8 (optional BOM removed) or UTF-16 with an LE or BE BOM.
 
 ### Standalone agent and exit codes
 
-`agent <michael|dwight|oscar|hank|angela> "Task"` starts exactly one audited instance with the same lease and isolation as a run. No extra QA pipeline runs, and default private-worktree changes are not integrated. Explicit Shared Host mode operates directly in the workspace.
+`agent <michael|dwight|oscar|hank|angela> "Task"` starts exactly one audited instance with the same lease and isolation as a run. With `--data DIR --project ID` it works on that project's workspace in a new chat (or `--chat ID`), like `run`; `--workspace` and `--hive` are refused there, and `--project` without `--data` is a usage error rather than a silent fallback to `./workspace` and `./hive`. No extra QA pipeline runs, and default private-worktree changes are not integrated. Explicit Shared Host mode operates directly in the workspace.
 
 General exit codes: 0 success; 1 partial, failed, or aborted; 2 invocation error; 130 Ctrl+C. Undo has [its own result meanings](restore-points.md#exit-status).
 

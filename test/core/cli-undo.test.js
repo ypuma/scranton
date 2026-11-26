@@ -261,3 +261,19 @@ for (const [remaining, undone, unrestorable, state] of [
     assert.equal(f.io.out.trim(), `fixture-run | ${p.createdAt} | 3 files | ${remaining} remaining | ${state}`);
   }
 });
+
+test('a Registry agent uses the project workspace and a chat hive, never the default folders', async (t) => {
+  const f = fixture(t), data = path.join(f.dir, 'data'), registry = createProjectRegistry({ dataDir: data });
+  const p = registry.addProject({ name: 'Standalone', workspace: f.ws });
+  assert.equal(await runCli(['agent', 'dwight', 'build', '--trusted-host', '--sandbox', 'host', '--data', data, '--project', p.id], f.io), 0, f.io.err);
+  const [chat] = registry.listChats(p.id);
+  assert.ok(chat, 'the agent gets its own chat');
+  assert.match(f.io.err, new RegExp(`Project: ${p.id}; chat: ${chat.id}`));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(chat.hiveDir, 'state.json'))).workspace, f.ws);
+  for (const name of ['hive', 'workspace']) assert.equal(fs.existsSync(path.join(f.dir, name)), false, name);
+  f.io.err = '';
+  assert.equal(await runCli(['agent', 'angela', 'check', '--project', p.id], { ...f.io, env: { ...f.io.env, SCRANTON_DATA: '' } }), 2);
+  assert.match(f.io.err, /--project requires --data/);
+  assert.equal(await runCli(['agent', 'angela', 'check', '--data', data, '--project', p.id, '--workspace', f.ws], f.io), 2);
+  assert.match(f.io.err, /Registry agents use the project workspace and chat hive/);
+});
