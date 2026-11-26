@@ -119,8 +119,11 @@ test('usage errors: scope, host trust, Team chats, checks and model syntax', asy
 
 test('without --model each Pipeline role takes its Team role model, pinned or Automatic', async () => {
   const auth = { listAccounts: async () => [{ id: 'openai', status: 'signed_in', kind: 'oauth' }], close: async () => {} };
-  const models = await pipelineModels({ config: { agents: { dwight: { provider: 'anthropic', model: 'claude-x' } } }, env: {}, auth });
-  assert.deepEqual(models.implementer, { provider: 'anthropic', model: 'claude-x' });
+  const models = await pipelineModels({ config: { agents: { dwight: { provider: 'anthropic', model: 'claude-x', thinking: 'medium' }, angela: { thinking: null } } }, env: {}, auth });
+  assert.deepEqual(models.implementer, { provider: 'anthropic', model: 'claude-x', thinking: 'medium' });
+  assert.equal(models.reviewer.thinking, undefined);
+  const forced = await pipelineModels({ config: { agents: {} }, env: {}, model: 'openai/m', thinking: 'high' });
+  assert.deepEqual(forced.planner, { provider: 'openai', model: 'm', thinking: 'high' });
   assert.equal(models.planner.provider, 'openai');
   assert.deepEqual(models.planner, models.reviewer);
   await assert.rejects(pipelineModels({ config: { agents: {} }, env: {}, auth: { listAccounts: async () => [], close: async () => {} } }), /No account is signed in/);

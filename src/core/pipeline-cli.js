@@ -16,12 +16,14 @@ const oneLine = (text, max = 160) => { const line = clean(text).replace(/\s+/g, 
 const seconds = (s) => (typeof s === 'number' ? `${s < 10 ? s.toFixed(1) : Math.round(s)}s` : '');
 
 /** Provider/model per Pipeline role: --model for all, else each source role's pinned model, else Automatic. */
-export async function pipelineModels({ config, env, model, auth }) {
+export async function pipelineModels({ config, env, model, thinking, auth }) {
+  const level = (source) => thinking ?? config.agents?.[source]?.thinking ?? undefined;
+  const withThinking = (choice, source) => (level(source) ? { ...choice, thinking: level(source) } : choice);
   if (model !== undefined) {
     const slash = String(model).indexOf('/');
     if (slash < 1 || slash === model.length - 1) throw new PipelineUsageError('--model must be PROVIDER/MODEL, e.g. openai/gpt-6.2-sol');
     const choice = { provider: model.slice(0, slash), model: model.slice(slash + 1) };
-    return Object.fromEntries(Object.keys(ROLE_SOURCES).map((role) => [role, choice]));
+    return Object.fromEntries(Object.entries(ROLE_SOURCES).map(([role, source]) => [role, withThinking(choice, source)]));
   }
   const own = !auth;
   auth ??= createAuthService({ env });
@@ -30,10 +32,10 @@ export async function pipelineModels({ config, env, model, auth }) {
     const models = {};
     for (const [role, source] of Object.entries(ROLE_SOURCES)) {
       const agent = config.agents?.[source] ?? {};
-      if (agent.provider && agent.model) { models[role] = { provider: agent.provider, model: agent.model }; continue; }
+      if (agent.provider && agent.model) { models[role] = withThinking({ provider: agent.provider, model: agent.model }, source); continue; }
       try {
         const picked = selectModel({}, { listAccounts: () => accounts });
-        models[role] = { provider: picked.provider, model: picked.id };
+        models[role] = withThinking({ provider: picked.provider, model: picked.id }, source);
       } catch { throw new PipelineUsageError('No account is signed in, so the Pipeline has no model. Sign in (scranton login) or pass --model PROVIDER/MODEL.'); }
     }
     return models;
@@ -124,7 +126,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
   if (!values.yes && !stdin.isTTY) throw new PipelineUsageError('pipeline asks you to approve the plan and the delivery; without a terminal, pass --yes to approve both');
   const registry = createProjectRegistry({ dataDir: config.dataDir });
   const project = registry.getProject(values.project);
-  const models = await pipelineModels({ config, env, model: values.model, auth });
+  const models = await pipelineModels({ config, env, model: values.model, thinking: values.thinking, auth });
   let chat;
   if (values.chat) {
     chat = registry.getChat(project.id, values.chat);
@@ -150,7 +152,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       catch (err) { stderr.write(`Check detection unavailable (${clean(err.message)}); running without checks.\n`); }
     }
     stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
-    stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}`).join(', ')}\n`);
+    stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}${m.thinking ? ` (${m.thinking})` : ''}`).join(', ')}\n`);
     stdout.write(`Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`);
     if (sandbox === 'host') stdout.write('Sandbox: none. Checks run directly on this machine (--trusted-host).\n');
     const body = { task, models, checks, setup, delivery: values.patch ? 'patch' : 'apply',

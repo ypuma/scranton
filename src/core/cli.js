@@ -48,7 +48,7 @@ Usage:
                                            ${AGENT_IDS.slice(0, 3).map(roleWithId).join(', ')},
                                            ${AGENT_IDS.slice(3).map(roleWithId).join(', ')}
                                            Run one audited, isolated agent; private changes are not integrated
-  scranton pipeline "<task>" --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--check "ID=COMMAND"]...
+  scranton pipeline "<task>" --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--thinking LEVEL] [--check "ID=COMMAND"]...
             [--patch] [--yes] [--sandbox scranton|docker|host --trusted-host]
                                            Pipeline engine run: approve the plan and the delivery in the terminal
                                            (--yes approves both). Checks: --check, else detected from the project. Models come

@@ -15,6 +15,7 @@ import { probePipeline, resolvePipelineCommand, execPipeline, spawnPipeline, pip
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const terminal = new Set(['succeeded', 'failed', 'rejected', 'cancelled']);
+const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const roles = ['planner', 'implementer', 'reviewer'];
 const artifactPaths = { plan: 'artifacts/plan.json', diff: 'delivery/candidate.diff', report: 'delivery/report.md', 'report-json': 'delivery/report.json' };
 const runStatus = (v) => object(v) && v.schema === 1 && typeof v.run_id === 'string' && ['running', 'awaiting_approval', 'suspended', ...terminal].includes(v.status);
@@ -214,7 +215,8 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     const catalog = await modelCatalog(), models = {}, extra = {};
     pipelineFields(choices, roles);
     for (const role of roles) {
-      const choice = choices[role]; pipelineFields(choice, ['provider', 'model']);
+      const choice = choices[role]; pipelineFields(choice, ['provider', 'model', 'thinking']);
+      if (choice.thinking !== undefined && !THINKING.includes(choice.thinking)) throw fail(400, `models.${role}.thinking: Expected one of ${THINKING.join(', ')}`);
       const p = catalog.find((p) => p.provider === choice.provider && p.supported);
       if (!modelValue(choice.provider) || !modelValue(choice.model)) throw fail(400, `models.${role}: Invalid provider or model`);
       if (!p || !p.models.some((m) => m.id === choice.model)) throw fail(400, 'Unsupported Pipeline model selection');
@@ -222,9 +224,10 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         for (const name of PROVIDER_ENV_NAMES[choice.provider] ?? []) {
           if (env[name]) { extra[name] = env[name]; secrets.add(env[name]); }
         }
-        models[role] = { provider: 'command', model: choice.model, command: [process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-complete.js'), '--provider', choice.provider, '--model', choice.model], structured_output: 'json_text' };
+        models[role] = { provider: 'command', model: choice.model, command: [process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-complete.js'), '--provider', choice.provider, '--model', choice.model, ...(choice.thinking ? ['--thinking', choice.thinking] : [])], structured_output: 'json_text' };
         continue;
       }
+      if (choice.thinking !== undefined) throw fail(400, `models.${role}.thinking: Only signed-in accounts (the bridge) support a thinking level`);
       let credential;
       try {
         const service = auth?.resolveAuth ? auth : await ownCredentials();

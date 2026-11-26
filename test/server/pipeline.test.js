@@ -981,3 +981,14 @@ test('catalogue prices reach the engine for known models; unknown or conflicting
   assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'a' }, reviewer: { provider: 'other', model: 'a' } }, catalog), {});
   assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'b' }, reviewer: { provider: 'custom', model: 'c' } }, catalog), {});
 });
+
+test('a thinking level reaches the bridge command; invalid or direct-API levels are refused', async (t) => {
+  const f = await setup(t);
+  const models = (thinking) => Object.fromEntries(['planner', 'implementer', 'reviewer'].map((role) => [role, { provider: 'openai', model: 'gpt-4o', thinking }]));
+  const bad = await f.req(f.route() + '/pipeline/runs', { ...hostRun, models: models('loud') });
+  assert.equal(bad.code, 400);
+  assert.match(bad.value.error, /models\.planner\.thinking: Expected one of off, minimal/);
+  const direct = await f.req(f.route() + '/pipeline/runs', { ...hostRun, models: models('medium') });
+  assert.equal(direct.code, 400, 'the API-key fixture uses the direct transport');
+  assert.match(direct.value.error, /Only signed-in accounts \(the bridge\) support a thinking level/);
+});
