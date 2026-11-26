@@ -276,4 +276,7 @@ test('a Registry agent uses the project workspace and a chat hive, never the def
   assert.match(f.io.err, /--project requires --data/);
   assert.equal(await runCli(['agent', 'angela', 'check', '--data', data, '--project', p.id, '--workspace', f.ws], f.io), 2);
   assert.match(f.io.err, /Registry agents use the project workspace and chat hive/);
+  assert.equal(await runCli(['agent', 'angela', 'check', '--data', data], f.io), 2);
+  assert.match(f.io.err, /agent with --data needs --project ID/);
+  assert.equal(await runCli(['agent', 'set-model', 'angela', '--provider', 'openai', '--model', 'gpt-4o', '--data', data], f.io), 0, f.io.err);
 });

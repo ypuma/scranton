@@ -35,6 +35,7 @@ import { boundedRead } from './thread.js';
 import { canonicalDirectory, checkScopedPath } from './context/paths.js';
 import { sameFileIdentity } from './context/file-identity.js';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { cmdPipeline, PipelineUsageError } from './pipeline-cli.js';
 
 export const SCENARIOS = ['happy', 'flaky', 'breaker', 'blocked', 'changes_once', 'security_issues', 'question', 'progress', 'access'];
 const POLICIES = ['ask', 'abort', 'skip', 'hive'];
@@ -47,6 +48,12 @@ Usage:
                                            ${AGENT_IDS.slice(0, 3).map(roleWithId).join(', ')},
                                            ${AGENT_IDS.slice(3).map(roleWithId).join(', ')}
                                            Run one audited, isolated agent; private changes are not integrated
+  scranton pipeline "<task>" --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--check "ID=COMMAND"]...
+            [--patch] [--yes] [--sandbox scranton|docker|host --trusted-host]
+                                           Pipeline engine run: approve the plan and the delivery in the terminal
+                                           (--yes approves both). Checks: --check, else detected from the project. Models come
+                                           from the Planner, Developer and QA Tester settings unless --model is given.
+                                           --patch keeps the result as a patch instead of applying it.
   scranton recover [--hive DIR | --data DIR --project ID --chat ID] [--confirm-stopped]
                                            Inspect ownership; recover gone runs (confirm stopped for unknown/cleanup warnings)
   scranton undo [--hive DIR | --data DIR --project ID --chat ID] [--run ID] [--force] [--list]
@@ -134,6 +141,7 @@ Get started
 Work
   scranton run "<request>" --workspace DIR           Plan, build and test in your project folder
   scranton agent <id> "<task>"                       Run one agent alone (${AGENT_IDS.join(', ')})
+  scranton pipeline "<task>" --data DIR --project ID Plan, edit, check and review with the Pipeline engine
   scranton undo                                      Restore files changed by the last run
   scranton projects list|add|remove                  Projects; scranton chats <project> lists threads
   scranton dreaming status|run|on|off                Project memory (off by default)
@@ -221,6 +229,8 @@ const OPTIONS = {
   conversation: { type: 'boolean' },
   'no-conversation': { type: 'boolean' },
   'no-plan': { type: 'boolean' },
+  patch: { type: 'boolean' },
+  check: { type: 'string', multiple: true },
   'max-cycles': { type: 'string' },
   'max-stalled': { type: 'string' },
   'milestone-tokens': { type: 'string' },
@@ -295,7 +305,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (command === 'relay') return await cmdRelay(rest, values, { stdout, stderr });
     if (['origin', 'target-port', 'tls-cert', 'tls-key', 'listen-ip'].some((key) => values[key] !== undefined)) throw new UsageError('Relay options are only valid for relay');
     if (values['single-hive'] && (values.data || values.project || values.chat)) throw new UsageError('--single-hive conflicts with registry options');
-    const registryRun = !values['single-hive'] && Boolean(values.data || env.SCRANTON_DATA) && (command === 'run' || (command === 'agent' && Boolean(values.project)));
+    const registryRun = !values['single-hive'] && Boolean(values.data || env.SCRANTON_DATA) && (command === 'run' || command === 'pipeline' || (command === 'agent' && Boolean(values.project)));
+    if (command === 'agent' && !['set-model', 'remove-model'].includes(rest[0]) && values.data && !values.project && !values.workspace) throw new UsageError('agent with --data needs --project ID (or an explicit --workspace DIR); it would otherwise use ./workspace and ./hive');
     if (command === 'agent' && !registryRun && (values.project || values.chat)) throw new UsageError(values.project ? '--project requires --data or inherited SCRANTON_DATA' : '--chat requires --data DIR --project ID');
     if (command === 'run' && !registryRun && (values.project || values.chat)) {
       throw new UsageError(`--project and --chat require --data or inherited SCRANTON_DATA. Use: scranton run "<request>" --data ${quotePathArgument(terminalText(defaultDataDir(env)))} --project ${terminalText(values.project || '<id>')}${values.chat ? ` --chat ${terminalText(values.chat)}` : ''}`);
@@ -303,7 +314,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (values['confirm-stopped'] && command !== 'recover') throw new UsageError('--confirm-stopped is only valid for recover');
     if (values['request-file'] !== undefined && command !== 'run') throw new UsageError('--request-file is only valid for run');
     if (['run', 'force', 'list'].some((key) => values[key] !== undefined) && command !== 'undo') throw new UsageError('--run, --force and --list are only valid for undo');
-    if ((values.yes !== undefined || values.no !== undefined) && command !== 'approve') throw new UsageError('--yes and --no are only valid for approve');
+    if ((values.patch !== undefined || values.check !== undefined) && command !== 'pipeline') throw new UsageError('--patch and --check are only valid for pipeline');
+    if (((values.yes !== undefined && command !== 'pipeline') || values.no !== undefined) && command !== 'approve') throw new UsageError('--yes and --no are only valid for approve');
     if (values.grant !== undefined && (command !== 'approve' || !values.yes || !['read', 'write'].includes(values.grant))) throw new UsageError('--grant read|write requires approve --yes');
     if (command === 'approve' || command === 'watch') return await cmdDurable(command, rest, values, { stdout, stderr, stdin, env, cwd });
     if (command === 'recover') return await cmdRecover(rest, values, { stdout, stderr, env, cwd });
@@ -339,6 +351,9 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
         return cmdProjects(command, rest, values, config, io);
       case 'run':
         return await cmdRun(rest.join(' '), values, config, io);
+      case 'pipeline':
+        try { return await cmdPipeline(rest.join(' '), values, config, io); }
+        catch (err) { if (err instanceof PipelineUsageError) throw new UsageError(err.message); throw err; }
       case 'agent':
         return await cmdAgent(rest[0], rest.slice(1).join(' '), values, config, io);
       case 'demo':

@@ -1,0 +1,224 @@
+import readline from 'node:readline';
+import { createPipelineSupervisor } from './pipeline-supervisor.js';
+import { createProjectRegistry } from './projects.js';
+import { createContext } from './context/index.js';
+import { createAuthService } from './auth.js';
+import { selectModel } from './agent/model.js';
+import { formatCost, quotePathArgument } from './run-summary.js';
+
+export class PipelineUsageError extends Error {}
+
+const TERMINAL = new Set(['succeeded', 'failed', 'rejected', 'cancelled']);
+// Pipeline roles take the models of the Team roles that do the same job.
+const ROLE_SOURCES = { planner: 'michael', implementer: 'dwight', reviewer: 'angela' };
+const clean = (text) => String(text ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ');
+const oneLine = (text, max = 160) => { const line = clean(text).replace(/\s+/g, ' ').trim(); return line.length > max ? `${line.slice(0, max - 3)}...` : line; };
+const seconds = (s) => (typeof s === 'number' ? `${s < 10 ? s.toFixed(1) : Math.round(s)}s` : '');
+
+/** Provider/model per Pipeline role: --model for all, else each source role's pinned model, else Automatic. */
+export async function pipelineModels({ config, env, model, auth }) {
+  if (model !== undefined) {
+    const slash = String(model).indexOf('/');
+    if (slash < 1 || slash === model.length - 1) throw new PipelineUsageError('--model must be PROVIDER/MODEL, e.g. openai/gpt-6.2-sol');
+    const choice = { provider: model.slice(0, slash), model: model.slice(slash + 1) };
+    return Object.fromEntries(Object.keys(ROLE_SOURCES).map((role) => [role, choice]));
+  }
+  const own = !auth;
+  auth ??= createAuthService({ env });
+  try {
+    const accounts = await auth.listAccounts();
+    const models = {};
+    for (const [role, source] of Object.entries(ROLE_SOURCES)) {
+      const agent = config.agents?.[source] ?? {};
+      if (agent.provider && agent.model) { models[role] = { provider: agent.provider, model: agent.model }; continue; }
+      try {
+        const picked = selectModel({}, { listAccounts: () => accounts });
+        models[role] = { provider: picked.provider, model: picked.id };
+      } catch { throw new PipelineUsageError('No account is signed in, so the Pipeline has no model. Sign in (scranton login) or pass --model PROVIDER/MODEL.'); }
+    }
+    return models;
+  } finally { if (own) await auth.close?.(); }
+}
+
+// One reader per run: a fresh readline per question would swallow answers typed ahead.
+function lineReader({ stdin, stdout }) {
+  let rl = null, closed = false;
+  const queue = [], waiting = [];
+  const open = () => {
+    if (rl || closed) return;
+    rl = readline.createInterface({ input: stdin, terminal: false });
+    rl.on('line', (line) => { const next = waiting.shift(); if (next) next(line); else queue.push(line); });
+    rl.on('close', () => { closed = true; for (const next of waiting.splice(0)) next(''); });
+  };
+  return {
+    ask(question) {
+      stdout.write(question);
+      open();
+      if (queue.length) return Promise.resolve(queue.shift());
+      if (closed) return Promise.resolve('');
+      return new Promise((resolve) => waiting.push(resolve));
+    },
+    close() { rl?.close(); }
+  };
+}
+
+function eventLine(e) {
+  const d = e.data ?? {};
+  switch (e.type) {
+    case 'llm_call': return `${(d.role ?? 'model').padEnd(11)} ${d.ok === false ? 'call failed' : 'call'} ${d.model ?? ''} ${d.input_tokens ?? 0}+${d.output_tokens ?? 0} tokens ${seconds(d.duration_s)}`;
+    case 'check_finished': return `check       ${d.id} ${d.status} ${seconds(d.duration_s)}`;
+    case 'edits_applied': return `edit        ${(d.files ?? []).map(clean).join(', ') || 'no files'}`;
+    case 'replanned': return 'plan        revised';
+    case 'wave_merged': return `merge       ${(d.merged ?? []).map(clean).join(', ')}`;
+    case 'gate_decided': return `${d.gate} ${d.decision === 'approve' ? 'approved' : 'rejected'}${d.by && d.by !== 'human' ? ` (${d.by})` : ''}`;
+    case 'route': return d.reason === 'checks_failed' ? `verify      checks failed, retrying ${clean(d.to)}` : null;
+    case 'run_finished': return null;
+    default: return null;
+  }
+}
+
+function planText(plan) {
+  if (!plan) return 'The plan is not readable; inspect it in the desktop app.';
+  const lines = [`Plan: ${oneLine(plan.summary, 300)}`];
+  for (const [i, step] of (plan.steps ?? []).entries()) {
+    lines.push(`  ${i + 1}. ${oneLine(step.title, 120)}${step.files?.length ? ` (${step.files.map((f) => `${f.action} ${clean(f.path)}`).join(', ')})` : ''}`);
+  }
+  for (const c of plan.acceptance_criteria ?? []) lines.push(`  - ${oneLine(c.text, 200)}${c.checks?.length ? ` [${c.checks.map(clean).join(', ')}]` : ''}`);
+  for (const r of plan.risks ?? []) lines.push(`  risk: ${oneLine(typeof r === 'string' ? r : r.text ?? JSON.stringify(r), 200)}`);
+  return lines.join('\n');
+}
+
+function diffStat(diff) {
+  const files = new Map();
+  let current = null;
+  for (const line of String(diff).split('\n')) {
+    const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (header) { current = header[2]; files.set(current, [0, 0]); continue; }
+    if (!current || line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('+')) files.get(current)[0]++;
+    else if (line.startsWith('-')) files.get(current)[1]++;
+  }
+  return [...files].map(([name, [add, del]]) => `  ${clean(name)} +${add} -${del}`);
+}
+
+/** --check "ID=COMMAND" (or just COMMAND), repeatable; test checks the Pipeline runs after each step. */
+export function explicitChecks(values = []) {
+  const ids = new Set();
+  return [].concat(values ?? []).map((value, i) => {
+    const match = /^([A-Za-z0-9_-]{1,64})=(.+)$/s.exec(value);
+    const id = match ? match[1] : `check${i + 1}`, command = (match ? match[2] : value).trim();
+    if (!command) throw new PipelineUsageError('--check needs a command, e.g. --check "test=python -m pytest -q"');
+    if (ids.has(id)) throw new PipelineUsageError(`--check ID ${id} is used twice`);
+    ids.add(id);
+    return { id, kind: 'test', command };
+  });
+}
+
+/** `scranton pipeline "<task>"`: one Pipeline run in a Registry project, with terminal approvals. */
+export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, supervisorFactory = createPipelineSupervisor, auth, pollMs = 400 }) {
+  if (!task.trim()) throw new PipelineUsageError('pipeline needs a task, e.g. scranton pipeline "Fix the failing test" --data DIR --project ID');
+  if (!config.dataDir || !values.project) throw new PipelineUsageError('pipeline runs in a Registry project: --data DIR --project ID');
+  if (values.hive || values.workspace) throw new PipelineUsageError('Pipeline runs use the project workspace; --workspace and --hive are not valid here');
+  const sandbox = values.sandbox ?? 'scranton';
+  if (sandbox === 'host' && !values['trusted-host']) throw new PipelineUsageError('--sandbox host requires --trusted-host');
+  if (!values.yes && !stdin.isTTY) throw new PipelineUsageError('pipeline asks you to approve the plan and the delivery; without a terminal, pass --yes to approve both');
+  const registry = createProjectRegistry({ dataDir: config.dataDir });
+  const project = registry.getProject(values.project);
+  const models = await pipelineModels({ config, env, model: values.model, auth });
+  let chat;
+  if (values.chat) {
+    chat = registry.getChat(project.id, values.chat);
+    if (chat.engine !== 'pipeline') throw new PipelineUsageError('This chat uses the Team engine; omit --chat to start a Pipeline chat');
+  } else chat = registry.createChat(project.id, { title: oneLine(task, 60), engine: 'pipeline' });
+
+  const supervisor = supervisorFactory({ dataDir: registry.dataDir, env, auth, context: createContext({ dataDir: registry.dataDir, registry }),
+    dreaming: (projectId) => registry.dreaming(projectId) });
+  let runId = null, stopping = false;
+  const reader = lineReader({ stdin, stdout });
+  const onSigint = () => {
+    if (stopping || !runId) return;
+    stopping = true;
+    stderr.write('\nCancelling the Pipeline run...\n');
+    void supervisor.action(chat, runId, 'cancel', {}).catch((err) => stderr.write(`Cancel failed: ${clean(err.message)}\n`));
+  };
+  process.on('SIGINT', onSigint);
+  const started = Date.now();
+  try {
+    let checks = explicitChecks(values.check), setup = [];
+    if (!checks.length) {
+      try { ({ checks = [], setup = [] } = await supervisor.detect(project, {})); }
+      catch (err) { stderr.write(`Check detection unavailable (${clean(err.message)}); running without checks.\n`); }
+    }
+    stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
+    stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}`).join(', ')}\n`);
+    stdout.write(`Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`);
+    if (sandbox === 'host') stdout.write('Sandbox: none. Checks run directly on this machine (--trusted-host).\n');
+    const body = { task, models, checks, setup, delivery: values.patch ? 'patch' : 'apply',
+      sandbox: sandbox === 'host' ? { mode: 'host', trustHost: true } : { mode: sandbox } };
+    let result;
+    try { result = await supervisor.start(project, chat, body); }
+    catch (err) {
+      const hint = /sandbox .*not available/i.test(err.message) ? '\nRun without isolation only if you trust the task: --sandbox host --trusted-host' : '';
+      stderr.write(`scranton: ${clean(err.message)}${hint}\n`);
+      return 1;
+    }
+    runId = result.runId;
+    stdout.write(`Project: ${project.id}; chat: ${chat.id}; run: ${runId}\n`);
+    if (result.dreamingWarning) stderr.write(`${clean(result.dreamingWarning)}\n`);
+
+    let after = 0, view, lastDecided = null;
+    for (;;) {
+      try { view = await supervisor.inspect(chat, runId, after); }
+      catch (err) {
+        // The engine writes status.json a moment after launch.
+        if (err.status !== 404 || Date.now() - started > 120000) throw err;
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        continue;
+      }
+      for (const e of view.events) { const line = eventLine(e); if (line) stdout.write(`${line}\n`); }
+      after = view.lastSeq;
+      const status = view.status;
+      if (view.launchError) { stderr.write(`scranton: Pipeline could not start: ${oneLine(view.launchError.message ?? JSON.stringify(view.launchError), 400)}\n`); return 1; }
+      if (status && TERMINAL.has(status.status) && !view.live) break;
+      if (status?.status === 'awaiting_approval' && !view.live && status.pending && status.pending.digest !== lastDecided) {
+        const { gate, digest } = status.pending;
+        if (gate === 'plan') stdout.write(`\n${planText(view.plan)}\n`);
+        else {
+          let diff = '';
+          try { diff = supervisor.artifact(chat, runId, 'diff').content; } catch {}
+          stdout.write(`\nDelivery${body.delivery === 'apply' ? ' (applies to the workspace)' : ' (patch only)'}:\n${diffStat(diff).join('\n') || '  no file changes'}\n`);
+          if (status.pending.risk_flags?.length) stdout.write(`  risks: ${status.pending.risk_flags.map((r) => oneLine(typeof r === 'string' ? r : JSON.stringify(r), 120)).join('; ')}\n`);
+        }
+        let decision = 'approve', comment;
+        if (values.yes) stdout.write(`${gate === 'plan' ? 'Plan' : 'Delivery'} approved (--yes)\n`);
+        else {
+          const answer = (await reader.ask(`Approve the ${gate}? [y]es, [n]o, or type feedback to reject with it: `)).trim();
+          if (/^y(es)?$/i.test(answer)) decision = 'approve';
+          else { decision = 'reject'; if (answer && !/^no?$/i.test(answer)) comment = answer.slice(0, 4000); }
+        }
+        await supervisor.action(chat, runId, 'decision', { gate, decision, digest, ...(comment ? { comment } : {}) });
+        lastDecided = digest;
+        continue;
+      }
+      if (status?.status === 'suspended' && !view.live) { stderr.write('The Pipeline run is suspended; resume it in the desktop app or with the control API.\n'); return 1; }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+    const status = view.status, usage = view.usage;
+    stdout.write(`\nOutcome: ${status.status}${status.failure ? ` - ${oneLine(status.failure.message ?? status.failure.code ?? JSON.stringify(status.failure), 300)}` : ''}\n`);
+    if (status.reply?.text) stdout.write(`${clean(status.reply.text).slice(0, 4000)}\n`);
+    try {
+      const report = JSON.parse(supervisor.artifact(chat, runId, 'report-json').content);
+      const files = report.changed_files;
+      if (Array.isArray(files) && files.length) stdout.write(`${body.delivery === 'apply' && status.status === 'succeeded' ? 'Workspace changes' : 'Changed in the candidate'}: ${files.length} file${files.length === 1 ? '' : 's'}\n${files.slice(0, 20).map((f) => `  ${clean(typeof f === 'string' ? f : f.path)}`).join('\n')}\n`);
+    } catch {}
+    if (body.delivery === 'patch' && status.artifacts?.diff) stdout.write(`Patch: ${quotePathArgument(status.artifacts.diff)}\n`);
+    stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
+    if (usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
+    stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
+    return status.status === 'succeeded' ? 0 : 1;
+  } finally {
+    process.off('SIGINT', onSigint);
+    reader.close();
+    await supervisor.close();
+  }
+}

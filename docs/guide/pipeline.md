@@ -10,6 +10,14 @@ Pipeline chats use a separate Python/LangGraph engine. It plans, edits, and chec
 
 The host bridge `tools/pipeline-complete.js --provider P --model M [--thinking T] <request.json> <response.json>` uses Scranton's own LLM clients and credential store for a completion with `tools:[]` and no agent session. The supervisor reports `via:"bridge"` and sets `provider:"command"`; compatible API-key accounts can still use `via:"direct"`. Model calls stay on the host regardless of the check sandbox. Local/scripted tests check the bridge; historical Pi smoke tests do not verify this transport.
 
+## From the terminal
+
+```bash
+scranton pipeline "Fix the failing test" --data DIR --project ID [--check "test=npm test"] [--model openai/gpt-6.2-sol]
+```
+
+The CLI starts a Pipeline chat in the Registry project, or continues one with `--chat ID`. It prints model calls, edits and check results as they happen. It shows the plan and the delivery diff and asks for approval; type feedback instead of `y` to reject with that comment. `--yes` approves both gates and is required without a terminal. `--patch` keeps the result as a patch file instead of applying it. Checks come from `--check ID=COMMAND` (repeatable) or from detection; without checks the result is not test-verified. Models default to the Planner (planner), Developer (implementer) and QA Tester (reviewer) settings. On Linux and macOS, use `--sandbox host --trusted-host` until a native check sandbox exists there. Ctrl+C cancels the run.
+
 ## Check and setup sandboxes
 
 New Pipeline runs default to Scranton's native sandbox for checks and setup, currently Windows only. Default `low` leaves networking on and ordinary Medium-integrity Windows files readable. `strict` blocks networking for checks and setup and permits only reads accessible to the AppContainer. If setup needs networking but checks must stay offline, explicitly select Docker. Docker has its own image, built locally using **Build sandbox image**. Only Docker mounts `/workspace/.pipeline`; native setup outputs stay in the working folder. An unavailable selected mode stops the launch. Explicit trust is required for real host runs; host mode is not OS isolation.
