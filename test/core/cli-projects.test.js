@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runCli } from '../../src/core/cli.js';
 import { Orchestrator } from '../../src/core/orchestrator.js';
-import { createProjectRegistry } from '../../src/core/projects.js';
+import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { quotePathArgument } from '../../src/core/run-summary.js';
 
 function fixture(t) {
@@ -31,11 +31,11 @@ test('projects CLI adds/lists/removes and chats lists using the explicit data di
 });
 // Restoring runCli's project/chat fallback reaches the invalid config/registry instead of this refusal.
 test('run CLI refuses implicit data before reading workspace settings or the default registry', async (t) => {
-  const dir = fixture(t), appdata = path.join(dir, 'appdata'), data = path.join(appdata, 'dev.scranton.desktop');
+  const dir = fixture(t), appdata = path.join(dir, 'appdata'), data = defaultDataDir({ APPDATA: appdata, XDG_DATA_HOME: appdata, HOME: appdata });
   fs.writeFileSync(path.join(dir, 'scranton.config.json'), '{broken');
   fs.writeFileSync(path.join(dir, '.env'), 'SCRANTON_DATA=workspace-data\n');
   for (const selection of [['--project', 'project-id'], ['--chat', 'chat-id']]) {
-    const output = io(dir); output.env.APPDATA = appdata;
+    const output = io(dir); Object.assign(output.env, { APPDATA: appdata, XDG_DATA_HOME: appdata, HOME: appdata });
     assert.equal(await runCli(['run', 'goal', ...selection], output), 2);
     assert.match(output.text, /--project and --chat require --data or inherited SCRANTON_DATA/);
     assert.ok(output.text.includes(`scranton run "<request>" --data ${quotePathArgument(data)} --project ${selection[0] === '--project' ? 'project-id' : '<id>'}`), output.text);

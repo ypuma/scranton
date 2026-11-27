@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { createPipelineSupervisor } from './pipeline-supervisor.js';
 import { createProjectRegistry } from './projects.js';
@@ -116,17 +118,38 @@ export function explicitChecks(values = []) {
   });
 }
 
+/** The project whose workspace holds `dir`, else `dir` registered as a new project. */
+export function workspaceProject(registry, dir, stdout) {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  let ws;
+  try { ws = fs.realpathSync(dir); } catch { throw new PipelineUsageError(`Workspace not found: ${clean(dir)}`); }
+  if (!fs.statSync(ws).isDirectory()) throw new PipelineUsageError(`Workspace is not a folder: ${clean(ws)}`);
+  const holds = (root) => { const rel = path.relative(root, ws); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+  const known = registry.listProjects().map((p) => ({ p, root: real(p.workspace) })).filter(({ root }) => holds(root)).sort((a, b) => b.root.length - a.root.length)[0];
+  if (known) return known.p;
+  try {
+    const project = registry.addProject({ name: path.basename(ws) || 'project', workspace: ws });
+    stdout.write(`Registered ${clean(ws)} as project ${project.id}\n`);
+    return project;
+  } catch (err) {
+    if (err.status === 409) throw new PipelineUsageError(`${clean(ws)} contains registered projects; run in one of them or pass --project ID`);
+    throw err;
+  }
+}
+
 /** `scranton pipeline "<task>"`: one Pipeline run in a Registry project, with terminal approvals. */
-export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, supervisorFactory = createPipelineSupervisor, auth, pollMs = 400 }) {
-  if (!task.trim()) throw new PipelineUsageError('pipeline needs a task, e.g. scranton pipeline "Fix the failing test" --data DIR --project ID');
-  if (!config.dataDir || !values.project) throw new PipelineUsageError('pipeline runs in a Registry project: --data DIR --project ID');
-  if (values.hive || values.workspace) throw new PipelineUsageError('Pipeline runs use the project workspace; --workspace and --hive are not valid here');
+export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, cwd = process.cwd(), supervisorFactory = createPipelineSupervisor, auth, pollMs = 400 }) {
+  if (!task.trim()) throw new PipelineUsageError('pipeline needs a task, e.g. scranton pipeline "Fix the failing test" [--workspace DIR]');
+  if (!config.dataDir) throw new PipelineUsageError('pipeline runs in a Registry project: --data DIR --project ID, or --workspace DIR');
+  if (values.hive) throw new PipelineUsageError('Pipeline runs use the project workspace; --hive is not valid here');
+  if (values.workspace && values.project) throw new PipelineUsageError('Use --project ID or --workspace DIR, not both');
+  if (values.chat && !values.project) throw new PipelineUsageError('--chat requires --project ID');
   const sandbox = values.sandbox ?? 'scranton';
   if (sandbox === 'host' && !values['trusted-host']) throw new PipelineUsageError('--sandbox host requires --trusted-host');
   if (!values.yes && !stdin.isTTY) throw new PipelineUsageError('pipeline asks you to approve the plan and the delivery; without a terminal, pass --yes to approve both');
   const registry = createProjectRegistry({ dataDir: config.dataDir });
-  const project = registry.getProject(values.project);
   const models = await pipelineModels({ config, env, model: values.model, thinking: values.thinking, auth });
+  const project = values.project ? registry.getProject(values.project) : workspaceProject(registry, path.resolve(cwd, values.workspace ?? '.'), stdout);
   let chat;
   if (values.chat) {
     chat = registry.getChat(project.id, values.chat);

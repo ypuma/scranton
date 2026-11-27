@@ -5,7 +5,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { tempDir } from './helpers.js';
 import { cmdPipeline, explicitChecks, pipelineModels, PipelineUsageError } from '../../src/core/pipeline-cli.js';
-import { createProjectRegistry } from '../../src/core/projects.js';
+import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { runCli } from '../../src/core/cli.js';
 
 const digest = (c) => c.repeat(64);
@@ -106,7 +106,8 @@ test('usage errors: scope, host trust, Team chats, checks and model syntax', asy
   const f = setup(t), tty = terminal();
   const run = (values, config = f.config) => cmdPipeline('Fix add', { model: 'openai/m', ...values }, config, { ...f.io, stdin: tty, env: {}, supervisorFactory: fakeSupervisor([]) });
   await assert.rejects(run({}, { agents: {} }), /--data DIR --project ID/);
-  await assert.rejects(run({ project: f.project.id, workspace: f.ws }), /--workspace and --hive are not valid/);
+  await assert.rejects(run({ project: f.project.id, workspace: f.ws }), /Use --project ID or --workspace DIR, not both/);
+  await assert.rejects(run({ project: f.project.id, hive: f.dir }), /--hive is not valid/);
   await assert.rejects(run({ project: f.project.id, sandbox: 'host' }), /--sandbox host requires --trusted-host/);
   const team = f.registry.createChat(f.project.id);
   await assert.rejects(run({ project: f.project.id, chat: team.id }), /uses the Team engine/);
@@ -127,4 +128,38 @@ test('without --model each Pipeline role takes its Team role model, pinned or Au
   assert.equal(models.planner.provider, 'openai');
   assert.deepEqual(models.planner, models.reviewer);
   await assert.rejects(pipelineModels({ config: { agents: {} }, env: {}, auth: { listAccounts: async () => [], close: async () => {} } }), /No account is signed in/);
+});
+
+test('without --project the run uses the project holding the folder, registering a new folder once', async (t) => {
+  const f = setup(t), log = [];
+  const other = path.join(f.dir, 'other'), deep = path.join(f.ws, 'src', 'deep');
+  fs.mkdirSync(other); fs.mkdirSync(deep, { recursive: true });
+  const go = (values, cwd) => cmdPipeline('Fix add', { model: 'openai/m', yes: true, ...values }, f.config,
+    { ...f.io, stdin: new PassThrough(), env: {}, cwd, supervisorFactory: fakeSupervisor(log), pollMs: 1 });
+  assert.equal(await go({}, deep), 0, f.io.err);
+  assert.equal(f.registry.listProjects().length, 1, 'a subfolder of a project runs in that project');
+  assert.equal(f.registry.listChats(f.project.id).length, 1);
+  assert.equal(await go({ workspace: 'other' }, f.dir), 0, f.io.err);
+  const added = f.registry.listProjects().find((p) => p.id !== f.project.id);
+  assert.equal(added.workspace, fs.realpathSync(other)); assert.equal(added.name, 'other');
+  assert.match(f.io.out, new RegExp(`Registered .*other as project ${added.id}`));
+  assert.equal(await go({ workspace: other }, f.dir), 0, f.io.err);
+  assert.equal(f.registry.listProjects().length, 2, 'the second run reuses the registered folder');
+  const outer = path.join(f.dir, 'outer'), inner = path.join(outer, 'inner');
+  fs.mkdirSync(inner, { recursive: true });
+  f.registry.addProject({ name: 'inner', workspace: inner });
+  await assert.rejects(go({}, outer), /contains registered projects/);
+  await assert.rejects(go({ workspace: 'missing' }, f.dir), /Workspace not found/);
+});
+
+test('the default data folder is the desktop app folder on every OS, and the CLI uses it for pipeline', async (t) => {
+  assert.equal(defaultDataDir({}, 'linux', '/home/u'), '/home/u/.local/share/dev.scranton.desktop');
+  assert.equal(defaultDataDir({ XDG_DATA_HOME: '/x' }, 'linux', '/home/u'), '/x/dev.scranton.desktop');
+  assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/dev.scranton.desktop');
+  assert.equal(defaultDataDir({ APPDATA: 'C:/R' }, 'win32', 'C:/U'), path.join('C:/R', 'dev.scranton.desktop'));
+  const f = setup(t), xdg = path.join(f.dir, 'xdg');
+  const env = { PATH: process.env.PATH, XDG_DATA_HOME: xdg, APPDATA: xdg, SCRANTON_CREDENTIALS_DIR: path.join(f.dir, 'cred'), PI_CODING_AGENT_DIR: path.join(f.dir, 'pi') };
+  const code = await runCli(['pipeline', 'Fix add', '--model', 'openai/m', '--yes', '--workspace', path.join(f.dir, 'missing')], { ...f.io, cwd: f.dir, env, stdin: new PassThrough() });
+  assert.equal(code, 2);
+  assert.match(f.io.err, /Workspace not found/, 'pipeline got a data folder without --data');
 });

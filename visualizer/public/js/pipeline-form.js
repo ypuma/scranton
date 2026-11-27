@@ -68,6 +68,9 @@ export function createPipelineForm({ timers = globalThis, onPlanner = null } = {
   // sessions, unlike the acknowledgement. Nothing else ever moves them.
   let sandboxPick = null;
   let strictPick = false;
+  // 'team' | 'pipeline' as the human last picked it for a new chat; Pipeline when available until then, as it
+  // reached the same results as Team at about a third of the cost in the benchmarks (docs/guide/pipeline.md)
+  let enginePick = null;
   // the chat on screen already ran on the trusted host: its acknowledgement is given
   let kept = false;
   let building = false;
@@ -103,6 +106,12 @@ export function createPipelineForm({ timers = globalThis, onPlanner = null } = {
     e.unavailable.textContent = fixed && info && !ok ? `The Pipeline engine is not available: ${info.reason}` : '';
     e.unavailable.hidden = !e.unavailable.textContent;
     if (!ok && engine === 'pipeline' && !fixed) setEngine('team');
+    else if (ok && choice && engine === 'team' && (enginePick ?? 'pipeline') === 'pipeline') {
+      // the info arrived after the drawer opened on Team: focus follows the fields that are shown now
+      const away = document.activeElement?.closest?.('.team-only');
+      setEngine('pipeline');
+      if (away) e.task.focus();
+    }
   }
 
   async function loadInfo() {
@@ -527,8 +536,8 @@ export function createPipelineForm({ timers = globalThis, onPlanner = null } = {
       e.form.requestSubmit();
     }
   });
-  e.team.addEventListener('change', () => { if (e.team.checked) setEngine('team'); });
-  e.pipeline.addEventListener('change', () => { if (e.pipeline.checked && !e.pipeline.disabled) setEngine('pipeline'); });
+  e.team.addEventListener('change', () => { if (e.team.checked) { enginePick = 'team'; setEngine('team'); } });
+  e.pipeline.addEventListener('change', () => { if (e.pipeline.checked && !e.pipeline.disabled) { enginePick = 'pipeline'; setEngine('pipeline'); } });
 
   function fieldInput(field) {
     if (field === 'task') return e.task;
@@ -583,7 +592,7 @@ export function createPipelineForm({ timers = globalThis, onPlanner = null } = {
       e.image.removeAttribute('aria-describedby');
       e.engineRow.hidden = !choice;
       for (const f of e.fields.querySelectorAll('[aria-invalid]')) f.removeAttribute('aria-invalid');
-      setEngine(fixed ? 'pipeline' : 'team');
+      setEngine(fixed || (choice && info?.available && (enginePick ?? 'pipeline') === 'pipeline') ? 'pipeline' : 'team');
       if (fixed && task.trim()) e.task.value = task;
       updateCount();
       if (!choice && !fixed) return Promise.resolve();

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runCli, HELP } from '../../src/core/cli.js';
 import { acquireRunLease, releaseRunLease } from '../../src/core/run-lease.js';
-import { createProjectRegistry } from '../../src/core/projects.js';
+import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { prepareRestorePoint } from '../../src/core/restore-points.js';
 import { formatRunSummary, quotePathArgument } from '../../src/core/run-summary.js';
 
@@ -82,8 +82,9 @@ test('undo failures are one readable line with next command; busy and recovery l
 });
 
 test('registry undo resolves the same existing chat and default data folder as recover', async (t) => {
-  const f = fixture(t); f.io.env.APPDATA = path.join(f.dir, 'appdata');
-  const data = path.join(f.io.env.APPDATA, 'dev.scranton.desktop'), registry = createProjectRegistry({ dataDir: data });
+  const f = fixture(t), appdata = path.join(f.dir, 'appdata');
+  Object.assign(f.io.env, { APPDATA: appdata, XDG_DATA_HOME: appdata, HOME: appdata });
+  const data = defaultDataDir(f.io.env), registry = createProjectRegistry({ dataDir: data });
   const project = registry.addProject({ name: 'Undo', workspace: f.ws }), chat = registry.createChat(project.id);
   point({ ...f, hive: chat.hiveDir });
   assert.equal(await runCli(['undo', '--project', project.id, '--chat', chat.id], f.io), 0, f.io.err);

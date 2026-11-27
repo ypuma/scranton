@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { after, test } from 'node:test';
 import { runCli } from '../../src/core/cli.js';
-import { createProjectRegistry } from '../../src/core/projects.js';
+import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { acquireRunLease, releaseRunLease } from '../../src/core/run-lease.js';
 import { quotePathArgument } from '../../src/core/run-summary.js';
 import { prepareRestorePoint } from '../../src/core/restore-points.js';
@@ -91,8 +91,9 @@ test('standalone summary keeps its quoted --hive command executable with spaces'
 
 function registryFixture(t, mode) {
   const f = fixture(t);
-  f.io.env.APPDATA = path.join(f.dir, 'appdata with spaces');
-  const data = mode === 'default data' ? path.join(f.io.env.APPDATA, 'dev.scranton.desktop') : path.join(f.dir, 'registry with spaces');
+  const appdata = path.join(f.dir, 'appdata with spaces');
+  Object.assign(f.io.env, { APPDATA: appdata, XDG_DATA_HOME: appdata, HOME: appdata });
+  const data = mode === 'default data' ? defaultDataDir(f.io.env) : path.join(f.dir, 'registry with spaces');
   const registry = createProjectRegistry({ dataDir: data });
   const project = registry.addProject({ name: 'Follow-up', workspace: f.ws }), chat = registry.createChat(project.id);
   const relativeData = path.relative(f.dir, data);

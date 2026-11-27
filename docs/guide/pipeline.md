@@ -4,6 +4,23 @@ Use a bounded workflow with explicit check evidence and human control over deliv
 
 [Back to the README](../../README.md)
 
+## Which engine to use
+
+Use the Pipeline for a task in one project that its checks can verify, whether the request is precise or vague. A new chat starts on the Pipeline when the engine is installed; the drawer remembers when you pick Team instead.
+
+Use Team when you need what only it does: milestones that run in parallel in their own worktrees, extra gates (the Code Reviewer, the Security Auditor or custom reviewers), live instance chat, or a long run that keeps cycling on its own until a human is needed.
+
+Measured on one Node project with hidden acceptance tests the agents never saw (gpt-6.2-sol, medium thinking, 6 runs per engine and task, November 2026):
+
+| Task | Engine | Succeeded | Hidden checks | Model calls | Cost per run | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| Precise feature (stock reservations) | Pipeline | 5/5 | 4/4 | 6 | $0.14 | 171 s |
+| | Team | 5/5 | 4/4 | 45 | $0.74 | 376 s |
+| Vague request ("make it reliable") | Pipeline | 6/6 | 6/6 | 8 | $0.22 | 263 s |
+| | Team | 6/6 | 6/6 | 41 | $0.75 | 339 s |
+
+Team wrote somewhat more tests (about 27 against 24 on the vague task). Six runs show the cost gap clearly, not small quality differences.
+
 ## Pipeline workflow
 
 Pipeline chats use a separate Python/LangGraph engine. It plans, edits, and checks a private snapshot, with plan and delivery gates. With `auto_low_risk` enabled, only plans with no risk flags can be auto-approved. No flags does not mean the plan is safe. Revised plans always require renewed approval. Bounded replanning and parallel steps use private lanes with checks after integration. See the [Pipeline reference](../PIPELINE.md), [engine CLI](../../engine/README.md), and [architecture](../../engine/docs/ARCHITECTURE.md).
@@ -13,10 +30,11 @@ The host bridge `tools/pipeline-complete.js --provider P --model M [--thinking T
 ## From the terminal
 
 ```bash
-scranton pipeline "Fix the failing test" --data DIR --project ID [--check "test=npm test"] [--model openai/gpt-6.2-sol]
+scranton pipeline "Fix the failing test" [--workspace DIR] [--check "test=npm test"] [--model openai/gpt-6.2-sol]
+scranton pipeline "Fix the failing test" --data DIR --project ID [--chat ID]
 ```
 
-The CLI starts a Pipeline chat in the Registry project, or continues one with `--chat ID`. It prints model calls, edits and check results as they happen. It shows the plan and the delivery diff and asks for approval; type feedback instead of `y` to reject with that comment. `--yes` approves both gates and is required without a terminal. `--patch` keeps the result as a patch file instead of applying it. Checks come from `--check ID=COMMAND` (repeatable) or from detection; without checks the result is not test-verified. Models default to the Planner (planner), Developer (implementer) and QA Tester (reviewer) settings. On macOS, use `--sandbox host --trusted-host` (or Docker) until a native check sandbox exists there. Ctrl+C cancels the run.
+Without `--project`, the CLI uses the project that holds the current folder (or `--workspace DIR`) in the desktop app's data folder, and registers the folder as a project the first time, so the run also shows in the app. A folder that contains registered projects is refused. With `--data DIR --project ID` it uses that Registry project. It starts a Pipeline chat, or continues one with `--chat ID`. It prints model calls, edits and check results as they happen. It shows the plan and the delivery diff and asks for approval; type feedback instead of `y` to reject with that comment. `--yes` approves both gates and is required without a terminal. `--patch` keeps the result as a patch file instead of applying it. Checks come from `--check ID=COMMAND` (repeatable) or from detection; without checks the result is not test-verified. Models default to the Planner (planner), Developer (implementer) and QA Tester (reviewer) settings. Checks run in the Scranton sandbox (bubblewrap on Linux). On macOS, use `--sandbox host --trusted-host` (or Docker) until a native check sandbox exists there. Ctrl+C cancels the run.
 
 ## Check and setup sandboxes
 

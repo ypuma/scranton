@@ -174,6 +174,34 @@ test('models: no API-key requirement is claimed; bridge models are marked via Sc
 });
 
 // finding 7 (reverting `e.fDemoRow.hidden = none;` in control-panel.js fillScenarios fails this)
+// guards the engine default in open() and renderAvailability(): Pipeline when available, then the human's pick
+test('a new chat opens on Pipeline when it is available, keeps a Team pick for the next chat, and falls back to Team', async (t) => {
+  const openChoice = async (h) => {
+    h.panel.setMode('live');
+    await tick();
+    h.panel.openRun({ target: { title: 'New chat in core', project: 'core', workspace: 'C:\\code\\app', start: async () => ({ ok: true }), startPipeline: async () => ({ ok: true }) } });
+    await tick();
+    await tick();
+  };
+  const h = harness();
+  done(t, h);
+  await openChoice(h);
+  assert.equal(h.$('f-engine').hidden, false, 'a new chat offers both engines');
+  assert.equal(h.$('f-engine-pipeline').checked, true);
+  assert.equal(h.$('f-engine-team').checked, false);
+  assert.equal(h.$('pipeline-fields').hidden, false);
+  h.$('f-engine-team').checked = true;
+  await h.$('f-engine-team').fire('change');
+  await openChoice(h);
+  assert.equal(h.$('f-engine-team').checked, true, 'the human picked Team for the last chat');
+
+  const gone = harness({ info: { ...INFO, available: false, reason: 'the engine is not installed' } });
+  done(t, gone);
+  await openChoice(gone);
+  assert.equal(gone.$('f-engine-team').checked, true);
+  assert.equal(gone.$('f-engine-pipeline').disabled, true);
+});
+
 test('team demo: without scenarios in the control document the choice is hidden with its reason, not refused on submit', async (t) => {
   const none = drawerHarness({ control: { ...TEAM_CONTROL, scenarios: [] } });
   t.after(() => none.panel.setMode('demo'));

@@ -7,7 +7,7 @@ import { after, test } from 'node:test';
 import { runCli } from '../../src/core/cli.js';
 import { Orchestrator } from '../../src/core/orchestrator.js';
 import { acquireRunLease, readRunLease } from '../../src/core/run-lease.js';
-import { createProjectRegistry } from '../../src/core/projects.js';
+import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { EventRecorder } from '../../src/core/events.js';
 import { recoverOrphan } from '../../src/core/run-recovery.js';
 import { formatRunSummary, quotePathArgument } from '../../src/core/run-summary.js';
@@ -141,8 +141,9 @@ test('final human summary uses recorded milestones, exact integrated files and u
 // Restore the implicit registry fallback in runCli to fail the refusal/no-chat assertions.
 test('project selection requires explicit data, suggests the default and announces explicit continuation', async (t) => {
   const f = fixture(t); successful(t);
-  f.io.env.APPDATA = path.join(f.dir, 'appdata');
-  const data = path.join(f.io.env.APPDATA, 'dev.scranton.desktop');
+  const appdata = path.join(f.dir, 'appdata');
+  Object.assign(f.io.env, { APPDATA: appdata, XDG_DATA_HOME: appdata, HOME: appdata });
+  const data = defaultDataDir(f.io.env);
   const registry = createProjectRegistry({ dataDir: data }), project = registry.addProject({ name: 'Default registry', workspace: f.ws });
   const context = path.join(f.dir, 'context.json'); fs.writeFileSync(context, JSON.stringify({ v: 1, text: '' }));
   assert.equal(await runCli(['run', 'build', '--project', project.id, '--thread-context', context], f.io), 2, f.io.err);

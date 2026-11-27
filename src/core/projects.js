@@ -8,6 +8,14 @@ import { cleanupIsolationStorage } from './worktree.js';
 import { createDreaming } from './dreaming/index.js';
 import { createDreamingSources } from './dreaming-sources.js';
 import { createDreamingReflectionSources } from './dreaming-reflection-sources.js';
+
+/** The desktop app's data folder (Tauri app_data_dir), so CLI runs and the app share projects. */
+export function defaultDataDir(env = process.env, platform = process.platform, home = env.HOME || os.homedir()) {
+  const base = platform === 'win32' ? env.APPDATA ?? path.join(home, 'AppData', 'Roaming')
+    : platform === 'darwin' ? path.join(home, 'Library', 'Application Support')
+      : env.XDG_DATA_HOME || path.join(home, '.local', 'share');
+  return path.join(base, 'dev.scranton.desktop');
+}
 import { completeDreaming } from './dreaming-completion.js';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;

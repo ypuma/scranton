@@ -22,9 +22,8 @@ import { AGENT_IDS } from './state.js';
 import { ROLE_NAMES, roleWithId } from './workflow.js';
 import { isLoopbackAddress } from './network.js';
 import { createAuthService } from './auth.js';
-import os from 'node:os';
 import { teamDreamingContext } from './dreaming-sources.js';
-import { createProjectRegistry, derivedChatTitle } from './projects.js';
+import { createProjectRegistry, defaultDataDir, derivedChatTitle } from './projects.js';
 import { resolveReflectionModel } from './dreaming-reflection-sources.js';
 import { LIMITS as REPLAY_LIMITS } from './dreaming/consolidate.js';
 import { createContext } from './context/index.js';
@@ -48,12 +47,13 @@ Usage:
                                            ${AGENT_IDS.slice(0, 3).map(roleWithId).join(', ')},
                                            ${AGENT_IDS.slice(3).map(roleWithId).join(', ')}
                                            Run one audited, isolated agent; private changes are not integrated
-  scranton pipeline "<task>" --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--thinking LEVEL] [--check "ID=COMMAND"]...
-            [--patch] [--yes] [--sandbox scranton|docker|host --trusted-host]
-                                           Pipeline engine run: approve the plan and the delivery in the terminal
-                                           (--yes approves both). Checks: --check, else detected from the project. Models come
-                                           from the Planner, Developer and QA Tester settings unless --model is given.
-                                           --patch keeps the result as a patch instead of applying it.
+  scranton pipeline "<task>" [--workspace DIR | --data DIR --project ID [--chat ID]] [--model PROVIDER/MODEL] [--thinking LEVEL]
+            [--check "ID=COMMAND"]... [--patch] [--yes] [--sandbox scranton|docker|host --trusted-host]
+                                           Pipeline engine run (recommended for single-project tasks): approve the plan and
+                                           the delivery in the terminal (--yes approves both). Without --project it uses the
+                                           desktop app's project for the folder (default: current), registering it once.
+                                           Checks: --check, else detected. Models come from the Planner, Developer and QA
+                                           Tester settings unless --model is given. --patch keeps the result as a patch.
   scranton recover [--hive DIR | --data DIR --project ID --chat ID] [--confirm-stopped]
                                            Inspect ownership; recover gone runs (confirm stopped for unknown/cleanup warnings)
   scranton undo [--hive DIR | --data DIR --project ID --chat ID] [--run ID] [--force] [--list]
@@ -139,9 +139,9 @@ Get started
   scranton demo                                      Watch a full run with a scripted model
 
 Work
-  scranton run "<request>" --workspace DIR           Plan, build and test in your project folder
+  scranton pipeline "<task>"                         Plan, edit, check and review the current folder (recommended)
+  scranton run "<request>" --workspace DIR           Team: milestones, extra gates, long autonomous runs
   scranton agent <id> "<task>"                       Run one agent alone (${AGENT_IDS.join(', ')})
-  scranton pipeline "<task>" --data DIR --project ID Plan, edit, check and review with the Pipeline engine
   scranton undo                                      Restore files changed by the last run
   scranton projects list|add|remove                  Projects; scranton chats <project> lists threads
   scranton dreaming status|run|on|off                Project memory (off by default)
@@ -305,7 +305,9 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (command === 'relay') return await cmdRelay(rest, values, { stdout, stderr });
     if (['origin', 'target-port', 'tls-cert', 'tls-key', 'listen-ip'].some((key) => values[key] !== undefined)) throw new UsageError('Relay options are only valid for relay');
     if (values['single-hive'] && (values.data || values.project || values.chat)) throw new UsageError('--single-hive conflicts with registry options');
-    const registryRun = !values['single-hive'] && Boolean(values.data || env.SCRANTON_DATA) && (command === 'run' || command === 'pipeline' || (command === 'agent' && Boolean(values.project)));
+    // a Pipeline run always lives in a Registry project; without --data it uses the desktop app's projects
+    const pipelineData = command === 'pipeline' && !values['single-hive'] && !values.data && !env.SCRANTON_DATA ? defaultDataDir(env) : null;
+    const registryRun = !values['single-hive'] && Boolean(values.data || env.SCRANTON_DATA || pipelineData) && (command === 'run' || command === 'pipeline' || (command === 'agent' && Boolean(values.project)));
     if (command === 'agent' && !['set-model', 'remove-model'].includes(rest[0]) && values.data && !values.project && !values.workspace) throw new UsageError('agent with --data needs --project ID (or an explicit --workspace DIR); it would otherwise use ./workspace and ./hive');
     if (command === 'agent' && !registryRun && (values.project || values.chat)) throw new UsageError(values.project ? '--project requires --data or inherited SCRANTON_DATA' : '--chat requires --data DIR --project ID');
     if (command === 'run' && !registryRun && (values.project || values.chat)) {
@@ -330,7 +332,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (['accounts', 'login', 'logout', 'provider'].includes(command)) {
       return await cmdAuth(command, rest, values, { stdout, stderr, stdin, auth: auth ?? createAuthService({ env }) });
     }
-    const config = runOptions(loadConfig({ validateWorkflow: !['doctor', 'agents', 'agent', 'visualize', 'app-server'].includes(command), cwd: registryRun ? PACKAGE_ROOT : cwd, env, flags: { ...toFlags(values), ...(registryRun ? { data: path.resolve(cwd, values.data || env.SCRANTON_DATA), config: undefined } : {}) } }), values);
+    const config = runOptions(loadConfig({ validateWorkflow: !['doctor', 'agents', 'agent', 'visualize', 'app-server'].includes(command), cwd: registryRun ? PACKAGE_ROOT : cwd, env, flags: { ...toFlags(values), ...(registryRun ? { data: path.resolve(cwd, values.data || env.SCRANTON_DATA || pipelineData), config: undefined } : {}) } }), values);
     if (command === 'run' && config.dataDir && !registryRun) throw new UsageError('Registry runs require --data or inherited SCRANTON_DATA; workspace configuration is not trusted');
     if (command === 'agents') {
       stdout.write('ID | Name | Title | Kind | Model | Model Source | Prompt Source\n');
@@ -833,7 +835,6 @@ async function cmdContext(args, values, { stdout, env, cwd }) {
   return 0;
 }
 
-const defaultDataDir = (env) => path.join(env.APPDATA ?? path.join(os.homedir(), '.local', 'share'), 'dev.scranton.desktop');
 
 function cmdProjects(command, args, values, config, { stdout, env }) {
   const registry = createProjectRegistry({ dataDir: config.dataDir ?? defaultDataDir(env) });

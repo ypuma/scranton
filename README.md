@@ -55,7 +55,7 @@ The Team engine defaults to the QA Tester as its verification gate. You can add 
 
 ### Pipeline mode
 
-Pipeline uses a separate Python/LangGraph engine. It runs bounded plan, edit, check, and review steps in a private snapshot. Independent steps can run in parallel, and revised plans require approval. Applying the final diff to your project requires a separate delivery decision. [Read the Pipeline guide](docs/guide/pipeline.md).
+Pipeline uses a separate Python/LangGraph engine. It runs bounded plan, edit, check, and review steps in a private snapshot. Independent steps can run in parallel, and revised plans require approval. Applying the final diff to your project requires a separate delivery decision. New chats use the Pipeline when it is installed: in our benchmarks it matched Team's results at about a third of the cost. [Read the Pipeline guide](docs/guide/pipeline.md), including when to choose Team.
 
 <img src=".github/assets/screenshot-pipeline.png" alt="Scranton dashboard showing a Pipeline plan waiting for approval" width="100%">
 
@@ -157,7 +157,7 @@ Want to try it without a model call? Run `node bin/scranton.js demo --hive .scra
 ## Status and limits
 
 - **macOS and Linux packages have automated CI verification only:** native builds, sandbox tests, and packaged app-server and Pipeline smoke tests. They have not been installed and tested on real machines. Installation, Linux desktop GUI behavior, and the macOS and Linux update flows are unverified.
-- **Dictation and Pipeline's Scranton sandbox** are Windows-only. On macOS and Linux, Pipeline needs Docker or explicit trusted host execution. Team uses Seatbelt on macOS and needs `bwrap` on Linux. See the [isolation limits](docs/ISOLATION.md); Windows Low mode does not block network access.
+- **Dictation** is Windows-only. **Pipeline's Scranton sandbox** runs on Windows and Linux (bubblewrap); on macOS, Pipeline needs Docker or explicit trusted host execution. Team uses Seatbelt on macOS and needs `bwrap` on Linux. See the [isolation limits](docs/ISOLATION.md); Windows Low mode does not block network access.
 
 ## Development
 
