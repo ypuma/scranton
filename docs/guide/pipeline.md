@@ -18,8 +18,12 @@ Measured on one Node project with hidden acceptance tests the agents never saw (
 | | Team | 5/5 | 4/4 | 45 | $0.74 | 376 s |
 | Vague request ("make it reliable") | Pipeline | 6/6 | 6/6 | 8 | $0.22 | 263 s |
 | | Team | 6/6 | 6/6 | 41 | $0.75 | 339 s |
+| Long task (seven features, 3 runs Pipeline / 2 runs Team) | Pipeline | 3/3 | 8/8 | 14 | $0.53 | 549 s |
+| | Team | 2/2 | 8/8 | 75 | $0.98 | 1143 s |
 
 Team wrote somewhat more tests (about 27 against 24 on the vague task). Six runs show the cost gap clearly, not small quality differences.
+
+On the long task, Team reused about 70% of its input from the provider's prompt cache. A Team run before the cache and QA fixes cost $1.85 and took 1656 s, after five QA rejections over edge cases no user would produce.
 
 ## Pipeline workflow
 
