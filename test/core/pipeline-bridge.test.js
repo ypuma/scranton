@@ -41,6 +41,37 @@ test('Pipeline refuses tool attempts even alongside a transient failure', async 
   assert.deepEqual(llm.calls[0].context.tools, []);
 });
 
+test('Pipeline calls of one role share a prompt cache key; another role or system prompt gets its own', async (t) => {
+  const f = await bridgeFixture(t), keys = [];
+  for (const [role, system] of [['planner', 'plan rules'], ['planner', 'plan rules'], ['implementer', 'plan rules'], ['planner', 'other rules']]) {
+    const request = path.join(f.dir, 'request.json'), response = path.join(f.dir, 'response.json');
+    fs.writeFileSync(request, JSON.stringify({ v: 1, role, system, user: 'task', max_output_tokens: 256, temperature: 0 }));
+    const llm = createScriptedProvider([{ text: 'ok' }]);
+    const factory = async () => ({ model: {}, llm: { stream: (m, c, o) => { keys.push(o.cacheKey); return llm.stream(m, c, o); } }, close() {} });
+    assert.equal(await runPipelineCompletion(['--provider', 'offline', '--model', 'test', request, response], { env: {}, clientFactory: factory }), 0);
+  }
+  assert.match(keys[0], /^scranton-[0-9a-f]{32}$/);
+  assert.equal(keys[0], keys[1]);
+  assert.equal(new Set(keys).size, 3);
+});
+
+test('Pipeline clamps the output cap to the model limit', async (t) => {
+  const f = await bridgeFixture(t), request = path.join(f.dir, 'request.json'), response = path.join(f.dir, 'response.json');
+  fs.writeFileSync(request, JSON.stringify({ v: 1, role: 'planner', system: 's', user: 'task', max_output_tokens: 32768, temperature: 0 }));
+  const llm = createScriptedProvider([{ text: 'ok' }]), caps = [];
+  const factory = async () => ({ model: { maxTokens: 8192 }, llm: { stream: (m, c, o) => { caps.push(o.maxTokens); return llm.stream(m, c, o); } }, close() {} });
+  assert.equal(await runPipelineCompletion(['--provider', 'offline', '--model', 'test', request, response], { env: {}, clientFactory: factory }), 0);
+  assert.deepEqual(caps, [8192]);
+});
+
+test('Pipeline usage counts cached input in the total and reports it separately', async (t) => {
+  const f = await bridgeFixture(t), request = path.join(f.dir, 'request.json'), response = path.join(f.dir, 'response.json');
+  fs.writeFileSync(request, JSON.stringify({ v: 1, role: 'planner', system: 's', user: 'task', max_output_tokens: 256, temperature: 0 }));
+  const llm = createScriptedProvider([{ text: 'ok', usage: { input: 200, output: 4, cacheRead: 800 } }]);
+  assert.equal(await runPipelineCompletion(['--provider', 'offline', '--model', 'test', request, response], { env: {}, clientFactory: async () => ({ model: {}, llm, close() {} }) }), 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(response)).usage, { input_tokens: 1000, output_tokens: 4, cached_input_tokens: 800 });
+});
+
 // Status fixtures exercise the bridge without starting an engine or model.
 test('Pipeline conversation list bounds replies and inspect preserves reply/event envelopes', async (t) => {
   const { createPipelineSupervisor } = await import('../../src/core/pipeline-supervisor.js');

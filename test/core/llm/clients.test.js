@@ -141,3 +141,15 @@ test('OpenAI Responses keeps the output cap for direct OAuth and omits it only f
   const chatgpt = responsesRequest(model, context, { maxTokens: 2048 }, { type: 'oauth', access: 'x', mode: 'chatgpt', accountId: 'acct' });
   assert.equal(chatgpt.url, 'https://chatgpt.com/backend-api/codex/responses'); assert.equal(chatgpt.body.max_output_tokens, undefined);
 });
+
+test('OpenAI Responses sends the cache key as prompt_cache_key and session header on both backends, and nothing without one', () => {
+  const model = { id: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', reasoning: true, maxTokens: 128000 };
+  const context = { systemPrompt: 's', messages: [{ role: 'user', content: 'hi' }] };
+  for (const auth of [{ type: 'oauth', access: 'x', mode: 'direct' }, { type: 'oauth', access: 'x', mode: 'chatgpt', accountId: 'acct' }, { type: 'api_key', key: 'k' }])
+  {
+    const r = responsesRequest(model, context, { cacheKey: 'session-1' }, auth);
+    assert.equal(r.body.prompt_cache_key, 'session-1'); assert.equal(r.headers.session_id, 'session-1');
+  }
+  assert.equal('prompt_cache_key' in responsesRequest(model, context, {}, { type: 'api_key', key: 'k' }).body, false);
+  assert.equal(responsesRequest(model, context, {}, { type: 'oauth', access: 'x', mode: 'chatgpt', accountId: 'acct' }).headers.session_id, undefined);
+});

@@ -787,7 +787,7 @@ test('Pipeline conversation field validates strict booleans before creating a re
 
 test('Pipeline conversation config is opt-in, byte-compatible off, and list replies use task redaction', async (t) => {
   const f = await setup(t);
-  const expected = { schema: 1, agentsMd: true, models: Object.fromEntries(['planner', 'implementer', 'reviewer'].map((role) => [role, { provider: 'openai_compatible', model: 'gpt-4o', base_url: 'https://api.openai.com/v1', api_key_env: `SCRANTON_PIPELINE_KEY_${role.toUpperCase()}` }])), pricing: { 'gpt-4o': { input_per_mtok: 2.5, output_per_mtok: 10 } }, limits: { max_replans: 1 }, execution: { max_parallel_steps: 1 }, sandbox: { mode: 'host' }, checks: [], setup: [], allow_no_checks: true, approvals: { plan: 'always' }, review: { enabled: true } };
+  const expected = { schema: 1, agentsMd: true, models: Object.fromEntries(['planner', 'implementer', 'reviewer'].map((role) => [role, { provider: 'openai_compatible', model: 'gpt-4o', base_url: 'https://api.openai.com/v1', api_key_env: `SCRANTON_PIPELINE_KEY_${role.toUpperCase()}` }])), pricing: { 'gpt-4o': { input_per_mtok: 2.5, output_per_mtok: 10, cached_input_per_mtok: 1.25 } }, limits: { max_replans: 1 }, execution: { max_parallel_steps: 1 }, sandbox: { mode: 'host' }, checks: [], setup: [], allow_no_checks: true, approvals: { plan: 'always' }, review: { enabled: true } };
   for (const fields of [{}, { conversation: false }, { conversation: true }]) {
     const id = await f.start({ ...hostRun, ...fields }), gate = await f.wait(id, 'awaiting_approval');
     const base = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline');
@@ -980,6 +980,17 @@ test('catalogue prices reach the engine for known models; unknown or conflicting
   assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'a' }, reviewer: { provider: 'openai', model: 'a' } }, catalog), { a: { input_per_mtok: 1, output_per_mtok: 4 } });
   assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'a' }, reviewer: { provider: 'other', model: 'a' } }, catalog), {});
   assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'b' }, reviewer: { provider: 'custom', model: 'c' } }, catalog), {});
+  assert.deepEqual(pipelinePricing({ planner: { provider: 'openai', model: 'd' } }, [{ provider: 'openai', id: 'd', cost: { input: 2, output: 8, cacheRead: 0.2 } }]), { d: { input_per_mtok: 2, output_per_mtok: 8, cached_input_per_mtok: 0.2 } });
+});
+
+test('bridge models leave room for reasoning unless thinking is off', async () => {
+  const { bridgeModel } = await import('../../src/core/pipeline-supervisor.js');
+  const medium = bridgeModel({ provider: 'openai', model: 'm', thinking: 'medium' });
+  assert.deepEqual(medium.command.slice(-6), ['--provider', 'openai', '--model', 'm', '--thinking', 'medium']);
+  assert.equal(medium.max_output_tokens, 32768); assert.equal(medium.timeout_s, 600);
+  assert.equal(bridgeModel({ provider: 'openai', model: 'm' }).max_output_tokens, 32768, 'the model default may reason');
+  const off = bridgeModel({ provider: 'openai', model: 'm', thinking: 'off' });
+  assert.equal(off.max_output_tokens, undefined); assert.equal(off.timeout_s, undefined);
 });
 
 test('a thinking level reaches the bridge command; invalid or direct-API levels are refused', async (t) => {

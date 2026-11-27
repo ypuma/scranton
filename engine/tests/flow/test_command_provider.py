@@ -36,6 +36,8 @@ if mode == "garbage":
     sys.exit(0)
 usage = None if mode == "no_usage" else {"input_tokens": 11, "output_tokens": 17}
 if mode == "bad_usage": usage = {"input_tokens": True, "output_tokens": -1}
+if mode == "cached": usage = {"input_tokens": 1000, "output_tokens": 17, "cached_input_tokens": 800}
+if mode == "bad_cache": usage = {"input_tokens": 10, "output_tokens": 17, "cached_input_tokens": 11}
 response.write_text(json.dumps({"text": json.dumps({"kind": "plan", "plan": {"summary": "ok", "acceptance_criteria": [{"id": "sum", "text": "Works", "verified_by": "checks"}], "steps": [{"id": "fix", "title": "Fix", "description": "Fix addition", "files": [{"path": "calculator.py", "action": "modify"}]}]}}), "usage": usage}), encoding="utf-8")
 '''
 
@@ -79,7 +81,30 @@ def test_command_success_usage_estimation_and_cleanup(tmp_path, mode):
     clean(tmp_path, observed)
 
 
-@pytest.mark.parametrize("mode", ["reject", "garbage", "missing", "bad_usage", "transient", "timeout"])
+
+def test_cached_input_is_recorded_and_priced_at_the_cached_rate(tmp_path):
+    from types import SimpleNamespace
+
+    from scranton_pipeline.config import Pricing
+    from scranton_pipeline.report import usage_summary
+    chat, cfg, observed, ledger = model(tmp_path, "cached")
+    engine = EngineConfig(models={r: cfg for r in ("planner", "implementer", "reviewer")}, allow_no_checks=True)
+    events = EventLog(tmp_path / "events.jsonl", "command02", Redactor())
+    ChatModelGateway({"planner": chat}, engine, ledger, events).complete("planner", system="s", user="u", schema=PlannerTurn)
+    assert json.loads(ledger.path.read_text().splitlines()[0])["cached_input_tokens"] == 800
+    assert json.loads(events.path.read_text().splitlines()[0])["data"]["cached_input_tokens"] == 800
+    deps = SimpleNamespace(ledger=ledger, run_dir=tmp_path, cfg=SimpleNamespace(pricing={
+        "test": Pricing(input_per_mtok=2, output_per_mtok=10, cached_input_per_mtok=0.2)}))
+    assert usage_summary(deps)["estimated_cost"] == pytest.approx((200 * 2 + 800 * 0.2 + 17 * 10) / 1e6)
+    deps.cfg.pricing["test"] = Pricing(input_per_mtok=2, output_per_mtok=10)
+    assert usage_summary(deps)["estimated_cost"] == pytest.approx((1000 * 2 + 17 * 10) / 1e6)
+    with pytest.raises(EngineError):
+        ledger.reserve(role="planner", model="test", scope="", input_tokens=1, output_tokens=1, max_calls=9, max_tokens=217)
+    assert ledger.reserve(role="planner", model="test", scope="", input_tokens=1, output_tokens=1, max_calls=9,
+                          max_tokens=218)[0] == 1, "800 cached tokens do not count against the token budget"
+
+
+@pytest.mark.parametrize("mode", ["reject", "garbage", "missing", "bad_usage", "bad_cache", "transient", "timeout"])
 def test_command_failure_mapping_and_cleanup(tmp_path, mode):
     chat, _, observed, _ = model(tmp_path, mode, timeout=0.3 if mode == "timeout" else 5)
     error = TransientError if mode in ("transient", "timeout") else EngineError

@@ -30,7 +30,10 @@ def usage_summary(deps: Dependencies) -> dict[str, Any]:
         if price is None:
             known = False
         else:
-            cost += (item["input_tokens"] * price.input_per_mtok + item["output_tokens"] * price.output_per_mtok) / 1000000
+            cached = min(int(item.get("cached_input_tokens", 0)), int(item["input_tokens"]))
+            cached_price = price.input_per_mtok if price.cached_input_per_mtok is None else price.cached_input_per_mtok
+            cost += ((item["input_tokens"] - cached) * price.input_per_mtok + cached * cached_price
+                     + item["output_tokens"] * price.output_per_mtok) / 1000000
     return {**totals, "estimated_cost": cost if known and totals["calls"] else None}
 
 

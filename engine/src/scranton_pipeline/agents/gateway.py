@@ -90,6 +90,7 @@ class ChatModelGateway:
         estimated = True
         input_tokens = max(1, (len(system.encode()) + len(user.encode())) // 4)
         output_tokens = cfg.max_output_tokens
+        cached_tokens = 0
         scope, lane = call_context.get()
         reservation, role_cursor, scope_cursor = self.ledger.reserve(role=role, model=cfg.model, scope=scope,
             input_tokens=input_tokens, output_tokens=output_tokens, max_calls=self.cfg.limits.max_llm_calls,
@@ -130,8 +131,11 @@ class ChatModelGateway:
             if raw is not None and raw.usage_metadata:
                 input_tokens = raw.usage_metadata["input_tokens"]
                 output_tokens = raw.usage_metadata["output_tokens"]
+                cached_tokens = int((raw.usage_metadata.get("input_token_details") or {}).get("cache_read") or 0)
                 estimated = False
             duration = time.monotonic() - started
-            self.ledger.finish(reservation, input_tokens=input_tokens, output_tokens=output_tokens, ok=ok, duration_s=duration)
+            self.ledger.finish(reservation, input_tokens=input_tokens, output_tokens=output_tokens, ok=ok, duration_s=duration,
+                               cached_input_tokens=cached_tokens)
             self.events.emit("llm_call", role=role, model=cfg.model, ok=ok, input_tokens=input_tokens,
-                             output_tokens=output_tokens, duration_s=duration, estimated=estimated, **({"lane": lane} if lane else {}))
+                             output_tokens=output_tokens, duration_s=duration, estimated=estimated, **({"lane": lane} if lane else {}),
+                             **({"cached_input_tokens": cached_tokens} if cached_tokens else {}))

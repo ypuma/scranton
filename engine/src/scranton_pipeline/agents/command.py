@@ -60,8 +60,12 @@ class CommandChatModel(BaseChatModel):
                     if not isinstance(usage, dict) or any(type(usage.get(k)) is not int or usage[k] < 0
                                                        for k in ("input_tokens", "output_tokens")):
                         raise ValueError("Invalid usage")
+                    cached = usage.get("cached_input_tokens", 0)
+                    if type(cached) is not int or not 0 <= cached <= usage["input_tokens"]:
+                        raise ValueError("Invalid usage")
                     usage = {"input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
-                             "total_tokens": usage["input_tokens"] + usage["output_tokens"]}
+                             "total_tokens": usage["input_tokens"] + usage["output_tokens"],
+                             **({"input_token_details": {"cache_read": cached}} if cached else {})}
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content=value["text"], usage_metadata=usage))])
             except (OSError, ValueError) as exc:
                 raise EngineError(FailureClass.INFRASTRUCTURE, "provider_rejected", "Invalid command provider response", detail=detail) from exc

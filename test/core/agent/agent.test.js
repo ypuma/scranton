@@ -35,6 +35,7 @@ test('full read/edit/write run, callback payloads, history and duplicate-free co
   const runner = s.start({ invocationKey: 'task' }); const result = await runner.done;
   assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.keyword, 'TASK_COMPLETE');
   assert.equal(result.text, 'Done [TASK_COMPLETE]'); assert.equal(result.exitCode, 0); assert.ok(result.durationMs >= 0); assert.equal(result.sessionId, runner.sessionId);
+  assert.ok(s.llm.calls.every(c => c.cacheKey === runner.sessionId), 'every call of a session shares one prompt cache key');
   assert.equal(result.usage.input, 10); assert.equal(result.usage.output, 4); assert.ok(Math.abs(result.usage.cost - 0.000065) < 1e-12);
   assert.equal(await fs.readFile(path.join(s.dir, 'a.txt'), 'utf8'), 'new');
   assert.equal(await fs.readFile(path.join(s.dir, 'b.txt'), 'utf8'), 'written');

@@ -30,12 +30,19 @@ export function pipelinePricing(choices, catalog = llmModels) {
   for (const choice of Object.values(choices ?? {})) {
     const cost = catalog.find((m) => m.provider === choice.provider && m.id === choice.model)?.cost;
     if (!cost || !Number.isFinite(cost.input) || !Number.isFinite(cost.output) || cost.input < 0 || cost.output < 0) { ambiguous.add(choice.model); continue; }
-    const price = { input_per_mtok: cost.input, output_per_mtok: cost.output }, prior = pricing[choice.model];
-    if (prior && (prior.input_per_mtok !== price.input_per_mtok || prior.output_per_mtok !== price.output_per_mtok)) ambiguous.add(choice.model);
+    const price = { input_per_mtok: cost.input, output_per_mtok: cost.output, ...(Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0 ? { cached_input_per_mtok: cost.cacheRead } : {}) }, prior = pricing[choice.model];
+    if (prior && JSON.stringify(prior) !== JSON.stringify(price)) ambiguous.add(choice.model);
     pricing[choice.model] = price;
   }
   for (const model of ambiguous) delete pricing[model];
   return pricing;
+}
+// Reasoning tokens count against the output cap, and the engine's 8192 default cut off long edits (measured:
+// a truncated 8192-token implementer call was retried). The bridge clamps the cap to the model's own limit.
+export function bridgeModel(choice) {
+  const thinks = choice.thinking !== 'off';
+  return { provider: 'command', model: choice.model, command: [process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-complete.js'), '--provider', choice.provider, '--model', choice.model, ...(choice.thinking ? ['--thinking', choice.thinking] : [])], structured_output: 'json_text',
+    ...(thinks ? { max_output_tokens: 32768, timeout_s: 600 } : {}) };
 }
 export function tokenizePipelineCommand(text) {
   if (typeof text !== 'string' || text.length > 8192 || /[\0\r\n]/.test(text)) throw fail(400, 'Invalid command');
@@ -224,7 +231,7 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         for (const name of PROVIDER_ENV_NAMES[choice.provider] ?? []) {
           if (env[name]) { extra[name] = env[name]; secrets.add(env[name]); }
         }
-        models[role] = { provider: 'command', model: choice.model, command: [process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-complete.js'), '--provider', choice.provider, '--model', choice.model, ...(choice.thinking ? ['--thinking', choice.thinking] : [])], structured_output: 'json_text' };
+        models[role] = bridgeModel(choice);
         continue;
       }
       if (choice.thinking !== undefined) throw fail(400, `models.${role}.thinking: Only signed-in accounts (the bridge) support a thinking level`);

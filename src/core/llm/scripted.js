@@ -6,7 +6,7 @@ export function createScriptedProvider(turns) {
   let turnIndex = 0;
   const stream = (model, context, options = {}) => {
     const index = turnIndex++, turn = script[index];
-    calls.push(structuredClone({ model, context }));
+    calls.push(structuredClone({ model, context, ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}) }));
     return createResultStream(model, options, async function* (output, signal) {
       if (!turn) throw Object.assign(new Error('Script exhausted'), { code: 'SCRIPT_EXHAUSTED' });
       if (turn.delayMs) await delay(turn.delayMs, undefined, { signal });

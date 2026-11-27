@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyError } from '../src/core/llm/index.js';
@@ -32,7 +33,9 @@ export async function runPipelineCompletion(argv = process.argv.slice(2), { env 
     client = await clientFactory({ provider: options.provider, model: options.model }, undefined);
     const stream = client.llm.stream(client.model, { systemPrompt: request.system,
       messages: [{ role: 'user', content: request.user }], tools: [] },
-    { maxTokens: request.max_output_tokens, temperature: request.temperature, reasoning: options.thinking, timeoutMs });
+    { maxTokens: Math.min(request.max_output_tokens, client.model.maxTokens || Infinity), temperature: request.temperature, reasoning: options.thinking, timeoutMs,
+      // calls of one role share their system prompt, so they share a cache
+      cacheKey: `scranton-${createHash('sha256').update(`${request.role ?? ''}\0${request.system}`).digest('hex').slice(0, 32)}` });
     let final;
     for await (const event of stream) {
       const message = event.message ?? event.partial ?? event.error;
@@ -44,7 +47,8 @@ export async function runPipelineCompletion(argv = process.argv.slice(2), { env 
     const text = final.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
     if (!text.trim()) return 1;
     const u = completionUsage(final.usage);
-    fs.writeFileSync(responsePath, JSON.stringify({ text, usage: u ? { input_tokens: u.inputTokens, output_tokens: u.outputTokens } : null }), { mode: 0o600 });
+    const cached = u && Number.isSafeInteger(final.usage.cacheRead) && final.usage.cacheRead > 0 ? Math.min(final.usage.cacheRead, u.inputTokens) : 0;
+    fs.writeFileSync(responsePath, JSON.stringify({ text, usage: u ? { input_tokens: u.inputTokens, output_tokens: u.outputTokens, ...(cached ? { cached_input_tokens: cached } : {}) } : null }), { mode: 0o600 });
     return 0;
   } catch (error) {
     process.stderr.write(completionError(error, env) + '\n');

@@ -20,6 +20,8 @@ export function responsesRequest(model, context, options, auth) {
   // Only the ChatGPT backend rejects an output cap (verified: direct OAuth accepts it); subscription tokens never send temperature.
   if (!legacy) body.max_output_tokens = Math.max(16, options.maxTokens ?? model.maxTokens);
   if (auth.type !== 'oauth' && options.temperature !== undefined) body.temperature = options.temperature;
+  // Routes repeat requests with a shared prefix to the same cache; without it a long conversation rarely hits it.
+  if (typeof options.cacheKey === 'string' && options.cacheKey) body.prompt_cache_key = options.cacheKey.slice(0, 64);
   if (model.reasoning) {
     const level = options.reasoning ?? 'off';
     const effort = model.thinkingLevelMap?.[level] ?? (level === 'off' ? 'none' : level === 'max' ? 'xhigh' : level);
@@ -27,6 +29,8 @@ export function responsesRequest(model, context, options, auth) {
     if (level !== 'off') body.include = ['reasoning.encrypted_content'];
   }
   const headers = { Authorization: `Bearer ${auth.type === 'oauth' ? auth.access : auth.key}` };
+  // Measured on OAuth: the body key alone never hit the cache; with this header 22.9k of 23k input tokens were cached.
+  if (body.prompt_cache_key) headers.session_id = body.prompt_cache_key;
   let url = `${model.baseUrl.replace(/\/$/, '')}/responses`;
   if (legacy) {
     if (!auth.accountId) throw Object.assign(protocolError(), { code: 'AUTH_REQUIRED' });

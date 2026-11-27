@@ -174,6 +174,8 @@ class ReviewConfig(StrictModel):
 class Pricing(StrictModel):
     input_per_mtok: float = Field(default=0, ge=0, allow_inf_nan=False)
     output_per_mtok: float = Field(default=0, ge=0, allow_inf_nan=False)
+    # None prices cached input like any other input
+    cached_input_per_mtok: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class ModelsConfig(StrictModel):

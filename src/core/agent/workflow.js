@@ -52,7 +52,7 @@ export async function runAgentWorkflow(wf, input, deps) {
         for (const part of pending) await wf.writeStream('output', { v: 1, step: name, attempt, seq: seq++, ...part });
         pending = []; flushed = Date.now();
       };
-      const stream = deps.llm.stream(input.model, context, { signal, reasoning: input.thinking });
+      const stream = deps.llm.stream(input.model, context, { signal, reasoning: input.thinking, cacheKey: sessionId });
       for await (const event of stream) {
         if (event.type === 'start') deps.onLive?.({ type: 'message_start', message: event.partial });
         else if (event.type === 'done' || event.type === 'error') deps.onLive?.({ type: 'message_end',
