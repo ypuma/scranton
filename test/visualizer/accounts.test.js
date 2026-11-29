@@ -205,7 +205,7 @@ test('Open again: only for an active session with an address, and only its id is
 });
 
 test('every accounts and models request sends X-Scranton-Client (the server answers 403 without it)', async () => {
-  const src = readFileSync(new URL('../../visualizer/public/js/accounts-panel.js', import.meta.url), 'utf8');
+  const src = ['accounts-panel.js', 'accounts-store.js', 'model-picker-store.js'].map((f) => readFileSync(new URL(`../../visualizer/public/js/${f}`, import.meta.url), 'utf8')).join('\n');
   assert.equal(src.match(/\bfetch\(/g).length, 1, 'only getJson fetches; everything else goes through getJson / postJson');
   const calls = [...src.matchAll(/\b(getJson|postJson)\('(\/api\/[^']+)'/g)].map((m) => [m[1], m[2]]);
   const urls = [...src.matchAll(/'(\/api\/(?:auth|models|providers)[^']*)'/g)].map((m) => m[1]);
@@ -363,10 +363,10 @@ test('the account texts name Scranton\'s own credentials and provider configurat
   assert.match(texts[0], /^Removes the ChatGPT sign-in from Scranton's credentials on this computer\./);
   assert.match(texts[1], /^Removes the ChatGPT API key from Scranton's credentials on this computer\./);
   for (const t of texts) assert.doesNotMatch(t, /\bpi\b|auth\.json|models\.json|credential store/);
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  assert.doesNotMatch(html, /\bpi's\b|\bpi default\b|auth\.json|models\.json|fake pi|via pi/);
-  assert.match(html, /Everything is stored with Scranton's credentials on this computer/);
-  assert.match(html, /Scranton adds it to Scranton's provider configuration/);
+  const drawer = readFileSync(new URL('../../visualizer/src/accounts/accounts-drawer.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(drawer, /\bpi's\b|\bpi default\b|auth\.json|models\.json|fake pi|via pi/);
+  assert.match(drawer, /Everything is stored with Scranton's credentials on this computer/);
+  assert.match(drawer, /Scranton adds it to Scranton's provider configuration/);
 });
 
 test('buildKey: trimmed key and provider only; errors never contain the key', () => {
@@ -516,33 +516,57 @@ test('key and provider requests send exactly the built body with the control hea
   assert.equal(scrubSecret(r.error, SECRET), 'key: rejected [key]', 'what the drawer shows of an echoing server');
 });
 
-test('a typed key is never retained: no storage, no logging, fields cleared once sent and on close', () => {
-  const panel = readFileSync(new URL('../../visualizer/public/js/accounts-panel.js', import.meta.url), 'utf8');
-  const logic = readFileSync(new URL('../../visualizer/public/js/accounts.js', import.meta.url), 'utf8');
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  for (const [name, src] of [['accounts-panel.js', panel], ['accounts.js', logic]]) {
+test('a typed key is never retained: no storage, no logging, fields cleared once sent and on close', async (t) => {
+  const read = (f) => readFileSync(new URL(`../../visualizer/${f}`, import.meta.url), 'utf8');
+  const panel = read('public/js/accounts-panel.js');
+  const store = read('public/js/accounts-store.js');
+  const view = read('src/accounts/accounts-drawer.jsx');
+  for (const [name, src] of [['accounts-panel.js', panel], ['accounts-store.js', store], ['accounts.js', read('public/js/accounts.js')], ['accounts-drawer.jsx', view]]) {
     // comments may name what the code never does
     assert.doesNotMatch(src.replace(/^\s*\/\/.*$/gm, ''), /\bconsole\.|localStorage|sessionStorage|indexedDB|document\.cookie|\.setAttribute\('value'/, name);
   }
-  assert.deepEqual([...panel.matchAll(/store\.set\(([^,]+),/g)].map((m) => m[1]), ['MODELS_KEY'], 'only the model choice is stored');
+  assert.doesNotMatch(panel, /store\.set\(/, 'the panel keeps nothing');
+  assert.deepEqual([...read('public/js/model-picker-store.js').matchAll(/store\.set\(([^,]+),/g)].map((m) => m[1]), ['MODELS_KEY'], 'only the model choice is stored');
+  assert.doesNotMatch(store, /store\.set\(/, 'the accounts store keeps nothing');
   for (const id of ['key-input', 'provider-key']) {
-    assert.match(html, new RegExp(`<input id="${id}"[^>]*type="password"[^>]*autocomplete="off"`), id);
-    assert.doesNotMatch(html, new RegExp(`<input id="${id}"[^>]*\\svalue=`), `${id} has no value attribute`);
+    assert.match(view, new RegExp(`<TextInput id="${id}" type="password"`), `${id} is a password field`);
   }
-  // the only writes to a key field empty it
-  for (const field of ['keyInput', 'pKey']) {
-    const writes = [...panel.matchAll(new RegExp(`e\\.${field}\\.value\\s*=\\s*([^;]+);`, 'g'))].map((m) => m[1].trim());
-    assert.ok(writes.length >= 2, `${field} is cleared`);
-    assert.ok(writes.every((w) => w === "''"), `${field}: ${writes.join(' | ')}`);
-  }
-  const submit = (marker) => panel.slice(panel.indexOf(marker), panel.indexOf('await postJson', panel.indexOf(marker)));
-  assert.match(submit("e.keyForm.addEventListener('submit'"), /e\.keyInput\.value = '';/, 'the key field is emptied before the request');
-  assert.match(submit("e.pForm.addEventListener('submit'"), /e\.pKey\.value = '';/, 'the provider key field is emptied before the request');
-  const close = panel.slice(panel.indexOf("e.dialog.addEventListener('close'"), panel.indexOf('schedule();', panel.indexOf("e.dialog.addEventListener('close'")));
-  assert.match(close, /closeKey\(\);[\s\S]*closeProvider\(\);/, 'closing the drawer clears both forms');
+  assert.match(view, /function KeyForm[\s\S]*autoComplete="off"/);
+  assert.match(view, /field = \(name, props\) => \(\{[^}]*autoComplete: 'off'/);
+  assert.doesNotMatch(view, /defaultValue/);
   // every server error shown after a request that carried a key goes through scrubSecret
-  const shown = [...panel.matchAll(/r\.error/g)].length;
-  const scrubbed = [...panel.matchAll(/scrubSecret\(r\.error, built\.body\.key\)/g)].length;
-  assert.equal(scrubbed, 3, 'key save, model fetch and provider save scrub the key out of server errors');
-  assert.ok(shown >= scrubbed);
+  assert.equal([...store.matchAll(/scrubSecret\(r\.error, built\.body\.key\)/g)].length, 3, 'key save, model fetch and provider save scrub the key out of server errors');
+
+  // the fields empty the moment the key is sent, a failed save never shows it, and closing clears both forms
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  let release;
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === '/api/auth') return Response.json({ accounts: [{ id: 'google', label: 'Gemini', status: 'signed_out', kind: null, methods: ['api_key'] }], login: null });
+    if (url === '/api/auth/providers') return Response.json({ providers: [] });
+    if (url === '/api/auth/key') return new Promise((r) => { release = () => r(Response.json({ error: `bad key ${JSON.parse(init.body).key}` }, { status: 400 })); });
+    return new Response('', { status: 404 });
+  };
+  const { createAccountsStore } = await import('../../visualizer/public/js/accounts-store.js');
+  const timers = { setTimeout: () => 0, clearTimeout() {} };
+  const accounts = createAccountsStore({ getControl: () => ({ gates: { on: true, alive: false } }), confirm() {}, timers });
+  accounts.render();
+  await accounts.refresh();
+  assert.equal(accounts.open(), true);
+  accounts.toggleKey('google');
+  accounts.setKey(` ${SECRET} `);
+  assert.equal(accounts.snapshot().key.value, ` ${SECRET} `);
+  const saving = accounts.submitKey();
+  assert.equal(accounts.snapshot().key.value, '', 'the key field is emptied before the request answers');
+  release();
+  await saving;
+  assert.doesNotMatch(JSON.stringify(accounts.snapshot()), new RegExp(SECRET), 'the refusal does not echo the key');
+  assert.match(accounts.snapshot().key.note.text, /Enter the key again\.$/);
+  accounts.setKey(SECRET);
+  accounts.toggleProvider();
+  accounts.setProviderField('key', SECRET);
+  assert.equal(accounts.snapshot().key, null, 'opening the provider form closes the key form and its field');
+  accounts.close();
+  assert.deepEqual([accounts.snapshot().key, accounts.snapshot().provider], [null, null], 'closing the drawer clears both forms');
+  assert.doesNotMatch(JSON.stringify(accounts.snapshot()), new RegExp(SECRET));
 });

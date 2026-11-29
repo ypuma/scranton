@@ -1,4 +1,6 @@
 node_modules/
+# built by `npm run ui:build` from visualizer/src/
+visualizer/public/app/
 src-tauri/target/
 /native/sandbox-helper/target/
 src-tauri/gen/

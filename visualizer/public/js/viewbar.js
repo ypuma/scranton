@@ -1,43 +1,29 @@
-// The view bar on the right edge: the two views of a chat, the side panels, the setup dialogs and Settings.
-// Chat, Dashboard, Agents and Accounts already have their controls and their rules (who may open what, what a
-// pipeline chat calls its second view): each bar button presses the control it stands for and shows its state,
-// so there is one place that decides. The side panels and Settings are wired by their own modules.
-const $ = (id) => document.getElementById(id);
+// The view bar on the right edge: the two views of a chat, the side panels, the setup dialogs and Settings. It is an
+// island drawn from viewbar-store.js. Chat, Dashboard, Agents and Accounts already have their owners and their rules
+// (who may open what, what a pipeline chat calls its second view): this fills their parts from the chat header's
+// switch (chat-head-store.js) and the top bar's handles (topbar-store.js) and presses them, so there is one place
+// that decides. Thinking, the side panels and Settings are filled by their own modules.
+import { createTopbarStore } from './topbar-store.js';
+import { createChatHeadStore } from './chat-head-store.js';
+import { createViewbarStore } from './viewbar-store.js';
 
-// mirrors: [bar button, the control it presses, extra elements whose hidden state hides it too]
-function mirror(bar, target, also, after) {
+export function createViewBar({ topbar = createTopbarStore(), head = createChatHeadStore(), viewbar = createViewbarStore() } = {}) {
   const sync = () => {
-    bar.hidden = target.hidden || also.some((x) => x.hidden);
-    const pressed = target.getAttribute('aria-pressed');
-    if (pressed !== null) bar.setAttribute('aria-pressed', pressed);
-    after?.();
+    const h = head.snapshot();
+    const t = topbar.snapshot();
+    const views = h.thread.shown && h.viewMode.offered;
+    viewbar.set('chat', { shown: views, pressed: h.viewMode.mode === 'chat' });
+    // a pipeline chat calls its second view Details
+    viewbar.set('dash', { shown: views, pressed: h.viewMode.mode === 'dashboard', label: h.viewMode.dash || 'Dashboard' });
+    viewbar.set('agents', { shown: t.actions.shown && t.agents.shown });
+    viewbar.set('accounts', { shown: t.actions.shown && t.accounts.shown, login: t.accounts.login, mark: t.accounts.mark, title: t.accounts.title });
   };
-  bar.addEventListener('click', () => target.click());
-  if (typeof MutationObserver === 'function') {
-    const watch = new MutationObserver(sync);
-    for (const node of [target, ...also]) watch.observe(node, { attributes: true, childList: true, characterData: true, subtree: true });
-  }
+  head.subscribe(sync);
+  topbar.subscribe(sync);
   sync();
-  return sync;
-}
-
-export function createViewBar() {
-  const thread = $('thread');
-  const toggle = $('view-mode-toggle');
-  const dash = $('view-mode-dash');
-  mirror($('bar-chat'), $('view-mode-chat'), [thread, toggle]);
-  // a pipeline chat calls its second view Details
-  mirror($('bar-dash'), dash, [thread, toggle], () => {
-    const label = dash.textContent.trim() || 'Dashboard';
-    $('bar-dash-label').textContent = label;
-    $('bar-dash').title = label;
-  });
-  mirror($('bar-agents'), $('agents-open'), [$('run-actions')]);
-  const accounts = $('accounts-open');
-  mirror($('bar-accounts'), accounts, [$('run-actions')], () => {
-    const bar = $('bar-accounts');
-    if (accounts.dataset.login) bar.dataset.login = accounts.dataset.login;
-    else delete bar.dataset.login;
-    $('bar-accounts-mark').textContent = $('accounts-mark').textContent;
-  });
+  viewbar.on('chat', () => head.press('viewMode', 'chat'));
+  viewbar.on('dash', () => head.press('viewMode', 'dashboard'));
+  viewbar.on('agents', () => topbar.press('agents'));
+  viewbar.on('accounts', () => topbar.press('accounts'));
+  return { viewbar };
 }

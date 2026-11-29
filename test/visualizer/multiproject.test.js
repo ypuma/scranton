@@ -332,14 +332,24 @@ test('a scoped stream whose server never answers is aborted after the connect ti
 
 test('the sidebar, chat header and dialogs keep their labels and bounds', () => {
   const html = readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
-  assert.match(html, /<nav class="sidebar" id="sidebar" aria-labelledby="nav-title" hidden>/, 'the sidebar waits for /api/projects');
-  assert.match(html, /<button type="button" class="icon-btn nav-toggle" id="nav-toggle" aria-controls="sidebar" aria-expanded="false" hidden>/);
-  assert.match(html, /<textarea id="followup-text"[^>]*maxlength="32768"/);
-  assert.match(html, /<label class="field-label" for="run-picker">Run<\/label>/);
-  assert.match(html, /id="replay-banner" role="status" hidden/);
-  assert.match(html, /<input id="p-folder"[^>]*maxlength="1024"/);
-  assert.match(html, /id="rm-history-row" hidden/, 'the history option only appears for a project');
-  for (const id of ['project-dialog', 'rename-dialog', 'remove-dialog']) assert.match(html, new RegExp(`<dialog class="confirm" id="${id}" aria-labelledby=`));
+  assert.match(html, /<div class="island-contents" id="sidebar-island"><\/div>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /<SideNav id="sidebar" className="sidebar" hidden=\{!s\.shown\} aria-label=\{undefined\} aria-labelledby="nav-title"/, 'the sidebar waits for /api/projects');
+  assert.match(readFileSync(path.join(PUBLIC, 'js', 'nav.js'), 'utf8'), /setView\(\{ shown: show \}\);/);
+  // a column of the shell, as tall as the window under the top bar (Astryx alone would size it to a shell without a fixed height)
+  assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'app.css'), 'utf8'), /\.astryx-side-nav\.sidebar \{ height: calc\(100vh - var\(--topbar-h\)\); \}/);
+  // the toggle is drawn by the top bar island once there are projects to show
+  const topbar = readFileSync(path.join(PUBLIC, '..', 'src', 'topbar', 'topbar.jsx'), 'utf8');
+  assert.match(topbar, /\{nav\.shown && \(/);
+  assert.match(topbar, /<IconButton id="nav-toggle" icon=\{<Menu \/>\} label=\{nav\.label\} variant="ghost" aria-controls="sidebar" aria-expanded=\{nav\.expanded\}/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/followup.jsx', import.meta.url), 'utf8'), /<TextArea id="followup-text" [^\n]*htmlMaxLength=\{s\.maxLength\}/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /<Selector id="run-picker" label="Run"/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /\{chat && banner\.shown && \(\s*<HStack gap=\{2\} vAlign="center" wrap="wrap" id="replay-banner" role="status">/);
+  // New project, Rename and Remove are one island (visualizer/src/nav/); nav.js says what each shows
+  assert.match(html, /<section id="nav-dialogs-island" aria-label="Projects and chats"><\/section>/);
+  const nav = readFileSync(path.join(PUBLIC, 'js', 'nav.js'), 'utf8');
+  assert.match(nav, /const FOLDER_MAX = 1024;/);
+  assert.match(nav, /limits: \{ folder: FOLDER_MAX \}/, 'the folder field takes at most 1024 characters');
+  assert.match(nav, /fields: kind === 'project' \? \{ history: false \} : \{\}/, 'the history option only appears for a project');
 });
 
 test('chat-specific requests go through the scope, never a hard-coded unscoped route', () => {

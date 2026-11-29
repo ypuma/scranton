@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createWindowControls } from '../../visualizer/public/js/window-controls.js';
+import { createTopbarStore } from '../../visualizer/public/js/topbar-store.js';
 import { installDom, FakeEl } from './fixtures/fake-dom.js';
 
 const PUBLIC = fileURLToPath(new URL('../../visualizer/public/', import.meta.url));
@@ -49,7 +50,19 @@ async function harness({ tauri, platform = 'Win32' } = {}) {
   $('win-maximize').setAttribute('aria-label', 'Maximize');
   $('window-controls').getBoundingClientRect = () => box(1142, 0, 1280, BAR_H);
   for (const [id, [left, right]] of Object.entries(SPAN)) $(id).getBoundingClientRect = () => box(left, 0, right, BAR_H);
-  const controls = createWindowControls();
+  // the top bar island draws its store onto these elements (visualizer/src/topbar/topbar.jsx)
+  const topbar = createTopbarStore();
+  topbar.subscribe(() => {
+    const w = topbar.snapshot().windowControls;
+    $('window-controls').hidden = !w.shown;
+    $('win-maximize').setAttribute('aria-label', w.maximized ? 'Restore' : 'Maximize');
+    if (typeof w.maximized === 'boolean') $('win-maximize').dataset.maximized = String(w.maximized);
+    for (const id of Object.keys(SPAN)) {
+      if (w.hot === id) $(id).dataset.hot = 'true';
+      else delete $(id).dataset.hot;
+    }
+  });
+  const controls = createWindowControls({ topbar });
   await tick();
 
   // An event as the browser delivers it: the document's capture listeners, then the target's own unless stopped.
@@ -105,7 +118,7 @@ test('in a browser nothing is installed: no shell mark, the controls stay hidden
 test('the desktop shell marks the page, shows the controls and listens ahead of every dialog', async () => {
   const w = fakeWindow();
   const h = await harness({ tauri: w.tauri });
-  assert.deepEqual(h.controls, { desktop: true });
+  assert.equal(h.controls.desktop, true);
   assert.equal(globalThis.document.body.dataset.shell, 'desktop');
   assert.equal(h.$('window-controls').hidden, false);
   for (const type of ['mousedown', 'click']) {
@@ -408,24 +421,25 @@ const rule = (selector) => {
   return found.body;
 };
 
-test('the controls are the last thing in the top bar, hidden until the desktop shell shows them', () => {
-  assert.match(html, /<header class="topbar" id="topbar">/);
-  const m = /<div class="window-controls" id="window-controls" hidden>([\s\S]*?)<\/div>\s*<\/div>\s*<\/header>/.exec(html);
-  assert.ok(m, 'the controls close the bar');
-  const buttons = [...m[1].matchAll(/<button type="button" tabindex="-1" id="([a-z-]+)" aria-label="([A-Za-z]+)">(.*?)<\/button>/g)];
-  assert.deepEqual(buttons.map((b) => [b[1], b[2]]), [['win-minimize', 'Minimize'], ['win-maximize', 'Maximize'], ['win-close', 'Close']]);
-  assert.equal(m[1].match(/<button\b/g).length, 3);
-  for (const b of buttons) assert.match(b[3], /^<svg [^>]*aria-hidden="true"><path [^>]*fill="none" stroke="currentColor"[^>]*\/>.*<\/svg>$/, `${b[1]}: an inline line glyph`);
-  assert.match(buttons[1][3], /<path class="glyph-maximize" [^>]*\/><path class="glyph-restore" [^>]*\/>/, 'both glyphs of the maximize control');
+test('the controls are the last thing in the top bar, drawn only once the desktop shell shows them', () => {
+  // the top bar is an island: its header ends with the controls, three untabbable buttons with inline line glyphs
+  assert.match(html, /<div class="island-contents" id="topbar-island"><\/div>/);
+  const view = readFileSync(path.join(PUBLIC, '..', 'src', 'topbar', 'topbar.jsx'), 'utf8');
+  assert.match(view, /<WindowControls w=\{s\.windowControls\} \/>\s*<\/HStack>\s*<\/header>/, 'the controls close the bar');
+  assert.match(view, /if \(!w\.shown\) return null;/, 'hidden until the desktop shell shows them');
+  assert.match(view, /<button key=\{id\} type="button" tabIndex=\{-1\} id=\{id\} aria-label=\{label\[id\]\}/);
+  assert.match(view, /'win-minimize': 'Minimize', 'win-maximize': w\.maximized \? 'Restore' : 'Maximize', 'win-close': 'Close'/);
+  assert.match(view, /<path className="glyph-maximize" [^>]*\/>\s*<path className="glyph-restore" [^>]*\/>/, 'both glyphs of the maximize control');
   const main = readFileSync(path.join(PUBLIC, 'js', 'main.js'), 'utf8');
   assert.match(main, /import \{ createWindowControls \} from '\.\/window-controls\.js';/);
-  assert.match(main, /^createWindowControls\(\);$/m);
+  assert.match(main, /^createWindowControls\(\{ topbar \}\);$/m);
 });
 
 test('a browser keeps its page: every title bar rule waits for the desktop shell or for the hidden controls', () => {
   assert.match(rule('[hidden]'), /display:\s*none\s*!important/, 'hidden controls take no room in a browser');
   const shellRules = rules.filter((r) => r.selectors.some((s) => s.includes('data-shell')));
-  assert.ok(shellRules.length >= 8, `only ${shellRules.length} desktop rules found - is the scan still reading styles.css?`);
+  // the drawers and dialogs are islands now, their desktop rules in src/app.css (checked below)
+  assert.ok(shellRules.length >= 6, `only ${shellRules.length} desktop rules found - is the scan still reading styles.css?`);
   for (const r of shellRules) for (const s of r.selectors) assert.ok(s.startsWith(GATE), `${s} applies outside the desktop shell`);
   // the room the controls take is used nowhere else
   const sized = rules.filter((r) => r.body.includes('var(--win-control-w)'));
@@ -438,11 +452,17 @@ test('a browser keeps its page: every title bar rule waits for the desktop shell
 
 test('in the desktop shell nothing opens over the bar and the backdrop leaves the window controls clear', () => {
   assert.match(rule(`${GATE} .topbar`), /padding-right:\s*calc\(3 \* var\(--win-control-w\) \+ var\(--s3\)\)/, 'the app actions end before the controls');
-  const drawer = rule(`${GATE} .drawer`);
+  // every drawer is an island (Astryx): app.css keeps it under the bar, its shadow off it
+  const appCss = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
+  const drawer = appCss.match(/body\[data-shell="desktop"\] \.astryx-drawer \{([^}]*)\}/)?.[1] ?? '';
   assert.match(drawer, /top:\s*var\(--topbar-h\)/);
   assert.match(drawer, /max-height:\s*calc\(100% - var\(--topbar-h\)\)/);
   assert.match(drawer, /clip-path:\s*inset\(0 0 0 -[\d.]+rem\)/, 'its shadow stays off the bar');
-  assert.match(rule(`${GATE} .confirm`), /top:\s*var\(--topbar-h\)/);
+  // the islands' drawers and dialogs (Astryx) keep clear of the bar the same way (src/app.css)
+  const app = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
+  assert.match(app, /body\[data-shell="desktop"\] \.astryx-drawer \{\s*top: var\(--topbar-h\);/);
+  assert.match(app, /body\[data-shell="desktop"\] :is\(\.astryx-dialog, \.astryx-alert-dialog\) \{\s*margin-top: calc\(var\(--topbar-h\)/);
+  assert.match(app, /body\[data-shell="desktop"\] :is\(\.astryx-drawer, \.astryx-dialog, \.astryx-alert-dialog\)::backdrop \{\s*background:\s*linear-gradient\(var\(--scrim\), var\(--scrim\)\) 0 0 \/ calc\(100% - 3 \* var\(--win-control-w\)\) var\(--topbar-h\) no-repeat/);
   assert.match(rule(`${GATE} .sidebar`), /top:\s*var\(--topbar-h\)/);
   assert.match(rule(`${GATE} .nav-scrim`), /top:\s*var\(--topbar-h\)/);
   const backdrop = rule(`${GATE} dialog::backdrop`).replace(/\s+/g, ' ');

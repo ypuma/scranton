@@ -339,17 +339,18 @@ test('one table: no other module of the page names the agents, and the static pa
   const html = read('index.html');
   assert.doesNotMatch(html, FIRST_NAMES);
   assert.doesNotMatch(read('styles.css'), FIRST_NAMES);
-  // the model pickers of the New run drawer: name, what the agent does, its description and the id for config and CLI
-  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  for (const id of AGENT_IDS) {
-    const row = new RegExp(`<label for="f-model-${id}">${esc(ROLE_NAMES[id])} <span class="hint">${esc(ROLE_TITLES[id])}</span></label>\\s*`
-      + `<select id="f-model-${id}" data-role="${id}" aria-describedby="f-model-${id}-about f-model-${id}-note"></select>\\s*`
-      + `<span class="hint model-about" id="f-model-${id}-about">${esc(ROLE_DESCRIPTIONS[id])} <span class="agent-id">id <code>${id}</code></span></span>`);
-    assert.match(html, row, `the ${id} row of the model pickers`);
-  }
+  // the model pickers of the New run drawer: name, what the agent does and its description come from the one table,
+  // the id for config and CLI follows (model-picker-store.js, visualizer/src/run/run-drawer.jsx)
+  const picker = read('js/model-picker-store.js');
+  assert.match(picker, /\{ label: ROLE_NAMES\[role\], hint: ROLE_TITLES\[role\], about: ROLE_DESCRIPTIONS\[role\] \}/, 'the model rows read the table');
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  assert.match(view, /\{r\.about && <Text type="supporting" display="block">\{r\.about\}<\/Text>\}\s*<Text type="supporting" size="xsm" display="block" data-part="id">id <Code>\{r\.role\}<\/Code><\/Text>/);
+  assert.ok(AGENT_IDS.every((id) => ROLE_NAMES[id] && ROLE_TITLES[id] && ROLE_DESCRIPTIONS[id]));
   // there and in the Agents drawer the id is a quiet line of its own, not the end of the description's sentence
-  assert.match(read('styles.css'), /\n\.agent-id \{ display: block; font-size: var\(--fs-xs\); color: var\(--text-3\);/);
-  assert.ok(html.includes(`<label for="hitl-text">${DECISION_LABEL.feedback} `), 'the feedback box is labelled like its button');
+  const agents = readFileSync(new URL('../../visualizer/src/agents/agents-drawer.jsx', import.meta.url), 'utf8');
+  assert.match(agents, /<Text type="supporting" size="xsm" display="block" data-part="id">id <Text type="code">\{r\.id\}<\/Text><\/Text>/);
+  assert.ok(read('js/control-panel.js').includes('feedbackLabel: DECISION_LABEL.feedback,') && readFileSync(new URL('../../visualizer/src/control/panels.jsx', import.meta.url), 'utf8').includes('<TextArea id="hitl-text" label={<>{h.feedbackLabel} '),
+    'the feedback box is labelled like its button');
 });
 
 test('the demo recording reads like a current run: the new names in its text, its ids untouched', () => {

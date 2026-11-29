@@ -1,5 +1,5 @@
-// The panels that draw a run view (.enma/live-activity-contract.md): the run rail of the Chat view, the board,
-// the usage figures with their diagram, the instance lanes and the /live poll. Driven with the tree fake DOM;
+// The panels that draw a run view (.enma/live-activity-contract.md): the run rail of the Chat view (through its
+// probe), the instance lanes; the board and the usage display are islands (activity-island.test.js) and the /live poll. Driven with the tree fake DOM;
 // what they draw is derived in activity-model.js (live-activity.test.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,15 +8,19 @@ import { reduce, reduceAll } from '../../visualizer/public/js/state.js';
 import { teamRunView, pipelineRunView, foldCalls, parseLive, RAIL_KEY, RAIL_WIDE, NO_REASONING } from '../../visualizer/public/js/activity-model.js';
 import { parseRunDoc } from '../../visualizer/public/js/pipeline-model.js';
 import { createPipelineView } from '../../visualizer/public/js/pipeline-view.js';
-import { createBoard, attemptText, GATE_MARK } from '../../visualizer/public/js/board.js';
 import { createRunRail, railAgents, RAIL_AGENTS_SHOWN } from '../../visualizer/public/js/run-rail.js';
-import { createUsage } from '../../visualizer/public/js/usage-chart.js';
-import { createLiveBlock, tailIsLong } from '../../visualizer/public/js/agent-live.js';
-import { createLanes } from '../../visualizer/public/js/lanes.js';
+import { usageFigures } from '../../visualizer/public/js/usage-chart.js';
+import { FOLD_DEFAULTS } from '../../visualizer/public/js/folds.js';
 import { createLivePoll, LIVE_POLL_MS, LIVE_RETRY_MS } from '../../visualizer/public/js/live-poll.js';
 import { installTree, all } from './fixtures/tree-dom.js';
+import { chatHeadProbe } from './fixtures/chat-head-probe.js';
+import { railProbe } from './fixtures/rail-probe.js';
 import { fakeStorage } from './fixtures/run-drawer.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { lanesMount } from './fixtures/flow.js';
 
+// happy-dom (the lanes island tests) defines localStorage as a getter; a fake one is put in its place
+const setStorage = (storage) => Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 const RUN = 'run-live';
 const T0 = Date.UTC(2026, 10, 12, 9, 0, 0);
@@ -47,146 +51,21 @@ function run(extra = []) {
 }
 const LIVE = (thinking, text = null, phase = 'thinking') => ({ doc: parseLive({ runId: RUN, instances: { 'dwight-m1': { agent: 'dwight', phase, thinking, text } } }), at: Date.now() });
 
-// ------------------------------------------------------------ the board
-
-function boardHarness() {
-  installTree();
-  const root = document.createElement('div');
-  document.body.append(root);
-  return { root, board: createBoard(root, { name: 'board' }) };
-}
-const cardsOf = (root, column) => root.querySelector(`.board-col[data-column="${column}"]`).querySelectorAll('.card');
-
-test('board: five labelled columns; a card says id, title, state, who works on it, the cycle and the gates', () => {
-  const { e, state } = run();
-  const { root, board } = boardHarness();
-  board.render(teamRunView({ state }).board);
-  const cols = root.querySelectorAll('.board-col');
-  assert.deepEqual(cols.map((c) => [c.dataset.column, c.querySelector('h3').textContent, c.querySelector('.board-count').textContent, c.dataset.empty]), [
-    ['todo', 'To do', '1', 'false'], ['in_progress', 'In progress', '1', 'false'], ['in_review', 'In review', '0', 'true'], ['blocked', 'Blocked', '0', 'true'], ['done', 'Done', '0', 'true'],
-  ]);
-  for (const c of cols) assert.equal(c.getAttribute('aria-labelledby'), c.querySelector('h3').id, 'each column is a labelled region');
-  const card = cardsOf(root, 'in_progress')[0];
-  assert.deepEqual([card.querySelector('.card-id').textContent, card.querySelector('.card-title').textContent, card.querySelector('.card-state').textContent, card.dataset.loud], ['m1', 'Storage', 'in progress', 'false']);
-  assert.deepEqual(card.querySelector('.card-agents').children.map((li) => li.children.map((n) => n.textContent)), [['●', 'Developer', 'Editing src/cli.js']]);
-  assert.equal(card.querySelector('.card-attempt').textContent, 'cycle 1');
-  assert.deepEqual(card.querySelectorAll('.card-gate').map((g) => [g.dataset.result, g.textContent, g.title]), [['pending', '○ Reviewer not run yet', 'Code Reviewer: not run yet'], ['pending', '○ QA not run yet', 'QA Tester: not run yet']]);
-  assert.equal(card.querySelector('summary').textContent, '1 acceptance criterion');
-  const todo = cardsOf(root, 'todo')[0];
-  assert.deepEqual([todo.querySelector('.card-state').textContent, todo.querySelector('.card-note').textContent], ['waiting', 'waiting on m1']);
-  assert.equal(todo.querySelector('.card-foot'), null, 'nothing about cycles or gates before it started');
-  // a hostile title is text
-  assert.equal(todo.querySelector('.card-title').textContent, EVIL);
-  assert.ok(!all(root).some((n) => ['IMG', 'SCRIPT', 'A'].includes(n.tagName)));
-
-  // the cycle fails and the breaker trips: the card moves, inverted, with its count and the gate's glyph
-  const s = [
-    ['agent_finished', { agent: 'dwight', instanceId: 'dwight-m1', milestoneId: 'm1', cycle: 1, keyword: 'TASK_COMPLETE', exitCode: 0, durationMs: 1 }],
-    ['gate_result', { agent: 'oscar', milestoneId: 'm1', cycle: 1, stage: 0, result: 'failed', keyword: 'CHANGES_REQUESTED' }],
-    ['cycle_result', { milestoneId: 'm1', cycle: 1, result: 'failed', failedCycles: 1, reason: 'Oscar requested changes' }],
-    ['circuit_breaker', { state: 'tripped', failedCycles: 1, maxFailedCycles: 1 }],
-    ['hitl_request', { milestoneId: 'm1', reason: 'One cycle failed.', options: ['retry'] }],
-  ].reduce((st, [type, f]) => reduce(st, e(type, f)), state);
-  board.render(teamRunView({ state: s }).board);
-  assert.equal(cardsOf(root, 'in_progress').length, 0);
-  const blocked = cardsOf(root, 'blocked')[0];
-  assert.deepEqual([blocked.dataset.loud, blocked.querySelector('.card-state').textContent, blocked.querySelector('.card-attempt').textContent], ['true', 'breaker tripped', 'cycle 1 · 1 failed']);
-  assert.equal(blocked.querySelector('.card-reason').textContent, 'last failure Oscar requested changes');
-  assert.deepEqual(blocked.querySelectorAll('.card-gate').map((g) => g.textContent), ['✕ Reviewer failed', '○ QA not run yet']);
-  const notice = root.querySelector('.board-notice');
-  assert.deepEqual([notice.textContent, notice.hidden, notice.dataset.loud, notice.getAttribute('role'), notice.getAttribute('aria-live')], ['Waiting for your answer: One cycle failed.', false, 'true', 'status', 'polite']);
-  assert.deepEqual([GATE_MARK.passed, GATE_MARK.failed, GATE_MARK.blocked, GATE_MARK.running, GATE_MARK.pending], ['✓', '✕', '■', '◐', '○'], 'the glyphs the lanes use');
-  assert.deepEqual([attemptText({ attempt: 0, failed: 0 }, 'milestone'), attemptText({ attempt: 2, failed: 1 }, 'step'), attemptText({ attempt: 3, failed: 0 }, 'milestone')], ['', 'attempt 2 · 1 failed', 'cycle 3']);
-});
-
-test('board: a card that says the same is the same node; an open disclosure stays open and keeps the focus', () => {
-  const { e, state } = run();
-  const { root, board } = boardHarness();
-  board.render(teamRunView({ state }).board);
-  const [m1] = cardsOf(root, 'in_progress');
-  const [m2] = cardsOf(root, 'todo');
-  const summary = m1.querySelector('summary');
-  m1.querySelector('details').open = true;
-  m1.querySelector('details').dispatch('toggle');
-  summary.focus();
-
-  // nothing about the board changed: no node is touched
-  board.render(teamRunView({ state: reduce(state, e('log', { level: 'info', message: 'x' })) }).board);
-  assert.equal(cardsOf(root, 'in_progress')[0], m1);
-  assert.equal(document.activeElement, summary);
-  // the developer runs another tool: m1 is drawn again (its line changed), m2 is not
-  const next = reduce(state, e('agent_tool', { agent: 'dwight', instanceId: 'dwight-m1', tool: 'bash', detail: 'node --test', command: 'node --test' }));
-  board.render(teamRunView({ state: next }).board);
-  const again = cardsOf(root, 'in_progress')[0];
-  assert.notEqual(again, m1);
-  assert.equal(again.querySelector('.card-line').textContent, 'Running node --test');
-  assert.equal(cardsOf(root, 'todo')[0], m2, 'a card that says the same is left alone');
-  assert.equal(again.querySelector('details').open, true, 'the disclosure the reader opened is still open');
-  assert.equal(document.activeElement, again.querySelector('summary'), 'and the focus is on it again, not on the page');
-
-  // an empty board says why, instead of five empty columns
-  board.render(teamRunView({ state: reduceAll([journal()('run_started', { request: 'x' })]) }).board);
-  assert.deepEqual([root.querySelector('.board-empty').textContent, root.querySelector('.board-empty').hidden, root.querySelector('.board-cols').hidden], ['Waiting for the plan...', false, true]);
-  // one quiet note for derived pipeline steps, on the board and not on a card
-  board.render({ kind: 'step', columns: [], total: 1, counts: {}, notice: null, note: 'Step states are approximate for this run.', empty: '' });
-  assert.deepEqual([root.querySelector('.board-note').textContent, root.querySelector('.board-note').hidden], ['Step states are approximate for this run.', false]);
-});
-
-// ------------------------------------------------------------ the live text under an agent
-
-test('live block: text only, no live region, the newest lines, and it opens when there is more', () => {
-  installTree();
-  const open = new Set();
-  const block = createLiveBlock(open);
-  const agent = (text, extra = {}) => ({ id: 'dwight-m1', name: 'dwight-m1', text, note: '', files: [], ...extra });
-  block.update(agent(null));
-  assert.equal(block.el.hidden, true, 'nothing to show: no empty box');
-
-  block.update(agent({ kind: 'reasoning', label: 'Reasoning', body: `Checking ${EVIL}`, cut: false }));
-  const body = block.el.querySelector('.live-body');
-  assert.equal(block.el.hidden, false);
-  assert.equal(body.getAttribute('aria-live'), 'off', 'it changes many times a second: not a live region');
-  assert.equal(body.getAttribute('role'), null);
-  assert.equal(body.textContent, `Checking ${EVIL}`);
-  assert.equal(block.el.querySelector('.live-label').textContent, 'Reasoning');
-  assert.ok(!all(block.el).some((n) => ['IMG', 'SCRIPT'].includes(n.tagName)), 'model text never becomes markup');
-  assert.equal(block.el.querySelector('.live-more').hidden, true, 'a short text needs no button');
-
-  // the same nodes carry the next text
-  const text = block.el.querySelector('.live-text');
-  const long = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`).join('\n');
-  block.update(agent({ kind: 'reasoning', label: 'Reasoning', body: long, cut: true }));
-  assert.equal(block.el.querySelector('.live-text'), text);
-  assert.equal(text.textContent, `... ${long}`, 'a dropped head is said by an ellipsis');
-  const more = block.el.querySelector('.live-more');
-  assert.deepEqual([more.hidden, more.textContent, more.getAttribute('aria-expanded'), more.type, block.el.getAttribute('data-open')], [false, 'Show all of the reasoning', 'false', 'button', null]);
-  more.click();
-  assert.deepEqual([more.textContent, more.getAttribute('aria-expanded'), block.el.getAttribute('data-open'), open.has('dwight-m1')], ['Show less', 'true', '', true]);
-  block.update(agent({ kind: 'reasoning', label: 'Reasoning', body: `${long}\nLine 10`, cut: true }));
-  assert.equal(block.el.getAttribute('data-open'), '', 'it stays open while the text grows');
-  more.click();
-  assert.equal(block.el.getAttribute('data-open'), null);
-  assert.deepEqual([tailIsLong(null), tailIsLong({ body: 'a\nb\nc', cut: false }), tailIsLong({ body: 'a\nb\nc\nd', cut: false }), tailIsLong({ body: 'x', cut: true })], [false, false, true, true]);
-
-  // the note that a model shows no reasoning is one quiet line, and the recent files are a labelled list
-  block.update(agent({ kind: 'answer', label: 'Answer', body: 'Done.', cut: false }, { note: NO_REASONING, files: [{ path: 'src/cli.js', kind: 'edit', ts: null }, { path: 'README.md', kind: 'read', ts: null }] }));
-  assert.deepEqual([block.el.querySelector('.live-note').textContent, block.el.querySelector('.live-note').hidden], [NO_REASONING, false]);
-  assert.deepEqual(block.el.querySelector('.live-files').children.map((li) => li.children.map((n) => n.textContent)), [['edited', 'src/cli.js'], ['read', 'README.md']]);
-  assert.equal(block.el.querySelector('.live-files').getAttribute('aria-label'), 'Recent files of dwight-m1');
-  const css = read('styles.css');
-  assert.match(css, /\.live-body \{[^}]*justify-content: flex-end;[^}]*max-height: 4\.5em;[^}]*overflow: hidden;/, 'clamped to a few lines, the newest at the bottom');
-  assert.match(css, /\.live\[data-open\] \.live-body \{ max-height: none; \}/);
-});
 
 // ------------------------------------------------------------ the run rail
 
 function railHarness({ wide = true, view = 'chat', stored = null, liveOff = false } = {}) {
-  const $ = installTree();
+  const page$ = installTree();
   const storage = fakeStorage(stored === null ? {} : { [RAIL_KEY]: stored });
-  globalThis.localStorage = storage;
+  setStorage(storage);
   const media = { matches: wide, listeners: [], addEventListener(type, fn) { this.listeners.push(fn); } };
-  const h = { $, storage, media, view, opened: 0, off: liveOff };
+  const h = { storage, media, view, opened: 0, off: liveOff };
   h.rail = createRunRail({ viewMode: () => h.view, openBoard: () => { h.opened += 1; }, liveOff: () => h.off, media });
+  // the Run toggle is the chat header's; the header island draws it (chat-head.jsx), shown with the header
+  h.rail.head.set('thread', { shown: true, chat: true });
+  // the rail is an island too: its ids are answered from its snapshot, the header's from the header's
+  const $ = railProbe({ rail: h.rail }, chatHeadProbe(h.rail.head, page$));
+  h.$ = $;
   h.resize = (isWide) => {
     media.matches = isWide;
     for (const fn of media.listeners) fn();
@@ -252,7 +131,7 @@ test('rail: closing it is remembered like the view switch; the toggle and the li
   h.rail.render(teamRunView({ state }));
   h.$('rail-close').click();
   assert.deepEqual([document.body.dataset.rail, h.$('run-rail').hidden, h.$('rail-toggle').getAttribute('aria-expanded'), h.storage.map.get(RAIL_KEY)], ['closed', true, 'false', 'closed']);
-  assert.equal(document.activeElement, h.$('rail-toggle'), 'the focus goes to the control that brings it back');
+  assert.ok(document.activeElement === h.$('rail-toggle'), 'the focus goes to the control that brings it back');
   assert.deepEqual([h.$('run-live-line').hidden, h.$('run-live-text').textContent], [false, 'Developer · m1 · Editing src/cli.js']);
   h.$('rail-toggle').click();
   assert.deepEqual([document.body.dataset.rail, h.storage.map.get(RAIL_KEY), h.$('run-live-line').hidden], ['open', 'open', true]);
@@ -280,26 +159,16 @@ test('rail: the folder of the run is a path that wraps between its folders, says
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (s) => { copied.push(s); } } } });
   const { state } = run();
   const over = reduce(state, { v: 1, seq: 99, ts: new Date(T0 + 99000).toISOString(), runId: RUN, type: 'run_finished', status: 'success', summary: 'ok' });
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
+  const page$ = installTree();
+  setStorage(fakeStorage());
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, folder: () => FOLDER, openChanges() {} });
+  const $ = railProbe({ rail }, page$);
   rail.render(teamRunView({ state: over }));
-  const text = $('rail-outcome-files-text');
-  assert.equal(text.textContent, `1 file written by the agents for ${FOLDER}`, 'the sentence reads as before');
-  const line = text.querySelector('.path-line');
-  assert.deepEqual(line.children.map((n) => [n.tagName, n.className]), [['SPAN', 'path mono'], ['BUTTON', 'copy-btn']]);
-  const path = line.querySelector('.path');
-  assert.equal(path.title, FOLDER);
-  assert.deepEqual(path.childNodes.map((n) => (n.nodeType === 3 ? n.textContent : n.tagName)), ['C:\\', 'WBR', 'Users\\', 'WBR', 'me\\', 'WBR', 'Documents\\', 'WBR', 'Project_Scranton'],
-    'a break may come after a separator, not inside a name');
-  const copy = line.querySelector('.copy-btn');
-  assert.equal(copy.getAttribute('aria-label'), 'Copy the folder path');
-  await copy.click();
-  assert.deepEqual(copied, [FOLDER]);
-  // the next tick leaves the line alone: the button still says it copied
-  rail.render(teamRunView({ state: over }));
-  assert.equal(text.querySelector('.path-line'), line);
-  assert.equal(copy.dataset.state, 'copied');
+  assert.equal($('rail-outcome-files-text').textContent, `1 file written by the agents for ${FOLDER}`, 'the sentence reads as before');
+  // the island draws the folder as a path that wraps between its folders with a copy button (rail-island.test.js)
+  assert.deepEqual(rail.snapshot().files, { text: '1 file written by the agents for ', folder: FOLDER, mark: '' });
+  assert.match(readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8'), /<span className="path-line"><PathText path=\{s\.files\.folder\} \/><CopyButton text=\{s\.files\.folder\} what="the folder path" \/><\/span>/);
+  assert.deepEqual(copied, []);
   // a name that is cut says itself in its title, with what the agent does and its id; a cut role says itself
   const act = $('rail-agents').querySelectorAll('.act')[0];
   assert.deepEqual([act.querySelector('.act-name').textContent, act.querySelector('.act-name').title],
@@ -325,11 +194,11 @@ test('rail, narrow window: a toggle in the chat header opens the same content as
   assert.equal(h.$('rail-body').parentNode, h.$('rail-dialog-body'), 'the drawer holds the rail\'s own content, not a copy');
   assert.equal(h.$('run-rail').hidden, true, 'the column itself stays away');
   assert.equal(h.acts().length, 2, 'and it is drawn there');
-  assert.equal(document.activeElement, h.$('rail-dialog-close'));
+  assert.ok(document.activeElement === h.$('rail-dialog-close'), 'the focus is in the drawer');
   assert.equal(h.storage.map.has(RAIL_KEY), false, 'opening the drawer is no choice about the wide layout');
   h.$('rail-dialog-close').click();
   assert.deepEqual([document.body.dataset.rail, h.$('rail-dialog').open, h.$('rail-body').parentNode], ['closed', false, h.$('run-rail')]);
-  assert.equal(document.activeElement, h.$('run-live-line'), 'the focus returns to where the reader was');
+  assert.ok(document.activeElement === h.$('run-live-line'), 'the focus returns to where the reader was');
 
   // the window grows while the drawer is open: the drawer closes and the rail stands beside the transcript
   h.$('rail-toggle').click();
@@ -371,131 +240,12 @@ test('rail: a long list shows the active agents and offers the rest; another cha
 
 // ------------------------------------------------------------ cost and usage
 
-function usageHarness(opts) {
-  installTree();
-  const u = createUsage({ id: 'u', ...opts });
-  document.body.append(u.el);
-  return { u, root: u.el, chart: u.el.querySelector('.chart'), readout: u.el.querySelector('.chart-readout') };
-}
 
-test('usage: the run\'s cost and tokens as figures, the diagram as SVG built in code, and a real empty state', () => {
-  const { e, state } = run();
-  const { u, root, chart, readout } = usageHarness({ table: true });
-  u.render(teamRunView({ state: reduceAll([journal()('run_started', { request: 'x' })]) }).usage, { live: true });
-  assert.deepEqual([chart.dataset.empty, root.querySelector('.chart-empty').hidden, root.querySelector('.chart-empty').textContent], ['true', false, 'No usage yet. The diagram starts with the first model call.']);
-  assert.equal(root.querySelector('svg').children.length, 0);
-  assert.equal(root.querySelector('.chart-data').hidden, true);
-  assert.equal(root.querySelector('.usage-value').textContent, '$0.00', 'the figures are there from the start');
-  assert.match(chart.getAttribute('aria-label'), /nothing to show yet/);
 
-  const s = [
-    ['agent_usage', { agent: 'dwight', instanceId: 'dwight-m1', usage: { input: 1900, output: 100, cost: 0.02 } }],
-    ['agent_usage', { agent: 'angela', instanceId: 'angela-m1', usage: { input: 400, output: 100, cost: 0.005 } }],
-  ].reduce((st, [type, f]) => reduce(st, e(type, f)), state);
-  const usage = teamRunView({ state: s, runs: [{ runId: 'r-old', usage: { tokens: 1000, cost: 0.1 } }] }).usage;
-  u.render(usage, { live: false });
-  const figs = root.querySelectorAll('.usage-fig');
-  assert.deepEqual(figs.map((f) => [f.querySelector('dt').textContent, f.querySelector('.usage-value').textContent, f.querySelector('.usage-tokens').textContent, f.querySelector('.usage-sub').textContent, f.hidden]), [
-    ['This run', '$0.035', '3.5k tokens', 'in 3.2k · out 300 · 3 model calls', false],
-    ['This chat', '$0.135', '4.5k tokens', '2 runs', false],
-  ]);
-  assert.equal(figs[0].querySelector('.usage-est').hidden, true, 'a reported cost is not marked');
-  assert.match(read('index.html'), /id="rail-usage"/);
 
-  const svg = root.querySelector('svg');
-  assert.deepEqual([svg.getAttribute('aria-hidden'), svg.getAttribute('viewBox'), chart.dataset.empty], ['true', '0 0 320 150', 'false']);
-  assert.deepEqual(svg.querySelectorAll('path').map((p) => [p.getAttribute('class'), p.getAttribute('data-band')]), [['chart-band', 'dwight'], ['chart-band', 'angela'], ['chart-total', null]], 'the agents stacked, the total drawn last, on top');
-  assert.ok(svg.querySelectorAll('line').length >= 3, 'a grid');
-  assert.ok(svg.querySelectorAll('text').every((t) => t.textContent), 'labelled ticks');
-  assert.equal(readout.textContent, 'Latest: $0.035 after 4s');
-  assert.equal(readout.getAttribute('aria-live'), 'off', 'the diagram redraws as the run goes: not a live region');
-  assert.equal(chart.getAttribute('aria-label'), 'Cumulative cost over 4s: $0.035 (Developer $0.030, QA $0.005). Arrow keys read the points.');
-  assert.deepEqual([chart.tabIndex, chart.getAttribute('role'), chart.getAttribute('aria-describedby')], [0, 'group', readout.id]);
 
-  // the table every agent has a row in: calls, tokens, cost, share
-  const table = root.querySelector('table.usage-table');
-  assert.deepEqual(table.querySelector('thead').querySelectorAll('th').map((th) => th.textContent), ['Agent', 'Calls', 'Tokens', 'Cost', 'Cost share']);
-  assert.deepEqual(table.querySelector('tbody').children.map((tr) => tr.children.map((c) => c.textContent)), [['Developer', '2', '3.0k', '$0.030', '86%'], ['QA', '1', '500', '$0.005', '14%']]);
-  assert.deepEqual(table.querySelector('tbody').querySelectorAll('.chart-swatch').map((x) => x.dataset.tone), ['0', '1'], 'the swatch of its band');
-  // the diagram as a table, for whoever cannot use the picture
-  const data = root.querySelector('.chart-data');
-  assert.deepEqual([data.hidden, data.querySelector('summary').textContent], [false, 'Diagram as a table']);
-  assert.deepEqual(data.querySelector('thead').querySelectorAll('th').map((th) => th.textContent), ['Elapsed', 'Total', 'Developer', 'QA']);
-  assert.deepEqual(data.querySelector('tbody').children.at(-1).children.map((c) => c.textContent), ['4s', '$0.035', '$0.030', '$0.005']);
-});
-
-test('usage: the diagram is read with the pointer and with the keys, and switches to tokens', () => {
-  const { e, state } = run();
-  const s = [
-    ['agent_usage', { agent: 'dwight', instanceId: 'dwight-m1', usage: { input: 1900, output: 100, cost: 0.02 } }],
-    ['agent_usage', { agent: 'angela', instanceId: 'angela-m1', usage: { input: 400, output: 100, cost: 0.005 } }],
-  ].reduce((st, [type, f]) => reduce(st, e(type, f)), state);
-  const { u, root, chart, readout } = usageHarness();
-  u.render(teamRunView({ state: s }).usage, {});
-  const spoken = root.querySelector('p[role="status"]');
-  assert.deepEqual([spoken.getAttribute('aria-live'), spoken.className, spoken.textContent], ['polite', 'sr-only', '']);
-  const pressed = () => root.querySelectorAll('button[data-metric]').map((b) => [b.textContent, b.getAttribute('aria-pressed'), b.type]);
-  assert.deepEqual(pressed(), [['Cost', 'true', 'button'], ['Tokens', 'false', 'button']]);
-
-  // keys: the newest point first, then back and forth; each point is shown and said once
-  chart.dispatch('keydown', { key: 'ArrowLeft' });
-  assert.equal(readout.textContent, '3s · $0.030 total · Developer $0.030');
-  assert.equal(spoken.textContent, readout.textContent, 'what the keys reach is announced politely');
-  assert.equal(root.querySelector('svg').children.at(-1).getAttribute('class'), 'chart-cursor', 'a marker on the point');
-  chart.dispatch('keydown', { key: 'Home' });
-  assert.equal(readout.textContent, '0s · $0.010 total · Developer $0.010');
-  chart.dispatch('keydown', { key: 'ArrowLeft' });
-  assert.equal(readout.textContent, '0s · $0.010 total · Developer $0.010', 'it stops at the first point');
-  chart.dispatch('keydown', { key: 'End' });
-  assert.equal(readout.textContent, '4s · $0.035 total · Developer $0.030 · QA $0.005');
-  let prevented = 0;
-  chart.dispatch('keydown', { key: 'ArrowRight', preventDefault: () => { prevented += 1; } });
-  chart.dispatch('keydown', { key: 'Tab', preventDefault: () => { prevented += 1; } });
-  assert.equal(prevented, 1, 'only the keys it uses are taken');
-  chart.dispatch('keydown', { key: 'Escape' });
-  assert.equal(readout.textContent, 'Latest: $0.035 after 4s');
-  assert.notEqual(root.querySelector('svg').children.at(-1).getAttribute('class'), 'chart-cursor');
-
-  // the pointer: the value under it is that of the last call before it, and nothing is announced
-  const svg = root.querySelector('svg');
-  svg.getBoundingClientRect = () => ({ left: 100, width: 640 });
-  spoken.textContent = '';
-  chart.dispatch('pointermove', { clientX: 100 + 640 * 0.9 });
-  assert.match(readout.textContent, /^3s · \$0\.030 total/);
-  assert.equal(spoken.textContent, '');
-  chart.dispatch('pointerleave');
-  assert.equal(readout.textContent, 'Latest: $0.035 after 4s');
-
-  // tokens instead of cost: the same component, another series
-  root.querySelectorAll('button[data-metric]')[1].click();
-  assert.deepEqual(pressed().map((p) => p[1]), ['false', 'true']);
-  assert.equal(readout.textContent, 'Latest: 3.5k after 4s');
-  assert.match(chart.getAttribute('aria-label'), /^Cumulative tokens over 4s: 3\.5k \(Developer 3\.0k, QA 500\)/);
-  // the choice holds when the next figures come in
-  u.render(teamRunView({ state: reduce(s, e('agent_usage', { agent: 'dwight', instanceId: 'dwight-m1', usage: { input: 500, output: 0, cost: 0.001 } })) }).usage, {});
-  assert.equal(readout.textContent, 'Latest: 4.0k after 5s');
-});
-
-test('usage: an estimated cost is marked, and a run without cost per call draws tokens and says why cost is empty', () => {
-  const { u, root, chart } = usageHarness();
-  const usage = {
-    run: { cost: 0.031, tokens: 14200, input: 12400, output: 1800, calls: 4, estimated: true }, hasCost: true, costSeries: false, chat: null,
-    agents: [{ id: 'planner', name: 'Planner', calls: 1, tokens: 10000, input: 9000, output: 1000, cost: 0, share: 1 }],
-    series: [{ at: T0 + 5000, tokens: 10000, cost: null, by: { planner: { tokens: 10000, cost: null } } }], startedAt: T0,
-  };
-  u.render(usage, {});
-  const fig = root.querySelector('.usage-fig');
-  assert.deepEqual([fig.querySelector('.usage-value').textContent, fig.querySelector('.usage-est').textContent, fig.querySelector('.usage-est').hidden], ['~$0.031', 'estimated', false]);
-  assert.ok(fig.querySelector('.usage-est').title, 'and it says what estimated means');
-  assert.equal(root.querySelectorAll('.usage-fig')[1].hidden, true, 'no chat total where the server reports none');
-  assert.deepEqual(root.querySelectorAll('button[data-metric]').map((b) => b.getAttribute('aria-pressed')), ['false', 'true'], 'tokens, because there is no cost to draw');
-  assert.equal(chart.dataset.empty, 'false');
-  root.querySelectorAll('button[data-metric]')[0].click();
-  assert.deepEqual([chart.dataset.empty, root.querySelector('.chart-empty').textContent], ['true', 'This run reports no cost per call. Tokens can be shown instead.']);
-  // the legend of the rail names the bands
-  root.querySelectorAll('button[data-metric]')[1].click();
-  assert.deepEqual(root.querySelector('.chart-legend').children.map((li) => li.children.map((n) => n.textContent)), [['', 'Planner', '10.0k']]);
-
+test('usage styles: nothing moves on its own; the total, the grid and grayscale bands that contrast with the page', () => {
+  // the usage display itself is an island: activity-island.test.js
   const css = read('styles.css');
   const section = css.match(/\/\* -+ live activity[^\n]*\*\/[\s\S]*?(?=\/\* -+ chat view \*\/)/)?.[0] ?? '';
   assert.ok(section.length > 4000, 'the live activity styles are found');
@@ -518,11 +268,10 @@ test('usage: an estimated cost is marked, and a run without cost per call draws 
 
 // ------------------------------------------------------------ instance lanes
 
-test('lanes: the row says what the instance does now; the live text and files stand under it and change in place', () => {
+test('lanes: the row says what the instance does now; the live text and files stand under it and change in place', { skip: islandsSkip }, async () => {
   const { state } = run();
-  const $ = installTree();
-  const list = document.createElement('ul');
-  const lanes = createLanes({ block: $('lanes-block'), list, exec: $('lanes-exec') });
+  // the lanes are part of the Dashboard's work column island (src/dash/), rendered in happy-dom
+  const { list, lanes } = await lanesMount();
   lanes.render(state, teamRunView({ state, live: LIVE('Reading the README first.') }));
   const row = (id) => list.children.find((li) => li.dataset.lane === id);
   const dwight = row('dwight-m1');
@@ -531,15 +280,15 @@ test('lanes: the row says what the instance does now; the live text and files st
   assert.deepEqual([dwight.querySelector('.live-label').textContent, dwight.querySelector('.live-text').textContent], ['Reasoning', 'Reading the README first.']);
   assert.equal(dwight.querySelector('.live-body').getAttribute('aria-live'), 'off');
   assert.deepEqual(dwight.querySelector('.live-files').children.map((li) => li.textContent), ['editedsrc/cli.js', 'readREADME.md']);
-  assert.equal(row('michael').querySelector('.live').hidden, true);
+  assert.equal(row('michael').querySelector('.live'), null, 'nothing to say under a lane says nothing');
 
-  // only the live text changed: no row is built again
+  // only the live text changed: the row is the same node
   lanes.render(state, teamRunView({ state, live: LIVE('Reading the README first. Now the CLI.') }));
-  assert.equal(row('dwight-m1'), dwight);
+  assert.ok(row('dwight-m1') === dwight, 'the same row');
   assert.equal(dwight.querySelector('.live-text').textContent, 'Reading the README first. Now the CLI.');
   // without a run view (a caller that only has the state) the lane still says the line
-  const plain = document.createElement('ul');
-  createLanes({ block: $('lanes-block'), list: plain, exec: $('lanes-exec') }).render(state);
+  const { list: plain, lanes: bare } = await lanesMount();
+  bare.render(state);
   assert.equal(plain.children.find((li) => li.dataset.lane === 'dwight-m1').querySelector('.lane-activity').textContent, 'Editing src/cli.js');
 });
 
@@ -648,32 +397,40 @@ test('live poll: a 404 turns the feature quietly off; an error hides the tails a
 
 test('page: the rail is a column beside the main column, the dashboard shows the board instead of a milestone list', () => {
   const html = read('index.html');
-  const main = html.slice(html.indexOf('<div class="main" id="main-col">'), html.indexOf('<aside class="rail" id="run-rail"'));
-  assert.ok(main.length > 5000 && main.trimEnd().endsWith('</div>'), 'the rail follows the main column: it scrolls on its own and adds nothing to the page');
-  assert.match(html, /<aside class="rail" id="run-rail" aria-labelledby="rail-title" hidden>/, 'out of sight until a run is on screen in the Chat view');
-  assert.match(html, /id="rail-status" role="status" aria-live="polite"/, 'status changes are polite');
-  assert.match(html, /<button type="button" class="btn btn-small rail-toggle" id="rail-toggle" aria-expanded="false" aria-controls="run-rail"[^>]*hidden>/);
-  assert.ok(html.indexOf('id="rail-toggle"') > html.indexOf('id="view-mode-toggle"') && html.indexOf('id="rail-toggle"') < html.indexOf('id="thread-runs"'), 'the toggle is in the chat header');
-  assert.ok(html.indexOf('id="run-live-line"') > html.indexOf('id="chat-view"') && html.indexOf('id="run-live-line"') < html.indexOf('id="followup"'), 'the live line is above the composers');
-  assert.match(html, /<button type="button" class="rail-board" id="rail-board" aria-haspopup="dialog">/);
-  assert.match(html, /<dialog class="sheet" id="board-dialog" aria-labelledby="board-dialog-title">/);
-  assert.match(html, /<dialog class="drawer" id="rail-dialog" aria-labelledby="rail-dialog-title">/);
+  const main = html.slice(html.indexOf('<div class="main" id="main-col">'), html.indexOf('<div class="island-contents" id="rail-island">'));
+  // (most of the column is islands now, so its markup is short)
+  assert.ok(main.length > 800 && main.trimEnd().endsWith('</div>'), 'the rail follows the main column: it scrolls on its own and adds nothing to the page');
+  // the rail is an island: a column out of sight until a run is on screen in the Chat view, a polite status
+  const railView = readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8');
+  assert.match(railView, /<aside className="rail" id="run-rail" aria-labelledby="rail-title" hidden=\{s\.mode !== 'open'\}>/, 'out of sight until a run is on screen in the Chat view');
+  assert.match(railView, /id="rail-status" role="status" aria-live="polite"/, 'status changes are polite');
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /\{rail\.shown && \(\s*<Button id="rail-toggle" [^\n]*\n\s*aria-expanded=\{rail\.expanded\} aria-controls=\{rail\.controls\}/);
+  const head = readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8');
+  assert.ok(head.indexOf('id="rail-toggle"') > head.indexOf('id="thread-title"') && head.indexOf('id="rail-toggle"') < head.indexOf('id="thread-runs"'), 'the toggle is in the chat header');
+  assert.ok(html.indexOf('id="live-line-island"') > html.indexOf('id="chat-view"') && html.indexOf('id="live-line-island"') < html.indexOf('id="followup-island"'), 'the live line is above the composers');
+  assert.match(railView, /<button type="button" className="rail-board" id="rail-board" aria-haspopup="dialog"/);
+  // the board sheet is an island (an Astryx Dialog) over the page
+  assert.match(html, /<div id="board-sheet-island"><\/div>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/activity/activity.jsx', import.meta.url), 'utf8'), /<Dialog isOpen=\{s\.sheet\}[\s\S]*?id="board-dialog" aria-labelledby="board-dialog-title">/);
+  assert.match(railView, /<Drawer isOpen=\{s\.mode === 'overlay'\} [^\n]*id="rail-dialog">/, 'the drawer of a narrow window');
   // the dashboard: the work in one column (agents, lanes, board, usage: sections that fold), the activity beside it;
   // one board, no second list of the same milestones
-  const work = html.match(/<main class="dash" id="dash">\s*<div class="dash-main" id="dash-main">([\s\S]*?)<section class="activity-panel"/)?.[1] ?? '';
-  const folds = [['agents', 'h-pipeline', 'true'], ['lanes', 'h-lanes', 'false'], ['board', 'h-board', 'true'], ['usage', 'h-usage', 'false']];
-  assert.deepEqual([...work.matchAll(/<section class="[^"]*" (?:id="[a-z-]+" )?aria-labelledby="([a-z-]+)" data-fold="([a-z]+)" data-open="(true|false)"/g)].map((m) => [m[2], m[1], m[3]]),
-    folds, 'open at first sight: who works, and the board');
-  for (const [id, heading, open] of folds) {
-    assert.ok(work.includes(`<button type="button" class="fold-toggle" id="fold-${id}-toggle" aria-expanded="${open}" aria-controls="fold-${id}" aria-labelledby="${heading}">`), `${id}: the chevron is a named button that says its state`);
-    assert.ok(work.includes(`<div class="fold-body" id="fold-${id}"><div class="fold-inner">`), `${id}: the body it controls`);
-  }
-  assert.doesNotMatch(html, /id="milestones"|milestones-panel/);
-  assert.match(html, /<section class="section usage-panel" aria-labelledby="h-usage" data-fold="usage" data-open="false">/);
-  assert.match(html, /<dt>Cost<\/dt>\s*<dd><span class="fig-value" id="kpi-cost">/, 'the cost is a first-class figure of the run line');
-  assert.ok(html.indexOf('id="kpi-cost"') < html.indexOf('id="run-more-toggle"'), 'not behind More figures');
+  // (an island: src/dash/dash-main.jsx, its folds remembered by folds.js)
+  assert.match(html, /<main class="dash" id="dash">\s*<div class="island-contents" id="dash-main-island"><\/div>\s*<section class="activity-panel"/);
+  const work = readFileSync(new URL('../../visualizer/src/dash/dash-main.jsx', import.meta.url), 'utf8');
+  const sections = [...work.matchAll(/<Fold folds=\{stores\.folds\} name="([a-z]+)" title=(?:"[^"]*"|\{[^}]*\}) titleId="([a-z-]+)"/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(sections, [['agents', 'h-pipeline'], ['lanes', 'h-lanes'], ['board', 'h-board'], ['usage', 'h-usage']]);
+  assert.deepEqual(FOLD_DEFAULTS, { agents: true, lanes: false, board: true, usage: false }, 'open at first sight: who works, and the board');
+  assert.match(work, /<button type="button" className="fold-toggle" id=\{`fold-\$\{name\}-toggle`\} aria-expanded=\{open\} aria-controls=\{`fold-\$\{name\}`\} aria-labelledby=\{titleId\}/, 'the chevron is a named button that says its state');
+  assert.match(work, /<div className="fold-body" id=\{`fold-\$\{name\}`\}><div className="fold-inner">/, 'the body it controls');
+  assert.doesNotMatch(html + work, /id="milestones"|milestones-panel/);
+  const runline = readFileSync(new URL('../../visualizer/src/dashboard/dashboard.jsx', import.meta.url), 'utf8');
+  assert.match(runline, /<dt>Cost<\/dt><dd><CountUp className="fig-value" id="kpi-cost"/, 'the cost is a first-class figure of the run line');
+  assert.ok(runline.indexOf('id="kpi-cost"') < runline.indexOf('id="run-more-toggle"'), 'not behind More figures');
   // a pipeline chat's Details get the same two panels
-  assert.match(html, /id="pv-live" hidden>[\s\S]*id="pv-board"[\s\S]*id="pv-usage"/);
+  // (the pipeline view is an island: its live part holds the board and the usage, hidden until a run is on screen)
+  const pv = readFileSync(new URL('../../visualizer/src/pipeline/pipeline-view.jsx', import.meta.url), 'utf8');
+  assert.match(pv, /id="pv-live" hidden=\{!live\?\.runId\}>[\s\S]*id="pv-board"[\s\S]*id="pv-usage"/);
 
   const css = read('styles.css');
   assert.match(css, /--rail-w: 22rem;/);
@@ -681,23 +438,10 @@ test('page: the rail is a column beside the main column, the dashboard shows the
   assert.match(css, /\.rail-body \{[^}]*overflow: hidden auto;/, 'the rail scrolls on its own');
   // the dashboard reads the usage of the run, which counts every call as it is reported
   const dashboard = read('js/dashboard.js');
-  assert.match(dashboard, /e\.kCost\.textContent = formatCost\(u\.cost\);/);
+  assert.match(dashboard, /cost: \{ n: u\.cost, text: formatCost\(u\.cost\)/);
   assert.doesNotMatch(dashboard, /renderMilestones|\$\('milestones'\)/);
 });
 
-test('usage: token shares are named when a priced Pipeline run has no per-agent costs', () => {
-  const { u, root } = usageHarness({ table: true });
-  u.render({
-    run: { cost: 0.031, tokens: 400, input: 320, output: 80, calls: 2, estimated: true },
-    shareMetric: 'tokens', hasCost: true, costSeries: false, chat: null, startedAt: T0,
-    agents: [{ id: 'planner', name: 'Planner', tokens: 300, calls: 1, cost: null, share: 0.75 }, { id: 'implementer', name: 'Implementer', tokens: 100, calls: 1, cost: null, share: 0.25 }],
-    series: [{ at: T0 + 1000, tokens: 400, cost: null, by: { planner: { tokens: 300, cost: null }, implementer: { tokens: 100, cost: null } } }],
-  });
-  const table = root.querySelector('.usage-table');
-  assert.equal(table.querySelector('thead').querySelectorAll('th').at(-1).textContent, 'Token share');
-  assert.deepEqual(table.querySelector('tbody').children.map((r) => r.children.slice(-2).map((c) => c.textContent)), [['-', '75%'], ['-', '25%']]);
-  assert.equal(root.querySelector('.usage-value').textContent, '~$0.031');
-});
 
 test('Dashboard is a split with one scroller a side: the work column and the Activity; nothing inside the work column scrolls', () => {
   // Structural guards only. Real viewport measurements belong to the Browser-panel integration check.
@@ -723,7 +467,7 @@ test('Dashboard is a split with one scroller a side: the work column and the Act
   assert.match(css, /\.fold-inner \{[^}]*overflow: hidden; visibility: hidden; \}/);
 });
 
-test('serial JSON rail and Dashboard show role tails, current tools and recent files without instance lanes', () => {
+test('serial JSON rail and Dashboard show role tails, current tools and recent files without instance lanes', { skip: islandsSkip }, async () => {
   const e = journal();
   let state = reduceAll([
     e('run_started', { request: 'Fix it', workspace: 'C:\\ws' }),
@@ -735,12 +479,8 @@ test('serial JSON rail and Dashboard show role tails, current tools and recent f
     e('agent_status', { agent: 'dwight', status: 'working', activity: 'Working...' }),
   ]);
   const h = railHarness();
-  const list = document.createElement('ul');
-  const heading = document.createElement('h3');
-  const block = h.$('lanes-block');
-  block.append(heading, list);
-  const dashboard = createLanes({ block, list, exec: h.$('lanes-exec') });
-  dashboard.setMessageable(() => true);
+  // the lanes are part of the Dashboard's work column island: the list in happy-dom, the section from the store
+  const { list, lanes: dashboard, store: lanesStore } = await lanesMount({ canMessage: () => true });
   const live = LIVE('The serial edit.');
   const draw = () => {
     const view = teamRunView({ state, live });
@@ -751,9 +491,10 @@ test('serial JSON rail and Dashboard show role tails, current tools and recent f
   assert.equal(h.act('Developer').querySelector('.live-text').textContent, 'The serial edit.');
   assert.equal(h.act('Developer').querySelector('.act-line').textContent, 'Editing src/a.js');
   assert.deepEqual(h.act('Developer').querySelector('.live-files').children.map((li) => li.textContent), ['editedsrc/a.js']);
-  assert.equal(heading.textContent, 'Role activity');
-  assert.equal(block.hidden, false, 'serial runs without execution metadata still show their activity');
-  assert.equal(h.$('lanes-exec').textContent, '3 roles · 1 busy');
+  const section = lanesStore.snapshot();
+  assert.equal(section.heading, 'Role activity');
+  assert.equal(section.hidden, false, 'serial runs without execution metadata still show their activity');
+  assert.deepEqual([section.exec.gist, section.exec.detail, section.exec.badges], ['3 roles · 1 busy', '', []]);
   assert.equal(list.querySelectorAll('[data-lane]').length, 0, 'no invented lane identities');
   assert.equal(list.querySelectorAll('button[data-message]').length, 0, 'JSON roles are not RPC chat targets');
   const row = (id) => list.querySelector(`[data-role="${id}"]`);
@@ -766,7 +507,7 @@ test('serial JSON rail and Dashboard show role tails, current tools and recent f
 
   live.doc.instances['dwight-m1'].thinking.body = 'The serial edit, continued.';
   draw();
-  assert.equal(row('dwight'), dwight, 'tail updates do not rebuild the role row');
+  assert.ok(row('dwight') === dwight, 'tail updates do not rebuild the role row');
   assert.equal(dwight.querySelector('.live-text').textContent, 'The serial edit, continued.');
   state = reduce(state, e('agent_finished', { agent: 'dwight', milestoneId: 'm1', cycle: 1, keyword: 'TASK_COMPLETE', exitCode: 0, usage: { input: 10, output: 2, cost: 0.001 } }));
   state = reduce(state, e('agent_status', { agent: 'angela', status: 'thinking', activity: 'Thinking...' }));
@@ -774,7 +515,7 @@ test('serial JSON rail and Dashboard show role tails, current tools and recent f
   state = reduce(state, e('agent_status', { agent: 'angela', status: 'working', activity: 'Working...' }));
   live.doc.instances['angela-m1'] = parseLive({ instances: { 'angela-m1': { agent: 'angela', phase: 'text', text: 'The serial check.' } } }).instances['angela-m1'];
   draw();
-  assert.equal(row('dwight').querySelector('.live-body').hidden, true, 'finished roles hide leftover ephemeral tails');
+  assert.equal(row('dwight').querySelector('.live-body'), null, 'finished roles drop leftover ephemeral tails');
   assert.equal(row('angela').querySelector('.lane-activity').textContent, 'Reading src/a.js');
   assert.equal(row('angela').querySelector('.live-text').textContent, 'The serial check.');
   assert.deepEqual(row('angela').querySelector('.live-files').children.map((li) => li.textContent), ['readsrc/a.js']);
@@ -783,7 +524,7 @@ test('serial JSON rail and Dashboard show role tails, current tools and recent f
 
   const rpc = run().state;
   dashboard.render(rpc, teamRunView({ state: rpc }));
-  assert.equal(heading.textContent, 'Instance lanes');
+  assert.equal(lanesStore.snapshot().heading, 'Instance lanes');
   assert.equal(list.querySelectorAll('[data-role]').length, 0);
   assert.deepEqual(list.querySelectorAll('[data-lane]').map((li) => li.dataset.lane), ['michael', 'dwight-m1']);
   assert.equal(list.querySelectorAll('button[data-message]').length, 2, 'RPC messageability is unchanged');
@@ -865,12 +606,10 @@ test('Pipeline llm_call-only fallback renders unknown role cost beside the estim
   ] });
   assert.equal(doc.usage, null, 'no ledger from an older server');
   const view = pipelineRunView({ run: { ...doc, runId: 'abc123def456', calls: foldCalls(null, doc.events) } });
-  const { u, root } = usageHarness({ table: true });
-  u.render(view.usage, {});
-  assert.equal(root.querySelector('.usage-value').textContent, '~$0.031');
-  const table = root.querySelector('.usage-table');
-  assert.equal(table.querySelector('thead').querySelectorAll('th').at(-1).textContent, 'Token share');
-  assert.deepEqual(table.querySelector('tbody').children.map((r) => r.children.slice(-2).map((c) => c.textContent)), [['-', '75%'], ['-', '25%']]);
+  // the figures and the shares the usage island draws (activity-island.test.js draws such a usage: Token share, '-', 75%)
+  assert.equal(usageFigures(view.usage).cost, '~$0.031');
+  assert.equal(view.usage.shareMetric, 'tokens');
+  assert.deepEqual(view.usage.agents.map((a) => [a.cost ?? null, a.share]), [[null, 0.75], [null, 0.25]]);
 });
 
 for (const terminal of ['cancelled', 'succeeded']) test(`Pipeline view activity reaches the rail with ${terminal} terminal history`, async (t) => {

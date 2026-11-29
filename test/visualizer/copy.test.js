@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { copyText, copyButton, COPIED_MS } from '../../visualizer/public/js/copy.js';
+import { copyText } from '../../visualizer/public/js/copy.js';
 import { installTree, TreeEl } from './fixtures/tree-dom.js';
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
@@ -135,69 +135,7 @@ test('copyText fallback tolerates unavailable or throwing Selection APIs without
   }
 });
 
-function buttonHarness(opts = {}) {
-  installTree();
-  const timers = { pending: [], delays: [], cleared: 0, setTimeout(fn, ms) { this.pending.push(fn); this.delays.push(ms); return this.pending.length; }, clearTimeout() { this.cleared += 1; } };
-  const copied = [];
-  let ok = true;
-  const b = copyButton({ timers, copy: async (t) => { copied.push(t); return ok; }, ...opts });
-  return { b, timers, copied, fail: () => { ok = false; } };
-}
-
-test('copyButton: a button with an icon and a name, and a visible word only when a label is given', () => {
-  const { b } = buttonHarness({ text: 'x', what: 'the workspace path' });
-  assert.deepEqual([b.tagName, b.type, b.className, b.dataset.state], ['BUTTON', 'button', 'copy-btn', 'idle']);
-  assert.deepEqual([b.getAttribute('aria-label'), b.title], ['Copy the workspace path', 'Copy the workspace path']);
-  assert.deepEqual(b.children.map((n) => n.tagName), ['SVG']);
-  assert.equal(b.children[0].getAttribute('aria-hidden'), 'true');
-  assert.equal(b.textContent, '', 'the icon alone: the name is the label');
-
-  const labelled = buttonHarness({ text: 'x', label: 'Copy all' }).b;
-  assert.deepEqual(labelled.children.map((n) => [n.tagName, n.className]), [['SVG', ''], ['SPAN', 'copy-btn-label']]);
-  assert.equal(labelled.querySelector('.copy-btn-label').textContent, 'Copy all');
-  assert.equal(labelled.getAttribute('aria-label'), 'Copy text', 'the default name');
-});
-
-test('copyButton: a click copies, says "Copied" for 1600 ms, and does not reach the row it sits in', async () => {
-  const { b, timers, copied } = buttonHarness({ text: 'the text', what: 'block', label: 'Copy' });
-  const row = document.createElement('div');
-  let rowClicks = 0;
-  row.addEventListener('click', () => { rowClicks += 1; });
-  row.append(b);
-  await b.click();
-  assert.deepEqual(copied, ['the text']);
-  assert.equal(rowClicks, 0, 'the click does not bubble');
-  assert.deepEqual([b.dataset.state, b.getAttribute('aria-label'), b.title, b.querySelector('.copy-btn-label').textContent], ['copied', 'Copied', 'Copied', 'Copied']);
-  assert.deepEqual(timers.delays, [COPIED_MS]);
-  assert.equal(COPIED_MS, 1600);
-  timers.pending.at(-1)();
-  assert.deepEqual([b.dataset.state, b.getAttribute('aria-label'), b.title, b.querySelector('.copy-btn-label').textContent], ['idle', 'Copy block', 'Copy block', 'Copy']);
-  // a second click while it still says "Copied" starts the time again
-  await b.click();
-  await b.click();
-  assert.equal(timers.cleared, 3, 'one timer at a time');
-});
-
-test('copyButton: the text may be a function, asked at the click; a copy that fails or throws says "Copy failed"', async () => {
-  let n = 0;
-  const h = buttonHarness({ text: () => `value ${n += 1}` });
-  await h.b.click();
-  await h.b.click();
-  assert.deepEqual(h.copied, ['value 1', 'value 2'], 'read when it is pressed, not when it was built');
-  h.fail();
-  await h.b.click();
-  assert.deepEqual([h.b.dataset.state, h.b.getAttribute('aria-label'), h.b.title], ['failed', 'Copy failed', 'Copy failed']);
-
-  installTree();
-  const timers = { setTimeout: () => 1, clearTimeout() {} };
-  const throwing = copyButton({ text: 'x', timers, copy: async () => { throw new Error('boom'); } });
-  await throwing.click();
-  assert.equal(throwing.dataset.state, 'failed');
-  const noText = copyButton({ text: () => { throw new Error('gone'); }, timers, copy: async () => true });
-  await noText.click();
-  assert.equal(noText.dataset.state, 'failed', 'a text that cannot be read is not reported as copied');
-  await tick();
-});
+// the button itself is an island component: shared-text-island.test.js
 
 test('stylesheet: the button, its three states, and a host that shows it on hover, on focus and always on touch', () => {
   const css = read('styles.css');

@@ -35,9 +35,9 @@ test('run defaults: only valid fields the human set; the host acknowledgement is
   assert.deepEqual(parseRunDefaults(JSON.stringify({ sandbox: 'host', trustedHost: true })), { sandbox: 'host' });
   assert.deepEqual(parseRunDefaults(JSON.stringify({ sandbox: 'scranton' })), { sandbox: 'scranton' }, 'Scranton\'s own sandbox can be the default of this computer');
   assert.deepEqual([parseParallel('1'), parseParallel(' 32 '), parseParallel('0'), parseParallel('1.5'), parseParallel('-2'), parseParallel('')], [1, 32, null, null, null, null]);
-  const panel = read('js/control-panel.js');
-  assert.match(panel, /const d = \{ \.\.\.executionDefaults\(control\), \.\.\.parseRunDefaults\(store\.get\(RUN_DEFAULTS_KEY\)\) \};/, 'the run form starts from them');
-  assert.match(panel, /if \(!e\.fHost\.checked\) e\.fTrusted\.checked = false;/, 'and still never gives the acknowledgement');
+  const form = read('js/run-form-store.js');
+  assert.match(form, /const d = \{ \.\.\.executionDefaults\(control\), \.\.\.parseRunDefaults\(store\.get\(RUN_DEFAULTS_KEY\)\) \};/, 'the run form starts from them');
+  assert.match(form, /if \(f\.sandbox !== 'host'\) f = \{ \.\.\.f, trusted: false \};/, 'and still never gives the acknowledgement');
 });
 
 test('Browser: only http on localhost or 127.0.0.1 is framed, never this app, a credential or another host', () => {
@@ -62,52 +62,30 @@ test('Changes: each changed file once, by who touched it last; a file that was o
   assert.deepEqual(changedFiles(undefined), []);
 });
 
-test('Changes panel: the diff has a line of its own that copies it as the run wrote it, and a path wraps between its folders', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
-  const copied = [];
-  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (s) => { copied.push(s); } } } });
-  // as in the page: the diff is a child of the Changes view
-  $('side-changes').append($('changes-diff'));
-  const side = createSidePanel({});
-  const head = $('side-changes').children[0];
-  assert.deepEqual([$('side-changes').children.length, head.className, head.hidden, $('side-changes').children[1]], [2, 'out-head', true, $('changes-diff')], 'above the diff, and not there without one');
-  const rv = { runId: 'r1', board: null, agents: [{ id: 'dwight-m1', name: 'dwight-m1', files: [{ path: 'src/core/cli.js', kind: 'edit', ts: '2026-11-08T12:00:01Z' }] }] };
-  const diff = 'diff --git a/src/core/cli.js b/src/core/cli.js\n@@ -1 +1 @@\n-old\n+new <b>';
-  side.render(rv, { key: 'k', content: diff, known: true });
-  assert.deepEqual([head.hidden, head.children.map((n) => [n.tagName, n.textContent])], [false, [['H3', 'Diff'], ['SPAN', '4 lines'], ['BUTTON', 'Copy']]]);
-  await head.querySelector('.copy-btn').click();
-  assert.deepEqual(copied, [diff]);
-  assert.equal(head.querySelector('.copy-btn').getAttribute('aria-label'), 'Copied');
-  const path = $('changes-files').querySelector('.changes-path');
-  assert.deepEqual([path.className, path.title, path.textContent, path.querySelectorAll('wbr').length], ['changes-path mono', 'src/core/cli.js', 'src/core/cli.js', 2]);
-  // another diff under the same button: it copies what is shown now
-  side.render(rv, { key: 'k2', content: `${diff}\n+more`, known: true });
-  await head.querySelector('.copy-btn').click();
-  assert.equal(copied.at(-1), `${diff}\n+more`);
-  side.render(rv, null);
-  assert.deepEqual([head.hidden, $('changes-diff').hidden], [true, true]);
-  const css = read('styles.css');
-  assert.match(css, /\.changes > \.out-head \{[^}]*position: sticky; top: 0;[^}]*background: var\(--bg\); \}/, 'it stays in sight while the diff scrolls under it');
-});
 
 test('page: the bar closes the shell, the frame is sandboxed, and the controls the bar presses stay in the page', () => {
   const html = read('index.html');
-  const shellEnd = html.slice(html.indexOf('<aside class="rail" id="run-rail"'), html.indexOf('<dialog class="drawer" id="prefs-dialog"'));
-  assert.match(shellEnd, /<\/aside>\s*<aside class="side" id="side-panel" aria-labelledby="side-title" hidden>[\s\S]*<\/aside>\s*<nav class="viewbar" id="viewbar" aria-label="Views and panels">[\s\S]*<\/nav>\s*<\/div>\s*$/);
-  assert.match(html, /<iframe class="browser-frame" id="browser-frame" title="Web preview" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" hidden><\/iframe>/,
+  const shellEnd = html.slice(html.indexOf('<div class="island-contents" id="rail-island">'), html.indexOf('<section id="settings-island"'));
+  assert.match(shellEnd, /<div class="island-contents" id="rail-island"><\/div>\s*<div class="island-contents" id="side-island"><\/div>\s*<div class="island-contents" id="viewbar-island"><\/div>\s*<\/div>\s*$/);
+  // the side panel is an island: its frame is sandboxed, and nothing loads until an address is opened
+  const side = readFileSync(new URL('../../visualizer/src/side/side-panel.jsx', import.meta.url), 'utf8');
+  assert.match(side, /<iframe className="browser-frame" id="browser-frame" title="Web preview" sandbox="allow-scripts allow-same-origin allow-forms" referrerPolicy="no-referrer"\s*hidden=\{!b\.shown\} src=\{b\.shown \|\| undefined\}/,
     'no top navigation, no popups, and nothing loads until an address is opened');
-  const bar = html.match(/<nav class="viewbar"[\s\S]*?<\/nav>/)[0];
-  assert.deepEqual([...bar.matchAll(/<button type="button" class="icon-btn bar-btn[^"]*" id="([a-z-]+)"/g)].map((m) => m[1]),
-    ['bar-chat', 'bar-dash', 'bar-think', 'bar-plan', 'bar-browser', 'bar-changes', 'bar-agents', 'bar-accounts', 'bar-settings']);
-  for (const m of bar.matchAll(/<button [^>]*>[\s\S]*?<\/button>/g)) assert.match(m[0], /<span class="bar-label"[^>]*>[A-Z][a-z]+<\/span><\/button>$/, 'every icon shows its name');
-  for (const id of ['bar-chat', 'bar-dash', 'bar-agents', 'bar-accounts']) assert.match(bar, new RegExp(`id="${id}"[^>]* hidden>`), `${id} waits for the control it presses`);
-  for (const id of ['view-mode-chat', 'view-mode-dash', 'agents-open', 'accounts-open', 'notify-toggle']) assert.ok(html.includes(`id="${id}"`), `${id} is still the control`);
-  assert.match(html, /<dialog class="drawer" id="prefs-dialog" aria-labelledby="prefs-title">/);
+  // the view bar is an island (viewbar-island.test.js draws it): its parts, in order, each pressed through its owner
+  const bar = readFileSync(new URL('../../visualizer/src/viewbar/viewbar.jsx', import.meta.url), 'utf8');
+  assert.deepEqual([...bar.matchAll(/<(?:Toggle|Dialog) (?:key=\{part\} )?part="?([a-z]+)"?/g)].map((m) => m[1]), ['chat', 'dash', 'think', 'agents', 'accounts', 'settings']);
+  assert.match(bar, /\['plan', 'browser', 'changes'\]\.map\(\(part\) => <Toggle key=\{part\} part=\{part\}/);
+  const viewbar = read('js/viewbar.js');
+  // Chat and Dashboard press the chat header's switch (chat-head-store.js), which view-mode.js answers
+  assert.match(viewbar, /viewbar\.on\('dash', \(\) => head\.press\('viewMode', 'dashboard'\)\);/);
+  assert.match(read('js/view-mode.js'), /head\.on\('viewMode', \(next\) => set\(next\)\);/);
+  // Agents, Accounts and the bell are handles of the top bar's store, pressed by the bar and by Settings
+  assert.match(viewbar, /viewbar\.on\('agents', \(\) => topbar\.press\('agents'\)\);/);
+  assert.match(viewbar, /viewbar\.on\('accounts', \(\) => topbar\.press\('accounts'\)\);/);
+  assert.match(read('js/settings-page.js'), /toggleNotify: \(\) => topbar\.press\('bell'\),/);
+  assert.match(html, /<section id="settings-island" aria-label="Settings"><\/section>/, 'Settings is an island');
 
   const css = read('styles.css');
-  assert.match(css, /\.thread-head \.view-mode, \.run-actions :is\(#agents-open, #accounts-open, #notify-toggle\) \{ display: none; \}/, 'drawn once, in the bar and in Settings');
   assert.match(css, /body\[data-side\] \.rail \{ display: none; \}/, 'one side panel at a time');
   assert.match(css, /:root\[data-motion="off"\] \*, :root\[data-motion="off"\] \*::before, :root\[data-motion="off"\] \*::after \{ animation: none !important; transition: none !important; \}/);
   assert.match(css, /:root\[data-color="off"\] \{ --ok: var\(--text\);/);
@@ -115,39 +93,10 @@ test('page: the bar closes the shell, the frame is sandboxed, and the controls t
 
 test('phone view bar keeps all nine accessible names with screen-reader labels, not visual ellipsis', async (t) => {
   const { installPage } = await import('./fixtures/page-dom.js');
-  const { createViewBar } = await import('../../visualizer/public/js/viewbar.js');
   const timers = { setTimeout, setInterval };
   t.after(() => Object.assign(globalThis, timers));
-  const { $ } = installPage();
-  const buttons = $('viewbar').querySelectorAll('button');
-  assert.equal(buttons.length, 9);
-  assert.deepEqual(buttons.map((b) => b.querySelector('.bar-label').textContent),
-    ['Chat', 'Dashboard', 'Thinking', 'Plan', 'Browser', 'Changes', 'Agents', 'Accounts', 'Settings']);
-  for (const b of buttons) {
-    const label = b.querySelector('.bar-label');
-    assert.equal(b.getAttribute('type'), 'button');
-    assert.equal(label.hidden, false);
-    assert.notEqual(label.getAttribute('aria-hidden'), 'true', 'visually hidden labels still name their buttons');
-    assert.ok(b.title, 'touch users retain the tooltip text too');
-    assert.equal(b.getAttribute('tabindex'), null, 'native buttons stay in the tab order when shown');
-    assert.equal(b.querySelector('svg').getAttribute('aria-hidden'), 'true');
-    if (['bar-chat', 'bar-dash', 'bar-think', 'bar-plan', 'bar-browser', 'bar-changes'].includes(b.id)) {
-      assert.equal(b.getAttribute('aria-pressed'), 'false');
-    } else assert.equal(b.getAttribute('aria-haspopup'), 'dialog');
-    const controls = b.getAttribute('aria-controls');
-    if (controls) assert.ok($(controls), 'the control association still points to a real panel');
-    b.hidden = false;
-    b.focus();
-    assert.equal(document.activeElement, b);
-  }
-  $('thread').hidden = false;
-  $('view-mode-toggle').hidden = false;
-  $('view-mode-dash').textContent = 'Details';
-  $('view-mode-dash').setAttribute('aria-pressed', 'true');
-  createViewBar();
-  assert.deepEqual([$('bar-dash-label').textContent, $('bar-dash').title, $('bar-dash').getAttribute('aria-pressed')],
-    ['Details', 'Details', 'true'], 'pipeline naming and pressed-state mirroring remain intact');
-
+  // the bar's buttons are drawn by its island (viewbar-island.test.js); the phone layout is the page's CSS
+  installPage();
   const css = read('styles.css');
   const phone = css.match(/\/\* a phone has no width[^\n]*\n@media \(max-width: 600px\) \{[\s\S]*?\n\}/)?.[0] ?? '';
   const labelRule = phone.match(/\.bar-label \{([^}]+)\}/)?.[1] ?? '';
@@ -189,8 +138,10 @@ test('plan: the planner\'s JSON message is read as a plan, anything else stays t
   // the adapter hands the plan to the view; the view itself stays engine neutral and parses nothing
   assert.doesNotMatch(read('js/plan.js'), /\bdocument\b|createElement/, 'parsing touches no DOM');
   assert.match(read('js/chat-adapter-team.js'), /const plan = parsePlanText\(body\.text\);/);
-  assert.doesNotMatch(read('js/chat-view.js'), /parsePlanText|plan-render/);
+  assert.doesNotMatch(read('js/chat-view.js'), /parsePlanText|plan\.jsx/);
   assert.match(read('styles.css'), /\.md pre code \{[^}]*white-space: pre-wrap; overflow-wrap: anywhere; \}/, 'a long line of code wraps instead of scrolling sideways');
-  assert.ok(read('index.html').includes('<button type="button" class="btn btn-small btn-quiet section-action" id="board-plan" aria-controls="side-panel" hidden>Read the plan</button>'));
+  // "Read the plan" beside the board: shown while the side panel has a plan (onPlan), in the work column island
+  assert.match(readFileSync(new URL('../../visualizer/src/dash/dash-main.jsx', import.meta.url), 'utf8'), /<button type="button" className="btn btn-small btn-quiet section-action" id="board-plan" aria-controls="side-panel" hidden=\{!b\.plan\} onClick=\{\(\) => actions\.openPlan\(\)\}>Read the plan<\/button>/);
+  assert.match(read('js/side-panel.js'), /onPlan\?\.\(items\.length > 0\);/);
 });
 

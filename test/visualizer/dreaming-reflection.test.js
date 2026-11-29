@@ -11,7 +11,7 @@ import {
   REFLECT_POLL_MS, TOKENS_DEFAULT, TIMEOUT_DEFAULT,
 } from '../../visualizer/public/js/dreaming.js';
 import { parseModels, modelKey } from '../../visualizer/public/js/accounts.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { dreamsProbe } from './fixtures/dreams-probe.js';
 
 const SHA = 'b'.repeat(64);
 const PROJECTS = { mode: 'registry', projects: [{ id: 'core', name: 'Core', chats: [] }, { id: 'web', name: 'Web', chats: [] }] };
@@ -127,9 +127,6 @@ test('wording: model refs, Generate prerequisites, the disclosure, usage and rou
 // ------------------------------------------------------------ the drawer
 // held: request keys whose answer waits for release(key); answers: key -> [code, body]
 function harness({ answers = {}, held = [], over = {}, models = MODELS, proposeBody = 'status' } = {}) {
-  const $ = installDom();
-  const close = new FakeEl();
-  $('dreams-dialog').querySelectorAll = () => [close];
   const requests = [];
   const waiting = new Map();
   const server = { core: status('core', over), web: status('web') };
@@ -164,6 +161,7 @@ function harness({ answers = {}, held = [], over = {}, models = MODELS, proposeB
   };
   const confirms = [];
   const panel = createDreamingPanel({ confirm: (c) => confirms.push(c), getProjects: () => PROJECTS });
+  const { $, close, isFocused } = dreamsProbe(panel.store);
   // setImmediate, so the mocked setTimeout of the poll tests does not stall it
   const flush = async () => {
     for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r));
@@ -179,9 +177,8 @@ function harness({ answers = {}, held = [], over = {}, models = MODELS, proposeB
   const posts = () => requests.filter((r) => r.method === 'POST');
   const pick = async (value) => {
     $('dreams-model').value = value;
-    await $('dreams-settings').fire('change', { target: $('dreams-model') });
   };
-  return { $, panel, requests, posts, confirms, flush, open, release, server, pick, close };
+  return { $, panel, requests, posts, confirms, flush, open, release, server, pick, close, isFocused };
 }
 
 const readyOver = () => ({ reflectionModel: 'anthropic/claude-x', reflection: reflection({ state: 'ready', finishedAt: '2026-11-15T12:00:30.000Z', usage: proposal().usage, proposal: proposal() }) });
@@ -232,7 +229,8 @@ test('Generate asks first, names the model, posts it explicitly, then follows th
   const r = await h.confirms[0].action();
   await h.flush();
   assert.deepEqual(h.posts().map((p) => [p.url, p.body]), [['/api/projects/core/dreaming/propose', { provider: 'anthropic', model: 'claude-x' }]]);
-  assert.equal(r.focus, h.$('dreams-status'));
+  r.focus.focus();
+  assert.ok(h.isFocused(h.$('dreams-status')), 'focus goes to what happened');
   assert.match(h.$('dreams-status').textContent, /Generating a proposal with anthropic\/claude-x/);
   assert.equal(h.$('dreams-reflect-state').textContent, 'Generating');
   assert.equal(h.$('dreams-cancel').hidden, false);
@@ -287,28 +285,29 @@ test('the proposal shows before and after, the reason, and quotes marked by who 
   assert.equal(h.$('dreams-proposal-summary').textContent, '<img src=x onerror=alert(1)>');
   assert.match(h.$('dreams-proposal-meta').textContent, /Model anthropic\/claude-x .* 2 changes/);
   assert.match(h.$('dreams-reflect-usage').textContent, /1,800 input tokens/);
+  // the changes as the drawer shows them (dreaming-store.js views; the island draws them as text)
   const [add, remove] = h.$('dreams-ops').childNodes;
-  assert.deepEqual(add.childNodes[0].childNodes.map((c) => c.textContent), ['Add', 'Feedback', 'Prefer small commits']);
-  const [beforeAdd, afterAdd] = add.childNodes[1].childNodes;
-  assert.equal(beforeAdd.childNodes[1].textContent, 'No note yet.');
-  assert.deepEqual(afterAdd.childNodes.map((c) => c.textContent), ['After', 'Feedback: Prefer small commits', 'The user asked for small, focused commits.']);
-  assert.equal(add.childNodes[2].textContent, "Model's reason: The user said so twice.");
-  const quotes = add.childNodes[3].childNodes;
-  assert.deepEqual(quotes.map((q) => [q.dataset.role, q.childNodes[0].textContent, q.childNodes[1].textContent]), [
+  assert.deepEqual(add.head, ['Add', 'Feedback', 'Prefer small commits']);
+  assert.deepEqual([add.before.notes, add.before.empty], [[], 'No note yet.']);
+  assert.deepEqual([add.after.label, add.after.notes], ['After', [{ head: 'Feedback: Prefer small commits', text: 'The user asked for small, focused commits.' }]]);
+  assert.equal(add.why, "Model's reason: The user said so twice.");
+  assert.deepEqual(add.quotes.map((q) => [q.role, q.label, q.quote]), [
     ['user', 'User said', 'please keep commits small'],
     ['assistant', 'Assistant reported, not verified', 'I split the change into three commits'],
     ['outcome', 'Recorded outcome', 'checks passed'],
   ]);
-  assert.match(quotes[0].childNodes[2].textContent, /chat\.jsonl \u00b7 bbbbbbbbbbbb/);
-  assert.deepEqual(remove.childNodes[0].childNodes.map((c) => c.textContent), ['Remove', 'Project', 'Tests run with npm.cmd'], 'a removal is named by the note it removes');
-  assert.deepEqual(remove.childNodes[1].childNodes[0].childNodes.map((c) => c.textContent), ['Before', 'Project: Tests run with npm.cmd', 'Run the suite with npm.cmd test on Windows.']);
-  assert.equal(remove.childNodes[1].childNodes[1].childNodes[1].textContent, 'Removed. No note takes its place.');
-  assert.match(remove.childNodes[3].textContent, /needs none/);
+  assert.match(add.quotes[0].meta, /chat\.jsonl \u00b7 bbbbbbbbbbbb/);
+  assert.deepEqual(remove.head, ['Remove', 'Project', 'Tests run with npm.cmd'], 'a removal is named by the note it removes');
+  assert.deepEqual([remove.before.label, remove.before.notes], ['Before', [{ head: 'Project: Tests run with npm.cmd', text: 'Run the suite with npm.cmd test on Windows.' }]]);
+  assert.deepEqual([remove.after.notes, remove.after.empty], [[], 'Removed. No note takes its place.']);
+  assert.match(remove.noQuote, /needs none/);
   assert.equal(h.$('dreams-propose').disabled, true);
   assert.match(h.$('dreams-propose-hint').textContent, /Apply or reject the pending proposal first/);
   assert.equal(h.$('dreams-foot').textContent, 'Proposal waiting for review');
-  const src = readFileSync(new URL('../../visualizer/public/js/dreaming-panel.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, 'no markup is ever built from strings');
+  for (const f of ['public/js/dreaming-store.js', 'src/dreams/dreams-drawer.jsx']) {
+    const src = readFileSync(new URL(`../../visualizer/${f}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|dangerouslySetInnerHTML/, `${f}: no markup is ever built from strings`);
+  }
 });
 
 test('Apply asks first, posts the shown proposal id, and the accepted note shows with its quotes', async () => {
@@ -322,8 +321,8 @@ test('Apply asks first, posts the shown proposal id, and the accepted note shows
   assert.deepEqual(h.posts().map((p) => [p.url, p.body]), [['/api/projects/core/dreaming/proposal/apply', { proposalId: 'p1' }]]);
   assert.equal(h.$('dreams-proposal').hidden, true);
   const [n] = h.$('dreams-notes').childNodes;
-  assert.deepEqual(n.childNodes[0].childNodes.map((c) => c.textContent), ['Feedback', 'Prefer small commits']);
-  assert.match(n.childNodes[2].textContent, /^Proposed .* 3 quotes$/, 'the note carries the proposal time; the server records no apply time');
+  assert.deepEqual(n.head, ['Feedback', 'Prefer small commits']);
+  assert.match(n.meta, /^Proposed .* 3 quotes$/, 'the note carries the proposal time; the server records no apply time');
   assert.equal(h.$('dreams-notes-empty').hidden, true);
   assert.match(h.$('dreams-status').textContent, /Proposal applied/);
 });
@@ -348,7 +347,7 @@ test('Reject asks first and warns a new proposal may be charged; Cancel stops a 
   assert.deepEqual(run.posts().map((p) => [p.url, p.body]), [['/api/projects/core/dreaming/cancel', {}]]);
   assert.equal(run.$('dreams-reflect-state').textContent, 'Cancelled');
   assert.equal(run.$('dreams-reflect-note').textContent, 'Generation was cancelled. Nothing was saved.');
-  assert.equal(globalThis.document.activeElement, run.$('dreams-status'), 'focus does not stay on the hidden Cancel');
+  assert.ok(run.isFocused(run.$('dreams-status')), 'focus does not stay on the hidden Cancel');
 });
 
 test('an incomplete or empty proposal cannot be applied; a failure shows its reason and usage', async () => {
@@ -482,7 +481,7 @@ test('settings: automatic proposals need a model, and the reflection limits are 
   await h.$('dreams-settings').fire('submit');
   assert.equal(h.posts().length, 0);
   assert.match(h.$('dreams-settings-error').textContent, /needs a model/);
-  assert.equal(globalThis.document.activeElement, h.$('dreams-model'));
+  assert.ok(h.isFocused(h.$('dreams-model')));
   assert.equal(h.$('dreams-model').getAttribute('aria-invalid'), 'true');
   await h.pick(modelKey('anthropic', 'claude-x'));
   h.$('dreams-timeout').value = '30';

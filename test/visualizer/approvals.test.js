@@ -10,6 +10,7 @@ import {
 import { createApprovals } from '../../visualizer/public/js/approval-panel.js';
 import { scopedUrl } from '../../visualizer/public/js/scope.js';
 import { installTree, all } from './fixtures/tree-dom.js';
+import { approvalsProbe } from './fixtures/approvals-probe.js';
 
 const NOW = Date.parse('2026-11-21T18:00:00.000Z');
 const at = (s) => new Date(NOW + s * 1000).toISOString();
@@ -88,7 +89,7 @@ function manualTimers() {
 const flush = () => new Promise((r) => setTimeout(r, 5));
 
 function harness({ list = [item()], verdict = null } = {}) {
-  const $ = installTree();
+  const page$ = installTree();
   const server = { list, gets: [], posts: [], hold: null };
   const fetch = async (url, opts = {}) => {
     if (opts.method === 'POST') {
@@ -106,6 +107,8 @@ function harness({ list = [item()], verdict = null } = {}) {
   const panel = createApprovals({
     url: () => ctx.url, wanted: () => ctx.alive, announce: (t) => said.push(t), fetch, timers, now: () => ctx.now,
   });
+  // the cards are an island: their tests read the snapshot through the probe
+  const $ = approvalsProbe(panel, page$);
   const cards = () => $('approvals-list').children;
   const button = (card, verdict) => card.querySelector(`button[data-verdict="${verdict}"]`);
   return { $, panel, server, said, timers, ctx, cards, button };
@@ -263,10 +266,11 @@ test('only while a run is live: no run, no poll; a server without the route (404
   assert.equal(h.cards().length, 0, 'the run ended: its cards go');
   assert.equal(h.$('approvals').hidden, true);
 
-  const $ = installTree();
+  const page$ = installTree();
   const gets = [];
   const timers = manualTimers();
   const p = createApprovals({ url: () => APPROVALS_URL, wanted: () => true, timers, fetch: async (url) => { gets.push(url); return { ok: false, status: 404, json: async () => null }; } });
+  const $ = approvalsProbe(p, page$);
   p.sync();
   await flush();
   timers.tick();
@@ -278,12 +282,12 @@ test('only while a run is live: no run, no poll; a server without the route (404
 
 test('page: the cards sit after the answer panel, keep the monochrome look, and use no inline markup', () => {
   const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  assert.ok(html.indexOf('id="approvals"') > html.indexOf('id="hitl"'));
-  assert.ok(html.indexOf('id="approvals"') < html.indexOf('id="exit-panel"'));
-  const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
-  const rules = css.slice(css.indexOf('.approvals {'), css.indexOf('/* what a release could not check'));
-  assert.match(rules, /\.approval-badge \{[^}]*background: var\(--text\); color: var\(--bg\);/, 'the critical mark is an inversion');
-  assert.doesNotMatch(rules, /--(ok|bad|warn|run)\b|#[0-9a-f]{3,6}\b|rgba?\(/i, 'no hue in the approval cards');
+  assert.ok(html.indexOf('id="approvals-island"') > html.indexOf('id="hitl-island"'));
+  assert.ok(html.indexOf('id="approvals-island"') < html.indexOf('id="exit-island"'));
+  // the cards are an island: the critical mark is an inversion of the theme's grays, and no hue is used
+  const view = readFileSync(new URL('../../visualizer/src/approvals/approvals.jsx', import.meta.url), 'utf8');
+  assert.match(view, /const MARK = \{[^}]*background: 'var\(--color-text-primary\)', color: 'var\(--color-background-body\)'/, 'the critical mark is an inversion');
+  assert.doesNotMatch(view, /--color-(text|border|background)-(success|error|warning|info)|#[0-9a-f]{3,6}\b|rgba?\(/i, 'no hue in the approval cards');
   const js = readFileSync(new URL('../../visualizer/public/js/approval-panel.js', import.meta.url), 'utf8');
   assert.doesNotMatch(js, /innerHTML|insertAdjacentHTML/);
 });

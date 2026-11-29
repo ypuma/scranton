@@ -10,7 +10,7 @@ Scranton is an open-source multi-agent harness with its own tools, LLM clients a
 - `src/core/durable/`: own `node:sqlite` engine at `<hive>/dbos.sqlite` by default; optional DBOS/Postgres only through `DBOS_SYSTEM_DATABASE_URL` or `DBOS_DATABASE_URL`. `DATABASE_URL` is deliberately ignored; SDK loading is lazy.
 - `src/core/agent/`: loop-as-workflow, durable output/history streams, `agent_state` and opt-in tool approvals. Terminal workflow status is authoritative; no automatic whole-run resume or exactly-once external effects guarantee. `scripted.js` is the deterministic test/demo provider.
 - `src/core/sandbox-native/`: default OS sandbox; Windows helper in `native/sandbox-helper/`. `src/core/sandbox-docker/`: optional tool-only Docker executor. Models and credentials stay on the host; trusted-host mode is not OS isolation.
-- `src/server/`: visualizer HTTP/SSE and control API. `src/dashboard/`: terminal dashboard. `visualizer/public/`: static browser UI, no build step. `src-tauri/`: Tauri v2 desktop shell.
+- `src/server/`: visualizer HTTP/SSE and control API. `src/dashboard/`: terminal dashboard. `visualizer/public/`: browser UI, served as is: a shell page and DOM-free stores in `visualizer/public/js/`, whose panels are React/Astryx islands in `visualizer/src/`, bundled by `npm run ui:build` into git-ignored `visualizer/public/app/` (read `visualizer/AGENTS.md` first). `src-tauri/`: Tauri v2 desktop shell.
 - `agents/<agent>/SKILL.md`: role prompts. `hive/`: runtime mailboxes, not test fixtures.
 - `engine/`: separate Python/LangGraph Pipeline engine (`scranton_pipeline`), with its own pinned dependencies and plan/delivery gates. See `docs/PIPELINE.md`, `engine/README.md` and `engine/docs/ARCHITECTURE.md` before changing it or its integration.
 - `test/core/`, `test/server/`, `test/dashboard/`, `test/visualizer/`: Node tests.
@@ -20,9 +20,9 @@ Read `docs/EVENTS.md` in full before changing event writers/readers, state.json,
 ## Language and style
 
 - Code, comments, CLI/UI text, role prompts, `README.md` and `docs/guide/` are English.
-- Every UI is professional, dark and strictly monochrome/grayscale. No hues, pixel art, games or Office gimmicks; critical states use inversion.
+- Every UI is professional, dark and grayscale. The only hues are the four status tones (passed, failed, waiting on a human, running), declared once in `visualizer/public/styles.css` and in the Astryx theme's status colors; the "Status colors" setting (`:root[data-color="off"]`) turns them back to grayscale. No other hues, pixel art, games or Office gimmicks; critical states use inversion.
 - Match nearby code and existing helpers; keep comments few and short, explaining WHY rather than narrating code.
-- JavaScript is Node.js ESM (`"type": "module"`), using Node 24. No new runtime dependencies; use built-ins. The only approved runtime dependency is `@dbos-inc/dbos-sdk` for optional Postgres. Never import `@earendil-works/*`.
+- JavaScript is Node.js ESM (`"type": "module"`), using Node 24. No new runtime dependencies; use built-ins. The only approved runtime dependency is `@dbos-inc/dbos-sdk` for optional Postgres. The browser UI's build tools and bundled libraries are pinned devDependencies in `visualizer/package.json`, never in the root `package.json`; nothing there runs on the server. Never import `@earendil-works/*`.
 - JS tests use `node:test` and `node:assert/strict`. The Node dependency rule does not replace the Python engine's pinned dependency rules in `engine/pyproject.toml`.
 
 ## Windows and execution
@@ -49,6 +49,7 @@ Scranton agent worktrees omit ignored dependencies/staging/scratch. Packaging ne
 From the repository root, sequentially:
 
 ```cmd
+npm.cmd run ui:install
 npm.cmd run app:prepare
 node --test "test/**/*.test.js"
 npm.cmd run test:packaging

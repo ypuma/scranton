@@ -9,8 +9,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reduceAll, parseJsonl, AGENT_IDS, customRoles, gateView, displayName, roleTitle } from '../../visualizer/public/js/state.js';
-import { createPipeline, pipelineColumns } from '../../visualizer/public/js/pipeline.js';
+import { pipelineColumns } from '../../visualizer/public/js/pipeline.js';
 import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CLI = path.join(ROOT, 'bin', 'scranton.js');
@@ -93,10 +95,10 @@ function parity(name) {
   return { s, events, snapshot };
 }
 
-function mount(s) {
-  installDom();
-  const root = new FakeEl();
-  createPipeline(root).render(s);
+// the row is an island: rendered in happy-dom, read through the fixture's tree (fixtures/flow.js)
+async function mount(s) {
+  const { root, pipeline } = await flowMount();
+  pipeline.render(s);
   const find = (nodes, pred) => nodes.flatMap((n) => (typeof n !== 'string' && pred(n) ? [n] : typeof n === 'string' ? [] : find(n.childNodes ?? [], pred)));
   return { root, find: (pred) => find(root.childNodes, pred) };
 }
@@ -118,10 +120,10 @@ test('a custom gate from agents.json: the web reducer has the agents keys and ro
   assert.equal(gateView(s, 'seclint').label, 'Passed');
 });
 
-test('a custom gate from agents.json: the pipeline shows its card in stage 1, beside Oscar', () => {
+test('a custom gate from agents.json: the pipeline shows its card in stage 1, beside Oscar', { skip: islandsSkip }, async () => {
   const { s } = parity('custom');
   assert.deepEqual(pipelineColumns(s), [['michael'], ['dwight'], ['oscar', 'seclint'], ['angela']]);
-  const { find } = mount(s);
+  const { find } = await mount(s);
   const [stage] = find((n) => /\bstage-column\b/.test(n.className ?? ''));
   assert.ok(stage, 'stage 1 is a stage column');
   assert.deepEqual(stage.childNodes.map((slot) => slot.childNodes[0].dataset.node), ['oscar', 'seclint']);
@@ -134,14 +136,14 @@ test('a custom gate from agents.json: the pipeline shows its card in stage 1, be
   assert.deepEqual(find((n) => n.dataset?.node === 'hank'), [], 'Hank is not in this run');
 });
 
-test('the default workflow: roles without custom entries, the five built-ins, as state.json', () => {
+test('the default workflow: roles without custom entries, the five built-ins, as state.json', { skip: islandsSkip }, async () => {
   const { s, events, snapshot } = parity('plain');
   assert.deepEqual(events[0].roles.map((r) => r.id), ['michael', 'dwight', 'angela']);
   assert.deepEqual(Object.keys(s.agents), AGENT_IDS, 'agents.json lists seclint, but the run does not use it');
   assert.deepEqual(customRoles(s), []);
   assert.equal(snapshot.roles.every((r) => r.builtin === true), true);
   assert.deepEqual(pipelineColumns(s), [['michael'], ['dwight'], ['angela']]);
-  assert.deepEqual(mount(s).find((n) => n.dataset?.node === 'seclint'), []);
+  assert.deepEqual((await mount(s)).find((n) => n.dataset?.node === 'seclint'), []);
 });
 
 test('the default run after the custom one: the custom role is gone from the agents and the roles', () => {

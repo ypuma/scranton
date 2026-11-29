@@ -6,7 +6,6 @@ import { readFileSync } from 'node:fs';
 import { isMac, shortcut } from '../../visualizer/public/js/platform.js';
 import { createThread } from '../../visualizer/public/js/thread.js';
 import { createSteering } from '../../visualizer/public/js/chat-steer.js';
-import { createAccountsPanel } from '../../visualizer/public/js/accounts-panel.js';
 import { createScope, parseProjects } from '../../visualizer/public/js/scope.js';
 import { parseControl } from '../../visualizer/public/js/control.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
@@ -33,7 +32,7 @@ function threadHint() {
     hasRun: () => true,
   });
   thread.activate();
-  return $('followup-hint').textContent;
+  return thread.composer.snapshot().hint;
 }
 
 function steerBlock() {
@@ -52,29 +51,13 @@ function steerBlock() {
   });
   const steering = createSteering({ getState: () => state, getControl: () => ({ control, mode: 'live', gates: { on: true, alive: true }, gone: false }) });
   const ids = { form: 'chat-form', to: 'chat-to', text: 'chat-text', count: 'chat-count', send: 'chat-send', block: 'chat-block', status: 'chat-status' };
-  steering.mount(Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, $(id)])));
+  const composer = steering.mount({ ids });
   steering.update();
   assert.equal(steering.blocked(), '', 'a live instance can be messaged, so the block line shows the shortcut');
-  return $('chat-block').textContent;
+  return composer.snapshot().block;
 }
 
-// the clipboard refuses, as navigator.clipboard does without a user grant: the address is selected instead
-async function copyFallback(t) {
-  const $ = installDom();
-  globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
-  globalThis.document.createRange = () => ({ selectNodeContents() {} });
-  globalThis.getSelection = () => ({ removeAllRanges() {}, addRange() {} });
-  createAccountsPanel({ getControl: () => ({ gates: { on: false, alive: false } }), confirm() {}, onChange() {} });
-  if (globalThis.navigator) globalThis.navigator.clipboard = { writeText: async () => { throw new Error('denied'); } };
-  $('login-url').textContent = 'https://accounts.example/auth';
-  // the status clears after 2.5 s; that timer would only hold the test up
-  const setTimer = globalThis.setTimeout;
-  globalThis.setTimeout = () => 0;
-  t.after(() => { globalThis.setTimeout = setTimer; });
-  await $('login-copy').fire('click');
-  globalThis.setTimeout = setTimer;
-  return $('login-copy-status').textContent;
-}
+// the Accounts drawer's copy fallback names the key too: accounts-drawer.test.js
 
 test('shortcut names Cmd on a Mac only, and falls back to Ctrl when the page cannot tell', () => {
   for (const [name, [platform, mod]] of Object.entries(PLATFORMS)) {
@@ -89,18 +72,17 @@ test('shortcut names Cmd on a Mac only, and falls back to Ctrl when the page can
 });
 
 for (const [name, [platform, mod]] of Object.entries(PLATFORMS)) {
-  test(`${name}: the Follow up hint, the steering composer and the copy fallback name ${mod}`, async (t) => {
+  test(`${name}: the Follow up hint and the steering composer name ${mod}`, () => {
     pin(platform);
     assert.equal(threadHint(), `Earlier turns of this chat are given to the team as context. ${mod}+Enter starts.`);
     assert.equal(steerBlock(), `${mod}+Enter sends`);
-    assert.equal(await copyFallback(t), `Selected - press ${mod}+C to copy`);
   });
 }
 
 test('no label in these modules spells a modifier key itself', () => {
-  for (const file of ['thread.js', 'chat-steer.js', 'accounts-panel.js']) {
+  for (const file of ['thread.js', 'chat-steer.js', '../../src/accounts/accounts-drawer.jsx']) {
     const src = readFileSync(new URL(file, PUBLIC), 'utf8');
     assert.deepEqual(src.match(/['`][^'`\n]*\b(Ctrl|Cmd)\+[^'`\n]*/g), null, `${file} names the key through shortcut()`);
-    assert.match(src, /import \{ shortcut \} from '\.\/platform\.js';/, file);
+    assert.match(src, /import \{ shortcut \} from '(\.|\/js)\/platform\.js';/, file);
   }
 });

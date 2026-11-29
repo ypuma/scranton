@@ -2,10 +2,12 @@
 // instance lane shows its own once, and a gate card that has not run yet says what it waits for, calmly.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPipeline, waitsFor, pipelineColumns } from '../../visualizer/public/js/pipeline.js';
-import { createLanes } from '../../visualizer/public/js/lanes.js';
+import { waitsFor, pipelineColumns } from '../../visualizer/public/js/pipeline.js';
 import { reduceAll, roleView, gateView, laneGate } from '../../visualizer/public/js/state.js';
 import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
+import { lanesMount } from './fixtures/flow.js';
 
 const GATES = [['oscar', 'hank'], ['angela']];
 
@@ -33,29 +35,21 @@ function review(id, milestoneId, result, keyword) {
 const FAILS_THEN_PASSES = [...review('oscar-m1', 'm1', 'failed', 'CHANGES_REQUESTED'), ...review('oscar-m2', 'm2', 'passed', 'REVIEW_APPROVED')];
 const PASSES_THEN_FAILS = [...review('oscar-m1', 'm1', 'passed', 'REVIEW_APPROVED'), ...review('oscar-m2', 'm2', 'failed', 'CHANGES_REQUESTED')];
 
-function mount() {
-  installDom();
-  const root = new FakeEl();
-  const pipeline = createPipeline(root);
-  const card = (id) => {
-    const find = (nodes) => nodes.flatMap((n) => (n.dataset?.node === id ? [n] : find(n.childNodes ?? [])));
-    return find(root.childNodes)[0];
-  };
-  return { root, pipeline, card };
-}
+// the row is an island: rendered in happy-dom, read through the fixture's tree (fixtures/flow.js)
+const mount = flowMount;
 const text = (node) => (typeof node === 'string' ? node : node.childNodes.length ? node.childNodes.map(text).join('') : node.textContent);
 const parts = (card) => {
   const [head, role, activity, more] = card.childNodes;
   return { status: head.childNodes[1].childNodes[1].textContent, role, activity, more };
 };
 
-test('a later pass on m2 never hides the failure of m1 while m1 is the lane the card speaks for', () => {
+test('a later pass on m2 never hides the failure of m1 while m1 is the lane the card speaks for', { skip: islandsSkip }, async () => {
   const s = run(FAILS_THEN_PASSES);
   assert.equal(s.gates.oscar.milestoneId, 'm2', 'the latest result came from m2');
   assert.equal(roleView(s, 'oscar').focus, 'oscar-m1');
   assert.deepEqual([gateView(s, 'oscar').milestoneId, gateView(s, 'oscar').label], ['m1', 'Changes requested']);
 
-  const { pipeline, card } = mount();
+  const { pipeline, card } = await mount();
   pipeline.render(s);
   const oscar = card('oscar');
   assert.equal(oscar.dataset.gate, 'failed');
@@ -71,13 +65,11 @@ test('lanes in the same state: the one whose gate sent the work back is the loud
   assert.equal(roleView(busy, 'oscar').focus, 'oscar-m2');
 });
 
-test('every instance lane shows its own verdict once', () => {
+test('every instance lane shows its own verdict once', { skip: islandsSkip }, async () => {
   const s = run(FAILS_THEN_PASSES);
   assert.equal(laneGate(s, s.instances['oscar-m1']).label, 'Changes requested');
   assert.equal(laneGate(s, s.instances['oscar-m2']).label, 'Approved');
-  installDom();
-  const list = new FakeEl();
-  const lanes = createLanes({ block: new FakeEl(), list, exec: new FakeEl() });
+  const { list, lanes } = await lanesMount();
   lanes.render(s);
   const rows = Object.fromEntries(list.childNodes.map((li) => [li.dataset.lane, li]));
   for (const [id, verdict, result] of [['oscar-m1', '\u2715 Changes requested \u00b7 cycle 1', 'failed'], ['oscar-m2', '\u2713 Approved \u00b7 cycle 1', 'passed']]) {
@@ -90,9 +82,9 @@ test('every instance lane shows its own verdict once', () => {
   }
 });
 
-test('a gate card that has not run yet: one status, what it waits for, and no meta line', () => {
+test('a gate card that has not run yet: one status, what it waits for, and no meta line', { skip: islandsSkip }, async () => {
   const s = run();
-  const { pipeline, card } = mount();
+  const { pipeline, card } = await mount();
   pipeline.render(s);
   assert.deepEqual(pipelineColumns(s), [['michael'], ['dwight'], ['oscar', 'hank'], ['angela']]);
   for (const [id, waits] of [['oscar', 'Waits for the Developer'], ['hank', 'Waits for the Developer'], ['angela', 'After review + security']]) {
@@ -122,8 +114,8 @@ test('a gate card that has not run yet: one status, what it waits for, and no me
   assert.equal(parts(card('dwight')).activity.hidden, true);
 });
 
-test('the lane count stays a separate part of the role line, so a crowded row can leave it to the lanes list', () => {
-  const { pipeline, card } = mount();
+test('the lane count stays a separate part of the role line, so a crowded row can leave it to the lanes list', { skip: islandsSkip }, async () => {
+  const { pipeline, card } = await mount();
   pipeline.render(run(FAILS_THEN_PASSES));
   const role = parts(card('oscar')).role;
   assert.equal(role.childNodes[0], 'Reviews the changes');

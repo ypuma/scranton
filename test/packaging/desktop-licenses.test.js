@@ -91,6 +91,17 @@ test('staged Rust texts cover every target normal dependency in both locked grap
   }
 });
 
+test('staged UI texts cover every package inside the browser bundle', options, async () => {
+  const { licenses } = await index();
+  const bundled = await json(path.join(app, 'visualizer/public/app/licenses.json'));
+  assert.deepEqual(licenses.ui.map(pkg => pkg.name), bundled.packages.map(pkg => pkg.name));
+  assert.ok(licenses.ui.some(pkg => pkg.name === 'react'), 'the scan reads the bundle');
+  for (const pkg of licenses.ui) {
+    assert.match(pkg.files[0].file, /^licenses\/ui\//);
+    await assertTexts(pkg.files);
+  }
+});
+
 test('license preparation rejects missing and whitespace-only text', async t => {
   const scratch = path.join(root, '.scratch/packaging');
   await fs.mkdir(scratch, { recursive: true });

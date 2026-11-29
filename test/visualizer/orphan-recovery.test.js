@@ -93,8 +93,9 @@ test('the release route: unscoped for a server without projects, per chat in a r
 });
 
 test('Release chat is a plain button in the recovery panel, reachable by keyboard', () => {
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  const panel = /<section class="recovery"[\s\S]*?<\/section>/.exec(html)?.[0] ?? '';
-  assert.match(panel, /<button type="button" class="btn" id="recovery-release" aria-haspopup="dialog" hidden>Release chat<\/button>/);
-  assert.doesNotMatch(panel, /id="recovery-release"[^>]*tabindex/);
+  // the recovery panel is an island: a plain Button, offered only when a release is (r.release.shown)
+  const view = readFileSync(new URL('../../visualizer/src/control/panels.jsx', import.meta.url), 'utf8');
+  const panel = view.slice(view.indexOf('function Recovery('), view.indexOf('export function RunPanels'));
+  assert.match(panel, /\{r\.release\.shown && <Button id="recovery-release" label=\{r\.release\.label\} aria-haspopup="dialog"/);
+  assert.doesNotMatch(panel, /id="recovery-release"[^\n]*tabIndex/);
 });

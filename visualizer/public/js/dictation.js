@@ -1,7 +1,7 @@
 // Voice dictation for every free-text field (.enma/voice-contract.md §1): a mic control in each element marked
 // data-dictate="<textarea id>", the status of the local speech engine they share, and the one dictation that can
 // run at a time. Click starts and stops, Escape cancels, the text goes in at the cursor and nothing is sent.
-// Settings (voice-panel.js) reads and changes the same status through the object this returns.
+// Settings (voice-settings-store.js) reads and changes the same status through the object this returns.
 import {
   POLL_MS, MAX_RECORD_MS, MIN_RECORD_MS, MAX_UPLOAD, ERRORS, parseVoiceStatus, voiceApi, micView, insertText, parseTranscript, transcribeError,
   captureError, chosenModel, downloadingModel, ready, offerText, modelHint, refusalText,
@@ -354,7 +354,10 @@ export function createDictation({
     const max = Number.isInteger(field.maxLength) && field.maxLength >= 0 ? field.maxLength : Infinity;
     const next = insertText(before, field.selectionStart, field.selectionEnd, text, max);
     if (!next) return setNote(target, { text: 'The field is full, so the text was not inserted.', tone: 'error' });
-    field.value = next.value;
+    // through the element's own setter: a React-controlled field (an Astryx island) then takes it as typing
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')?.set;
+    if (setter) setter.call(field, next.value);
+    else field.value = next.value;
     field.setSelectionRange?.(next.caret, next.caret);
     field.dispatchEvent?.(new Event('input', { bubbles: true }));
     const active = root.activeElement;

@@ -9,12 +9,13 @@ Run local checks and verify what a release build actually proves.
 From the repository root, run these sequentially on Windows:
 
 ```powershell
+npm.cmd run ui:install
 npm.cmd run app:prepare
 npm.cmd test
 npm.cmd run test:packaging
 ```
 
-`npm.cmd test` runs `node --test "test/**/*.test.js"`. The packaging check requires freshly prepared resources: rerun `npm.cmd run app:prepare` before `npm.cmd run test:packaging` after relevant source changes. Verify packaging against the current source, not an earlier build. See [Desktop packaging and maintenance](../DESKTOP.md#paketierung-und-wartung).
+`ui:install` installs the browser UI's build tools into `visualizer/node_modules/` once (again after `visualizer/package-lock.json` changes). `app:prepare` builds the UI bundle itself; while working on the UI, `npm.cmd run ui:build` builds it once and `npm.cmd run ui:watch` on every change. `npm.cmd test` runs `node --test "test/**/*.test.js"`. The packaging check requires freshly prepared resources: rerun `npm.cmd run app:prepare` before `npm.cmd run test:packaging` after relevant source changes. Verify packaging against the current source, not an earlier build. See [Desktop packaging and maintenance](../DESKTOP.md#paketierung-und-wartung).
 
 ## Repository layout
 
@@ -23,7 +24,8 @@ npm.cmd run test:packaging
 | `src/core/` | Orchestration, tools, LLM clients, credentials, durability, sandbox adapters |
 | `src/server/` | Control HTTP and SSE |
 | `src/dashboard/` | Terminal dashboard |
-| `visualizer/public/` | Web dashboard |
+| `visualizer/public/` | Web dashboard, served as is; `app/` in it is the built bundle (git-ignored) |
+| `visualizer/src/` | React/Astryx sources of that bundle; see `visualizer/AGENTS.md` |
 | `agents/` | Role prompts |
 | `tools/` | Completion bridges |
 | `sandbox/` | Optional Docker build recipe |

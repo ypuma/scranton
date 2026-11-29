@@ -5,6 +5,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, CONTROL } from './fixtures/run-drawer.js';
 import { installPage } from './fixtures/page-dom.js';
+import { runProbe } from './fixtures/run-probe.js';
+import { topbarProbe } from './fixtures/topbar-probe.js';
+import { chatHeadProbe } from './fixtures/chat-head-probe.js';
 
 // taken before the page is installed, whose own timers do not hold the process
 const wait = setTimeout;
@@ -68,7 +71,7 @@ test('the page: a project that appears on the poll gets its first chat from New 
   const requests = [];
   let projects = [];
   const control = { ...CONTROL, workspace: undefined, defaults: {}, running: 0, chats: [] };
-  const { $ } = installPage({
+  const { $: page$ } = installPage({
     search: '',
     fetch: async (url, opts = {}) => {
       requests.push(`${opts.method ?? 'GET'} ${url}`);
@@ -83,10 +86,23 @@ test('the page: a project that appears on the poll gets its first chat from New 
     },
   });
   // the projects poll, when the test says so; every other timer runs as it is
+  let run = null;
+  let bar = null;
+  let chatHead = null;
+  let drawer$ = null;
+  const $ = (id) => {
+    drawer$ ??= run && bar && chatHead && runProbe({ form: run.form, picker: run.picker, pipe: run.pipe, submit: run.onSubmit }, topbarProbe(bar.store, chatHeadProbe(chatHead.store, page$)));
+    return drawer$ ? drawer$(id) : page$(id);
+  };
   const polls = [];
   const pageTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...rest) => (ms === 3000 ? polls.push(fn) : pageTimeout(fn, ms, ...rest));
   try {
+    // the New run drawer is an island: the page hands its stores over, the probe reads them by the old ids
+    const { provide } = await import('../../visualizer/public/js/islands.js');
+    provide('run', (_host, deps) => { run = deps; });
+    provide('topbar', (_host, deps) => { bar = deps; });
+    provide('chat-head', (_host, deps) => { chatHead = deps; });
     await import('../../visualizer/public/js/main.js');
     await tick(100);
     assert.equal(globalThis.scranton.scope, null);

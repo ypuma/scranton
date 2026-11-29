@@ -1,7 +1,8 @@
 // "Undo these changes" in the outcome of a finished Team run (undo.js): the chat's restore points are read on scope
 // change, when a run of the chat finished and after every undo; the undo itself goes through the shared confirm
 // dialog, and its result stays under the outcome, said once to screen readers. Every answer is checked against the
-// chat it was asked for. Server text is only set as textContent.
+// chat it was asked for. The run rail island draws the snapshot this keeps (visualizer/src/rail/); server text is
+// only ever a text child.
 import { request } from './context-panel.js';
 import { findChat, chatEngine, ALIVE_STATUSES } from './scope.js';
 import {
@@ -10,53 +11,20 @@ import {
   ACTIVE_TEXT, RECOVERY_TEXT, OLDER_TEXT, UNREADABLE_POINT, UNDOING_TEXT, UNKNOWN_TEXT, UNDO_TIMEOUT_MS,
 } from './undo.js';
 
-const $ = (id) => document.getElementById(id);
 const MOVED = 'Another chat is on screen now. Nothing was sent.';
 const UNREADABLE = 'The undo was sent, but its answer could not be read. Check the folder to see which files changed.';
 // the states in which the last undo's result is shown; force only where the point can still be undone
 const KEEPS = new Set(['offer', 'partial', 'undone']);
-
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-
-// one item per file: its path, then the server's reason
-function fill(list, files) {
-  list.hidden = !files.length;
-  const key = JSON.stringify(files);
-  if (list.dataset.key === key) return;
-  list.dataset.key = key;
-  list.replaceChildren(...files.map((c) => {
-    const li = el('li');
-    const path = el('span', 'mono', c.path);
-    path.title = c.path;
-    li.append(path, ' ', el('span', 'hint', c.reason));
-    return li;
-  }));
-}
-
-function fillLines(list, lines) {
-  list.hidden = !lines.length;
-  const key = JSON.stringify(lines);
-  if (list.dataset.key === key) return;
-  list.dataset.key = key;
-  list.replaceChildren(...lines.map((t) => el('li', '', t)));
-}
 
 // getProjects(): the sidebar's projects document. confirm: the shared confirm dialog (control-panel.js). active():
 // what the control document says holds the chat: 'recovery', any other truthy value for a run that is going, or
 // nothing. announce(text): the page's polite announcer. onChange(): draw again. onUndone(): the folder changed, so
 // what shows its files reads again.
 export function createUndo({ getProjects = () => null, confirm, active = () => false, announce = () => {}, onChange = () => {}, onUndone = () => {} }) {
-  const e = {
-    box: $('rail-undo'), done: $('rail-undo-done'), run: $('rail-undo-run'), result: $('rail-undo-result'),
-    conflicts: $('rail-undo-conflicts'), stuckText: $('rail-undo-stuck-text'), stuck: $('rail-undo-stuck'), warnings: $('rail-undo-warnings'),
-    blockedText: $('rail-undo-blocked-text'), blocked: $('rail-undo-blocked'), force: $('rail-undo-force'),
-  };
-  e.force.textContent = FORCE_LABEL;
+  const listeners = new Set();
+  let snap = { shown: false, focus: { to: null, seq: 0 } };
+  // where the focus goes after an undo: the force button when it is offered, else the result line
+  const target = (id) => ({ hidden: false, focus: () => { snap = { ...snap, focus: { to: id, seq: snap.focus.seq + 1 } }; for (const fn of listeners) fn(); } });
   let scope = null;
   let gen = 0;
   // the chat's restore points as last read, newest first, and how many readings there were
@@ -164,7 +132,7 @@ export function createUndo({ getProjects = () => null, confirm, active = () => f
     // the reading failed: the points as they were read before
     if (mine.list === null) mine.list = listed;
     draw();
-    return { focus: e.force.hidden ? e.result : e.force };
+    return { focus: snap.force ? target('rail-undo-force') : target('rail-undo-result') };
   }
 
   function ask(force) {
@@ -185,10 +153,6 @@ export function createUndo({ getProjects = () => null, confirm, active = () => f
     return s?.runId === runId && (state === 'offer' || state === 'partial') && (!force || changedOf(mine?.conflicts ?? []).length > 0);
   }
 
-  e.run.addEventListener('click', () => ask(false));
-  e.force.addEventListener('click', () => {
-    if (view().force) ask(true);
-  });
 
   // What the run on screen shows. mine: the last undo's result, for this run and the points read after it, in a
   // state that keeps it; force: overwriting is offered from it.
@@ -214,32 +178,20 @@ export function createUndo({ getProjects = () => null, confirm, active = () => f
         : state === 'partial' ? partialText(point)
           : state === 'older' ? OLDER_TEXT
             : state === 'unreadable' ? UNREADABLE_POINT : '';
-    e.done.hidden = !said;
-    if (e.done.textContent !== said) e.done.textContent = said;
     // a result with blocked files keeps the way to retry them: undoing again is all they need
     const offer = (!mine || blockedOf(mine.conflicts).length > 0) && !busy && (state === 'offer' || state === 'partial');
-    e.run.hidden = !offer;
-    e.run.disabled = Boolean(sending);
-    const label = state === 'partial' ? CONTINUE_LABEL : UNDO_LABEL;
-    if (e.run.textContent !== label) e.run.textContent = label;
     const text = going ? UNDOING_TEXT : mine?.text ?? '';
-    e.result.hidden = !text;
-    if (e.result.textContent !== text) e.result.textContent = text;
     const list = going ? [] : mine?.conflicts ?? [];
-    fill(e.conflicts, changedOf(list));
-    const stuck = stuckText(list);
-    e.stuckText.hidden = !stuck;
-    if (e.stuckText.textContent !== stuck) e.stuckText.textContent = stuck;
-    fill(e.stuck, stuckOf(list));
-    const blocked = blockedText(list);
-    e.blockedText.hidden = !blocked;
-    if (e.blockedText.textContent !== blocked) e.blockedText.textContent = blocked;
-    fill(e.blocked, blockedOf(list));
-    fillLines(e.warnings, going ? [] : mine?.warnings ?? []);
-    // overwriting is its own decision, only for files force can put back, and never while a run is going
-    e.force.hidden = !force;
-    e.force.disabled = Boolean(sending);
-    e.box.hidden = !said && !offer && !text;
+    // one item per file: its path, then the server's reason
+    const files = (l) => l.map((c) => ({ path: c.path, reason: c.reason }));
+    snap = {
+      shown: Boolean(said || offer || text), said, offer, label: state === 'partial' ? CONTINUE_LABEL : UNDO_LABEL, disabled: Boolean(sending), result: text,
+      changed: files(changedOf(list)), stuckText: stuckText(list), stuck: files(stuckOf(list)), blockedText: blockedText(list), blocked: files(blockedOf(list)),
+      warnings: going ? [] : mine?.warnings ?? [],
+      // overwriting is its own decision, only for files force can put back, and never while a run is going
+      force, forceLabel: FORCE_LABEL, focus: snap.focus,
+    };
+    for (const fn of listeners) fn();
   }
 
   // The outcome on screen: runId, over (the run finished and is not live), folder (where its files are; null for a
@@ -282,6 +234,14 @@ export function createUndo({ getProjects = () => null, confirm, active = () => f
   // says above the diff of a run that was undone.
   return {
     render, setScope, projects, refresh: load,
+    // the undo for the run rail island: its snapshot, and Undo / Overwrite the later changes
+    snapshot: () => snap,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    undo: () => ask(false),
+    force: () => { if (view().force) ask(true); },
     point: (runId) => (scope && team() ? pointOf(runId) : null),
     note: (runId) => (scope && team() ? changesNote(pointOf(runId)) : ''),
     points: () => [...points],

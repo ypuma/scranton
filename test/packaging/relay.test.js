@@ -30,7 +30,7 @@ const bundledNode = () => path.join(root, 'src-tauri/binaries', desktopPlatform(
 test('staged relay server, pairing page, CLI and install instructions match current sources', options, async () => {
   for (const file of ['src/server/relay.js', 'src/server/relay-page.js', 'src/core/cli.js',
     'bin/scranton.js', 'docs/RELAY.md', 'docs/DESKTOP.md', 'package.json', 'package-lock.json',
-    'visualizer/public/js/phone-relay.js', 'visualizer/public/js/settings-panel.js',
+    'visualizer/public/js/phone-relay.js', 'visualizer/public/js/settings-store.js', 'visualizer/public/app/app.js',
     'visualizer/public/index.html', 'visualizer/public/styles.css']) {
     assert.deepEqual(await fs.readFile(path.join(app, file)), await fs.readFile(path.join(root, file)),
       `${file}: staging missing/stale; run npm.cmd run app:prepare`);

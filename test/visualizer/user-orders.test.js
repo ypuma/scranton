@@ -15,6 +15,8 @@ import { teamRunView } from '../../visualizer/public/js/activity-model.js';
 import { createRunRail } from '../../visualizer/public/js/run-rail.js';
 import { installTree, all } from './fixtures/tree-dom.js';
 import { harness as drawer, fakeStorage, CONTROL } from './fixtures/run-drawer.js';
+import { approvalsProbe } from './fixtures/approvals-probe.js';
+import { railProbe } from './fixtures/rail-probe.js';
 
 const NOW = Date.parse('2026-11-23T10:00:00.000Z');
 const at = (s) => new Date(NOW + s * 1000).toISOString();
@@ -166,7 +168,7 @@ function manualTimers() {
 const flush = () => new Promise((r) => setTimeout(r, 5));
 
 function panel(list, state = null) {
-  const $ = installTree();
+  const page$ = installTree();
   const posts = [];
   const fetch = async (url, opts = {}) => {
     if (opts.method === 'POST') {
@@ -180,6 +182,8 @@ function panel(list, state = null) {
     url: () => '/api/projects/p/chats/c/approvals', wanted: () => true, getState: () => state, announce: (t) => said.push(t),
     fetch, timers: manualTimers(), now: () => NOW,
   });
+  // the cards are an island: read through the probe that answers them from the snapshot
+  const $ = approvalsProbe(p, page$);
   const find = (card, cls) => all(card).find((n) => ` ${n.className} `.includes(` ${cls} `));
   const button = (card, v) => card.querySelector(`button[data-verdict="${v}"]`);
   return { $, p, posts, said, find, button, cards: () => $('approvals-list').children };
@@ -270,9 +274,12 @@ test('a path or reason with <script> is plain text on the card and in the run pa
   assert.equal(h.find(card, 'approval-reason').textContent, '<img src=x onerror=alert(1)>');
   assert.ok(all(card).every((n) => !['SCRIPT', 'IMG'].includes(n.tagName)), 'model text is never markup');
 
-  const $ = installTree();
+  const page$ = installTree();
+  let $ = page$;
   globalThis.localStorage = fakeStorage();
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} } });
+  // the rail is an island: its ids are answered from its snapshot
+  $ = railProbe({ rail }, page$);
   const events = stream();
   events.push(ev('outside_write', { instanceId: 'dwight-m1', path: SCRIPT }));
   rail.render(teamRunView({ state: reduceAll(events) }));
@@ -303,15 +310,18 @@ test('run panel: the grants with who decided and the quote, the outside writes, 
     ev('access_decision', { instanceId: 'angela-m1', path: '/srv/x', mode: 'write', decision: 'denied', by: 'mode', quote: null, permissions: 'bypass' })]);
   assert.equal(refused.log.at(-1).text, 'Access refused: write /srv/x');
 
-  const $ = installTree();
+  const page$ = installTree();
+  let $ = page$;
   globalThis.localStorage = fakeStorage();
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} } });
+  // the rail is an island: its ids are answered from its snapshot
+  $ = railProbe({ rail }, page$);
   rail.render(teamRunView({ state: reduceAll(stream()) }));
   assert.equal($('rail-access-aside').textContent, 'Permissions: Ask');
-  const first = $('rail-access-list').children[0];
-  assert.deepEqual(first.children.map((n) => [n.tagName, n.textContent]), [
-    ['SPAN', 'C:\\Users\\me\\Documents'], ['SPAN', 'Read \u00b7 granted: you asked for it \u00b7 Developer'], ['Q', 'Look in ~/Documents'],
-  ]);
+  // each entry: the path, the line with who decided, the quote (the island draws them as span, span, q)
+  const first = rail.snapshot().view.access.entries[0];
+  assert.deepEqual([first.path, first.line, first.quote], ['C:\\Users\\me\\Documents', 'Read \u00b7 granted: you asked for it \u00b7 Developer', 'Look in ~/Documents']);
+  assert.match(readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8'), /<PathText path=\{x\.path\} className="access-path mono" \/><span className="access-line">\{x\.line\}<\/span>\s*\{x\.quote && <q className="access-quote">\{x\.quote\}<\/q>\}/);
   assert.equal($('rail-access-list').children[2].dataset.status, 'denied');
   assert.equal($('rail-writes-title').textContent, '2 files written outside the project, not covered by undo');
   assert.deepEqual($('rail-writes').children.map((n) => n.textContent), ['C:\\Users\\me\\Desktop\\out\\b.md', 'C:\\Users\\me\\Desktop\\out\\a.md']);
@@ -369,18 +379,19 @@ test('drawer: Ask by default, the configured mode preselected, the pick sent and
 
 test('page: the permission radios beside the sandbox with the contract hints, the run panel section, no hue', () => {
   const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  const exec = html.slice(html.indexOf('id="exec-fields"'), html.indexOf('id="model-fields"'));
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const exec = view.slice(view.indexOf('function Execution('), view.indexOf('function Models('));
   assert.ok(exec.indexOf('id="f-sandbox"') < exec.indexOf('id="f-permissions"'), 'in the Execution fields, after the sandbox');
-  assert.match(exec, /<input type="radio" name="permissions" value="ask" id="f-permissions-ask" checked>/);
+  assert.ok(exec.includes('id={`f-permissions-${o.value}`}'));
   for (const [p, label] of [['ask', 'Ask'], ['auto', 'Auto-approve'], ['bypass', 'Bypass']]) {
-    assert.ok(exec.includes(`id="f-permissions-${p}"`));
-    assert.ok(exec.includes(`<span>${label} <span class="hint">${PERMISSION_HINT[p]}</span></span>`), `${p}: the hint of the mode table`);
+    assert.ok(view.includes(`{ value: '${p}', label: '${label}', hint: '${PERMISSION_HINT[p]}' }`), `${p}: the hint of the mode table`);
   }
-  assert.match(html, /<section class="rail-sec rail-access" id="rail-access" aria-labelledby="rail-access-title" hidden>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8'), /<Section id="rail-access" title="Access" aside=\{a\.label\} className="rail-sec rail-access">/);
   const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
-  const cards = css.slice(css.indexOf('.approvals {'), css.indexOf('/* what a release could not check'));
-  assert.match(cards, /\.approval-warnings \{/);
-  assert.doesNotMatch(cards, /--(ok|bad|warn|run)\b|#[0-9a-f]{3,6}\b|rgba?\(/i);
+  // the approval cards (an island) set the warnings off by a hairline, without a hue
+  const cards = readFileSync(new URL('../../visualizer/src/approvals/approvals.jsx', import.meta.url), 'utf8');
+  assert.match(cards, /aria-label="Warnings" style=\{\{ listStyle: 'none', margin: 0, paddingLeft: 'var\(--spacing-3\)', borderLeft: '2px solid var\(--color-text-primary\)' \}\}/);
+  assert.doesNotMatch(cards, /--color-(text|border|background)-(success|error|warning|info)|#[0-9a-f]{3,6}\b|rgba?\(/i);
   const rail = css.slice(css.indexOf('/* access outside the project'), css.indexOf('#rail-usage[data-chart'));
   assert.ok(rail.length > 100);
   assert.doesNotMatch(rail, /--(ok|bad|warn|run)\b|#[0-9a-f]{3,6}\b|rgba?\(/i, 'no hue in the access list');

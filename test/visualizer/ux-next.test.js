@@ -11,20 +11,22 @@ import { harness, CONTROL } from './fixtures/run-drawer.js';
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 
 test('messages: one tab, the inboxes that hold a message fold under the transcript', () => {
-  const html = read('index.html');
-  const tabs = html.match(/<div class="tabs"[\s\S]*?<\/div>/)[0];
-  assert.deepEqual([...tabs.matchAll(/data-tab="([a-z]+)"/g)].map((m) => m[1]), ['events', 'chat']);
-  assert.doesNotMatch(html, /mail-panel|tab-mail|Mailboxes/);
-  assert.match(html, /<\/ol>\s*<p class="log-empty" id="chat-empty">No messages yet<\/p>\s*<\/div>\s*<details class="inboxes" id="inboxes" hidden>\s*<summary>Inboxes <span class="tab-count" id="inbox-count">0<\/span>[^\n]*<\/summary>\s*<ul class="mailboxes" id="mailboxes"><\/ul>\s*<\/details>\s*<form class="chat-form"/);
+  // the activity panel is an island: two tabs, and the inboxes between the transcript and the composer
+  const panel = readFileSync(new URL('../../visualizer/src/activity-panel/activity-panel.jsx', import.meta.url), 'utf8');
+  assert.deepEqual([...panel.matchAll(/\{ name: '([a-z]+)', label: '[A-Za-z]+'/g)].map((m) => m[1]), ['events', 'chat']);
+  assert.doesNotMatch(read('index.html') + panel, /mail-panel|tab-mail|Mailboxes/);
+  assert.match(panel, /<MessagesList store=\{stores\.chat\} \/>\s*<Inboxes store=\{stores\.dashboard\} \/>\s*<SteerComposer/);
+  const view = readFileSync(new URL('../../visualizer/src/dashboard/dashboard.jsx', import.meta.url), 'utf8');
+  assert.match(view, /<summary>Inboxes <span className="tab-count" id="inbox-count">/);
+  assert.match(view, /if \(!boxes\.length\) return null;/, 'no Inboxes without a message');
   const js = read('js/dashboard.js');
   assert.match(js, /const boxes = s\?\.runId \? ids\.filter\(\(id\) => s\.mailboxes\?\.\[id\]\) : \[\];/, 'an inbox nobody wrote to is not listed');
-  assert.match(js, /e\.inboxes\.hidden = boxes\.length === 0;/);
   assert.doesNotMatch(js, /mb-file|mb-meta', 'empty'/, 'no file path column, no empty rows');
 });
 
 test('sidebar and view bar: plain words for the one project, a name under every icon, a tab bar on a phone', () => {
   const html = read('index.html');
-  assert.match(html, /<span class="badge" id="nav-mode" title="[^"]+" hidden>One project<\/span>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /\{s\.single && <Token id="nav-mode" label="One project" title="[^"]+" \/>\}/);
   assert.match(readFileSync(new URL('../../src/server/registry-router.js', import.meta.url), 'utf8'),
     /const title = !registry && runs\[0\]\?\.goal \? derivedChatTitle\(String\(runs\[0\]\.goal\)\) : chat\.title;/, 'the one chat is called what it was first asked');
   const css = read('styles.css');
@@ -73,12 +75,13 @@ test('New run: the request, Options in one closed fold with its choices in a lin
   assert.equal(h.$('run-options').open, true);
   assert.equal(h.$('f-parallel').getAttribute('aria-invalid'), 'true');
 
-  const html = read('index.html');
-  const form = html.slice(html.indexOf('<form id="run-form"'), html.indexOf('<div class="pf" id="pipeline-fields"'));
-  const fold = form.slice(form.indexOf('<details class="run-options team-only" id="run-options">'), form.lastIndexOf('</details>'));
-  for (const id of ['f-workspace', 'workflow-fields', 'exec-fields', 'model-fields', 'run-advanced']) assert.ok(fold.includes(`id="${id}"`), `${id} is an option`);
-  assert.ok(!fold.includes('id="f-request"') && !fold.includes('id="f-trust-row"'), 'the request and the acknowledgement are never folded away');
-  assert.match(html, /<span class="hint run-reason" id="run-busy" role="status" hidden>/);
+  // the island draws the fold: the Options collapsible holds the workspace, the gates, execution, models and Advanced
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const team = view.slice(view.indexOf('function Team('), view.indexOf('// ------------------------------------------------------------ pipeline'));
+  const fold = team.slice(team.indexOf('id="run-options"'), team.indexOf('</Collapsible>'));
+  for (const part of ['id="f-workspace"', '<Gates', '<Execution', '<Models', '<Advanced']) assert.ok(fold.includes(part), `${part} is an option`);
+  assert.ok(!fold.includes('id="f-request"') && !fold.includes('id="f-trusted"'), 'the request and the acknowledgement are never folded away');
+  assert.match(view, /\{s\.foot\.block && <Text type="supporting" id="run-busy" role="status">\{s\.foot\.block\}<\/Text>\}/);
 
   // a run that is going: Start is off, and the line beside it says so
   h.server.control = { ...CONTROL, run: { runId: 'r1', pid: 4, startedAt: '2026-11-16T10:00:00Z' } };
@@ -111,14 +114,9 @@ test('trust: the list is bounded and tolerant, a chat is named by project and ch
 
 test('trust: asked once per chat - the chat that ran on the host has it ticked, another chat is asked', async (t) => {
   let key = 'core/a';
-  const h = harness();
-  t.after(() => h.panel.setMode('demo'));
-  // the fixture's panel has no chat: a panel that knows which chat is on screen
-  const { createControlPanel } = await import('../../visualizer/public/js/control-panel.js');
-  const { createState } = await import('../../visualizer/public/js/state.js');
-  h.panel.setMode('demo');
-  const stub = { setHumanWhere() {}, setRunMode() {} };
-  const panel = createControlPanel({ dashboard: stub, pipeline: stub, lanes: stub, models: h.models, getState: () => createState(), url: (s) => `/api/projects/core/chats/a/${s}`, chatKey: () => key });
+  // a panel that knows which chat is on screen
+  const h = harness({ chatKey: () => key });
+  const { panel } = h;
   t.after(() => panel.setMode('demo'));
   const open = async () => {
     panel.setMode('live');
@@ -177,23 +175,21 @@ test('controls: 28px with a pointer, 40px where the screen is touched, 16px chec
   const css = read('styles.css');
   assert.match(css, /\.fold-toggle \{ flex: none; display: inline-grid; place-items: center; width: 1\.75rem; height: 1\.75rem;/);
   assert.match(css, /\.seg \{[^}]*height: 1\.75rem;/);
-  assert.match(css, /\.nav-add, \.nav-more \{ width: 1\.75rem; height: 1\.75rem;/);
+  // the sidebar's + and ... are Astryx icon buttons of the island (size sm), as the theme sizes them
   assert.match(css, /\.check input \{ width: 1rem; height: 1rem;/);
   const touch = css.match(/@media \(pointer: coarse\) \{[\s\S]*?\n\}/)[0];
-  assert.match(touch, /\.fold-toggle, \.nav-add, \.nav-more, \.icon-btn \{ width: 2\.5rem; height: 2\.5rem; \}/);
+  assert.match(touch, /\.fold-toggle, \.icon-btn \{ width: 2\.5rem; height: 2\.5rem; \}/);
   assert.match(touch, /\.seg, \.btn-small, \.tab, \.msg-more \{ min-height: 2\.5rem; \}/);
   assert.match(touch, /\.check input \{ width: 1\.25rem; height: 1\.25rem;/);
 });
 
 test('plan in Chat: the message names the milestones, the Plan panel holds the rest', async () => {
-  const { installDom } = await import('./fixtures/fake-dom.js');
-  installDom();
-  const { renderPlanBrief } = await import('../../visualizer/public/js/plan-render.js');
-  const text = (n) => (n.childNodes?.length ? n.childNodes.map(text).join('|') : n.textContent ?? '');
-  const items = [{ id: 'm1', title: 'Site', description: 'A long description', criteria: ['a', 'b'] }, { id: 'm2', title: 'Tests', description: '', criteria: [] }];
-  assert.equal(text(renderPlanBrief(items)), 'Plan · 2 milestones|m1|Site|m2|Tests', 'no description, no criteria');
-  assert.match(text(renderPlanBrief(items.slice(0, 1), { unit: 'step' })), /^Plan · 1 step\|/);
-  assert.match(read('js/main.js'), /plan: \{ brief: true, render: \(items\) => renderPlanBrief\(items\), open: \(\) => side\.set\('plan', \{ focus: true \}\) \},/);
+  // the brief is an island component (src/shared/plan.jsx): the count and the titles, no description, no criteria
+  const plan = readFileSync(new URL('../../visualizer/src/shared/plan.jsx', import.meta.url), 'utf8');
+  const brief = plan.slice(plan.indexOf('export function PlanBrief('), plan.indexOf('export function Plan('));
+  assert.match(brief, /`Plan (?:·|\\u00b7) \$\{items\.length\} \$\{unit\}\$\{items\.length === 1 \? '' : 's'\}`/);
+  assert.doesNotMatch(brief, /description|criteria/);
+  assert.match(read('js/main.js'), /plan: \{ brief: true, open: \(\) => side\.set\('plan', \{ focus: true \}\) \},/);
 });
 
 test('run panel: a run that is over says how it ended first; a run that is going has no outcome', async () => {
@@ -214,19 +210,18 @@ test('run panel: a run that is over says how it ended first; a run that is going
   assert.deepEqual(pipelineOutcome({ status: { status: 'suspended' } }, { total: 3, counts: { done: 1 } }), { label: 'Suspended', tone: 'warn', unit: 'Steps', done: '1/3', duration: '' });
   assert.equal(pipelineOutcome({ status: { status: 'running' } }, null), null);
 
-  const html = read('index.html');
-  const rail = html.slice(html.indexOf('<div class="rail-body" id="rail-body">'), html.indexOf('<aside class="side" id="side-panel"'));
-  assert.deepEqual([...rail.matchAll(/<h3 id="rail-([a-z]+)-title">/g)].map((m) => m[1]), ['outcome', 'access', 'agents', 'usage', 'board']);
-  assert.match(rail, /<section class="rail-sec rail-outcome" id="rail-outcome" aria-labelledby="rail-outcome-title" hidden>/);
-  assert.match(rail, /<button type="button" class="msg-more" id="rail-usage-more" aria-controls="rail-usage" aria-expanded="true" hidden>Hide chart<\/button>/);
-  const js = read('js/run-rail.js');
-  assert.match(js, /const open = view\.live \|\| chart\.open;/, 'the diagram of a run that is going is never folded');
-  assert.match(js, /if \(chart\.run !== view\.runId\) chart = \{ run: view\.runId, open: false \};/, 'another run starts folded again');
+  // the rail is an island: outcome, access, agents, usage and board, in that order
+  const view = readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8');
+  const body = view.slice(view.indexOf('function Body('), view.indexOf('export function Rail('));
+  assert.deepEqual([...body.matchAll(/<(Outcome|Access|Agents|Usage) |<Section id="rail-(board)"/g)].map((m) => (m[1] ?? m[2]).toLowerCase()), ['outcome', 'access', 'agents', 'usage', 'board']);
+  assert.match(view, /<Section id="rail-outcome" title="Outcome">/);
+  assert.match(view, /<button type="button" className="msg-more" id="rail-usage-more" aria-controls="rail-usage" aria-expanded=\{open\}/);
+  assert.match(view, /const open = v\.live \|\| \(chart\.run === v\.runId && chart\.open\);/, 'the diagram of a run that is going is never folded; another run starts folded again');
   assert.match(read('styles.css'), /#rail-usage\[data-chart="closed"\] \.usage > :not\(\.usage-figs\) \{ display: none; \}/, 'the totals stay');
 });
 
 test('dates: a time stamp of another day carries its date in the event log, the inboxes and the messages', () => {
-  for (const file of ['js/log.js', 'js/dashboard.js', 'js/chat-panel.js', 'js/pipeline-view.js']) {
+  for (const file of ['js/log.js', 'js/dashboard.js', 'js/chat-panel.js', '../src/pipeline/pipeline-view.jsx']) {
     const js = read(file);
     assert.match(js, /formatWhen\(/, file);
     assert.doesNotMatch(js, /formatClock/, file);

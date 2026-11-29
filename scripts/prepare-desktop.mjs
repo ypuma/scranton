@@ -186,6 +186,10 @@ export async function prepareDesktop() {
   try {
   const host = assertNativeBuild(desktopPlatform());
   if (process.env.SCRANTON_DESKTOP_STUB) throw new Error('Desktop stub builds are not distributable; unset SCRANTON_DESKTOP_STUB.');
+  // The Astryx islands ship as a fresh bundle; their sources and node_modules stay out of the app.
+  try { await fs.access(path.join(root, 'visualizer/node_modules/esbuild')); }
+  catch { throw new Error('The browser UI build tools are missing; run npm run ui:install first.'); }
+  await run(process.execPath, [path.join(root, 'visualizer/build.mjs')], { cwd: root, stdio: 'inherit' });
   for (const input of desktopInputs) {
     try { await fs.access(path.join(root, input)); }
     catch { throw new Error(`Required desktop input is missing: ${input}`); }
@@ -242,11 +246,19 @@ export async function prepareDesktop() {
     env: { SystemRoot: process.env.SystemRoot, PATH: '', HOME: profile, USERPROFILE: profile, SCRANTON_CREDENTIALS_DIR: path.join(profile, 'credentials'), SCRANTON_SANDBOX_HELPER: path.join(tauri, 'binaries', helperFile) }
   });
   const pipeline = await preparePipeline(host);
+  // the packages inside the browser UI bundle (visualizer/build.mjs lists them)
+  const uiDir = path.join(root, 'visualizer/public/app');
+  const ui = [];
+  for (const { name, version, license, files, generated } of (await json(path.join(uiDir, 'licenses.json'))).packages) {
+    const staged = [];
+    for (const file of files) staged.push(await stageLicense(`ui/${file.replace(/^licenses\//, '')}`, await fs.readFile(path.join(uiDir, file))));
+    ui.push({ name, version, license, files: staged, ...(generated && { generated }) });
+  }
   const licenseIndex = 'licenses/index.json';
   await fs.writeFile(path.join(app, licenseIndex), JSON.stringify({
     target: host.target, node: nodeLicense, rust,
     tools: Object.fromEntries(Object.entries(tools).map(([name, { version, licenses }]) => [name, { version, files: licenses }])),
-    pipeline: pipeline ? await pipelineLicenses(app, host, pipeline.pythonVersion, stageLicense) : null,
+    pipeline: pipeline ? await pipelineLicenses(app, host, pipeline.pythonVersion, stageLicense) : null, ui,
   }, null, 2) + '\n');
   await fs.writeFile(path.join(app, 'packaging-manifest.json'), JSON.stringify({
     platform: host.platform, arch: host.arch, target: host.target, pipeline, licenseIndex,

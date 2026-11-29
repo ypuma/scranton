@@ -4,10 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAgentsPanel } from '../../visualizer/public/js/agents-panel.js';
+import { agentsProbe } from './fixtures/agents-probe.js';
 import {
   parseAgents, buildPrompt, missingKeywords, missingNote, roleView, promptUrl, PROMPT_MAX_BYTES, isDirty, probeDelay, PROBE_RETRY_MAX_MS,
 } from '../../visualizer/public/js/agents.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { installButton } from './fixtures/agents-button.js';
 
 const role = (id, name, title, keywords, prompt, extra = {}) => ({
   id, name, title, keywords, tools: ['read', 'grep', 'find', 'ls', 'bash'], gate: ['oscar', 'hank', 'angela'].includes(id),
@@ -56,9 +57,6 @@ test('buildPrompt: trimmed non-empty, at most 32 KiB of UTF-8, read only refused
 
 // the drawer with a fake server; requests lists every call, confirms every confirm the drawer asked
 function harness({ answer = DOC, put = { ok: true }, on = { value: true } } = {}) {
-  const $ = installDom();
-  const close = new FakeEl();
-  $('agents-dialog').querySelectorAll = () => [close];
   const requests = [];
   let doc = structuredClone(answer);
   globalThis.fetch = async (url, opts = {}) => {
@@ -72,13 +70,10 @@ function harness({ answer = DOC, put = { ok: true }, on = { value: true } } = {}
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   };
   const confirms = [];
+  installButton();
   const panel = createAgentsPanel({ getControl: () => ({ gates: { on: on.value } }), confirm: (c) => confirms.push(c) });
+  const { $, row, rows, close, isFocused } = agentsProbe(panel.store);
   const tick = () => new Promise((r) => setTimeout(r, 10));
-  const rows = () => $('agents-list').childNodes;
-  const row = (i) => {
-    const [head, detail, actions] = rows()[i].childNodes;
-    return { name: head.childNodes[0], title: head.childNodes[1], source: head.childNodes[2], about: detail.childNodes[0], keywords: detail.childNodes[1], tools: detail.childNodes[2], edit: actions.childNodes[0] };
-  };
   const ready = async () => {
     panel.render();
     await tick();
@@ -89,12 +84,12 @@ function harness({ answer = DOC, put = { ok: true }, on = { value: true } } = {}
     $('prompt-text').value = text;
     return $('prompt-text').fire('input');
   };
-  return { $, panel, requests, confirms, tick, rows, row, ready, type, close, on };
+  return { $, panel, requests, confirms, tick, rows, row, ready, type, close, on, isFocused };
 }
 
 test('the Agents button shows only with control on and a server that has the agents route', async () => {
   const h = harness();
-  assert.equal(h.$('agents-open').hidden, false, 'nothing known yet');
+  assert.equal(h.$('agents-open').hidden, true, 'hidden while nothing is known, as the page starts it');
   h.panel.render();
   assert.equal(h.$('agents-open').hidden, true, 'until /api/agents answers');
   await h.tick();
@@ -131,9 +126,9 @@ test('list: one row per role with name, title, keyword chips, tools and the prom
     ['Security Auditor', 'Checks security', 'Set by config', 'SECURITY_PASSED SECURITY_ISSUES BLOCKED', 'View prompt'],
     ['QA Tester', 'Tests the result', 'Built-in', 'TEST_PASSED TEST_FAILED BLOCKED', 'Edit prompt'],
   ]);
-  assert.ok(h.row(2).keywords.childNodes.every((c) => c.className === 'kw-chip mono'));
+  assert.equal(h.row(2).keywords.getAttribute('aria-label'), 'Keywords REVIEW_APPROVED, CHANGES_REQUESTED, BLOCKED');
   assert.equal(h.row(2).tools.textContent, 'read · grep · find · ls · bash');
-  assert.equal(globalThis.document.activeElement, h.row(0).edit, 'the first row takes the focus once the list is there');
+  assert.ok(h.isFocused(h.row(0).edit), 'the first row takes the focus once the list is there');
 });
 
 test('edit and save: PUT with the control headers and the text only, then the row reports Custom', async () => {
@@ -144,7 +139,7 @@ test('edit and save: PUT with the control headers and the text only, then the ro
   assert.equal(h.$('prompt-title').textContent, "The Developer's system prompt");
   assert.equal(h.$('prompt-text').value, 'Build. [TASK_COMPLETE] [BLOCKED]');
   assert.equal(h.$('prompt-text').readOnly, false);
-  assert.equal(globalThis.document.activeElement, h.$('prompt-text'));
+  assert.ok(h.isFocused(h.$('prompt-text')));
   assert.equal(h.row(1).edit.getAttribute('aria-expanded'), 'true');
   assert.equal(h.$('prompt-save').disabled, true, 'nothing to save yet');
   assert.equal(h.$('prompt-reset').hidden, true, 'a built-in prompt has nothing to reset');
@@ -162,7 +157,7 @@ test('edit and save: PUT with the control headers and the text only, then the ro
   assert.equal(h.$('prompt-text').value, '', 'the editor lets go of the text');
   assert.equal(h.row(1).source.textContent, 'Custom', 'reloaded from the server');
   assert.equal(h.$('agents-status').textContent, "Saved the Developer's prompt. Runs started from now on use it.");
-  assert.equal(globalThis.document.activeElement, h.row(1).edit);
+  assert.ok(h.isFocused(h.row(1).edit));
 });
 
 test('reset to built-in asks first and only then sends DELETE', async () => {
@@ -179,7 +174,8 @@ test('reset to built-in asks first and only then sends DELETE', async () => {
   const del = h.requests.find((x) => x.method === 'DELETE');
   assert.equal(del.url, '/api/agents/oscar/prompt');
   assert.equal(del.headers['X-Scranton-Client'], '1');
-  assert.equal(r.focus, h.row(2).edit);
+  r.focus.focus();
+  assert.ok(h.isFocused(h.row(2).edit), 'focus goes back to the row');
   assert.equal(h.row(2).source.textContent, 'Built-in');
   assert.equal(h.$('prompt-panel').hidden, true);
 });
@@ -265,7 +261,7 @@ test('a refused save is shown in the editor, which keeps the draft and the focus
   assert.equal(h.$('prompt-error').hidden, false);
   assert.equal(h.$('prompt-error').textContent, "The Code Reviewer's prompt is set by scranton.config.json and cannot be changed here.");
   assert.equal(h.$('prompt-text').getAttribute('aria-invalid'), 'true');
-  assert.equal(globalThis.document.activeElement, h.$('prompt-text'));
+  assert.ok(h.isFocused(h.$('prompt-text')));
   assert.equal(h.$('prompt-text').value, 'New review prompt [REVIEW_APPROVED] [CHANGES_REQUESTED] [BLOCKED]');
 
   const before = h.requests.length;
@@ -311,10 +307,11 @@ test('control turning off closes the drawer and hides the button', async () => {
 // the probe for the button alone, with answers given in order (the last one repeats); fetch counts every ask
 function probe(t, answers) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const $ = installDom();
+  installButton();
   let calls = 0;
   globalThis.fetch = async () => answers[Math.min(calls++, answers.length - 1)]();
   const panel = createAgentsPanel({ getControl: () => ({ gates: { on: true } }), confirm() {} });
+  const { $ } = agentsProbe(panel.store);
   // the mocked setTimeout does not cover setImmediate, so the replies can settle in between
   const flush = async () => {
     for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));

@@ -1,7 +1,7 @@
 // The dashboard runs under a strict CSP (script-src 'self'; style-src 'self') in the browser and the desktop shell.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -49,39 +49,80 @@ test('every element id the scripts look up exists exactly once in index.html', (
   const wanted = new Set();
   for (const text of Object.values(js)) for (const m of text.matchAll(/\$\('([a-z0-9-]+)'\)/g)) wanted.add(m[1]);
   assert.ok(wanted.size > 40, `only ${wanted.size} lookups found - is the scan still reading the modules?`);
-  const missing = [...wanted].filter((id) => !ids.includes(id));
+  // an island draws its elements itself; their ids are in its source (visualizer/src/)
+  const src = path.join(PUBLIC, '..', 'src');
+  const drawn = new Set(readdirSync(src, { recursive: true }).filter((f) => f.endsWith('.jsx'))
+    .flatMap((f) => [...readFileSync(path.join(src, f), 'utf8').matchAll(/\sid="([^"]+)"/g)].map((m) => m[1])));
+  const missing = [...wanted].filter((id) => !ids.includes(id) && !drawn.has(id));
   assert.deepEqual(missing, []);
 });
 
+// One unclosed :is( or [ in a selector makes the browser drop every rule after it, and the page loses its look
+// while each test that reads one rule still passes; pruning a selector list once split one inside its parentheses.
+// A variable that is not defined drops the whole declaration without a word (a border that never shows): every
+// var(--x) an island uses names a token of the theme or of Astryx, or one of the page's own spacing tokens that
+// place a panel in the older column.
+test('every CSS variable the islands use is defined', () => {
+  const src = path.join(PUBLIC, '..', 'src');
+  const defined = new Set();
+  const sheets = [path.join(src, 'themes', 'scranton', 'scranton.css'), path.join(PUBLIC, '..', 'node_modules', '@astryxdesign', 'core', 'dist', 'astryx.css')];
+  if (!sheets.every((f) => existsSync(f))) return;
+  for (const f of sheets) for (const m of readFileSync(f, 'utf8').matchAll(/(--[a-z0-9-]+)\s*:/g)) defined.add(m[1]);
+  const page = new Set(['--gutter', '--s3', '--read']);
+  const bad = [];
+  for (const f of readdirSync(src, { recursive: true }).filter((x) => x.endsWith('.jsx'))) {
+    for (const m of readFileSync(path.join(src, f), 'utf8').matchAll(/var\((--[a-z0-9-]+)/g)) if (!defined.has(m[1]) && !page.has(m[1])) bad.push(`${f}: ${m[1]}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('every selector of styles.css closes its parentheses and brackets', () => {
+  const css = readFileSync(path.join(PUBLIC, 'styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, (c) => ' '.repeat(c.length));
+  const bad = [];
+  for (const m of css.matchAll(/([^{};]+)\{/g)) {
+    const pre = m[1];
+    if (pre.split('(').length !== pre.split(')').length || pre.split('[').length !== pre.split(']').length) bad.push(pre.trim().slice(0, 80));
+  }
+  assert.deepEqual(bad, []);
+  assert.equal(css.split('{').length, css.split('}').length, 'every block closes');
+});
+
 test('the message composer and run form keep their bounds and labels', () => {
-  assert.match(html, /<textarea id="chat-text"[^>]*maxlength="16000"/);
-  assert.match(html, /<label class="chat-to-label" for="chat-to">/);
-  assert.match(html, /<label class="sr-only" for="chat-text">/);
-  assert.match(html, /id="chat-status" role="status" aria-live="polite"/);
-  // the Team run: Scranton's own sandbox is the default, Docker and the trusted host are picked
-  assert.match(html, /<input type="radio" name="sandbox" value="scranton" id="f-sandbox-scranton" checked>/, 'the Scranton sandbox is the default');
-  assert.match(html, /<input type="radio" name="sandbox" value="docker" id="f-sandbox-docker">/, 'Docker is not preselected');
-  assert.match(html, /<input type="radio" name="sandbox" value="host" id="f-sandbox-host">/, 'the trusted host is not preselected');
-  // the Pipeline checks keep their own choice, Scranton's own sandbox first (pipeline-native-sandbox-contract section 7)
-  assert.match(html, /<input type="radio" name="[a-z-]+" value="scranton" id="pf-scranton" checked>/, 'pf-scranton: the Scranton sandbox is the default');
-  assert.match(html, /<input type="radio" name="[a-z-]+" value="docker" id="pf-docker">/, 'pf-docker: Docker is not preselected');
-  assert.match(html, /<input type="radio" name="[a-z-]+" value="host" id="pf-host">/, 'pf-host: the trusted host is not preselected');
-  assert.match(html, /<input id="f-approve-timeout" name="approvalTimeout" class="mono narrow" type="text" inputmode="numeric" maxlength="5" value="600"/);
-  assert.match(html, /<section class="approvals" id="approvals" hidden aria-labelledby="approvals-title">/, 'the approval cards start hidden');
-  // the acknowledgement of the default host is shown, and never given in the page: a chat that already ran on the
-  // host has it ticked by the drawer (trust.js), a new one does not
-  assert.match(html, /<label class="check trust team-only" id="f-trust-row"><input type="checkbox" id="f-trusted" name="trustedHost"><span>/);
-  assert.match(html, /<label class="check trust" id="pf-trust-row"><input type="checkbox" id="pf-trust"><span>I accept that the checks run model-written code on this computer without OS isolation/);
+  // the Messages composer is an island (one view for both steering composers): bounded, labelled, a polite news line
+  const steer = readFileSync(path.join(PUBLIC, '..', 'src', 'chat', 'steer-composer.jsx'), 'utf8');
+  assert.match(steer, /<TextArea id=\{ids\.text\} label="Message" isLabelHidden [^\n]*htmlMaxLength=\{16000\}/);
+  assert.match(steer, /<Selector id=\{ids\.to\} label="To"/);
+  // its news line is drawn by the activity panel island, outside the tab panels
+  assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'activity-panel', 'activity-panel.jsx'), 'utf8'), /<SteerStatus store=\{stores\.chat\.composer\} \/>/);
+  // the New run drawer is an island drawn from its stores: Scranton's own sandbox is the default of both forms (the
+  // Pipeline checks keep their own choice, pipeline-native-sandbox-contract section 7); Docker and the host are picked
+  const form = readFileSync(path.join(PUBLIC, 'js', 'run-form-store.js'), 'utf8');
+  const pipe = readFileSync(path.join(PUBLIC, 'js', 'pipeline-form-store.js'), 'utf8');
+  const view = readFileSync(path.join(PUBLIC, '..', 'src', 'run', 'run-drawer.jsx'), 'utf8');
+  assert.match(form, /parallel: '', sandbox: 'scranton', trusted: false,/, 'the Scranton sandbox is the default');
+  assert.match(pipe, /const pick = sandboxPick \?\? 'scranton';/, 'pf-scranton: the Scranton sandbox is the default');
+  assert.match(form, /approvalTimeout: '600'/);
+  assert.match(view, /<TextInput id="f-approve-timeout" label="Wait up to"[\s\S]*?htmlMaxLength=\{5\}/);
+  // the approval cards are an island that draws nothing while no call waits
+  assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'approvals', 'approvals.jsx'), 'utf8'), /if \(!s\.cards\.length\) return null;/, 'the approval cards start hidden');
+  // the acknowledgement of the host is shown with the host, and never given by the page: a chat that already ran on
+  // the host has it ticked by the drawer (trust.js), a new one does not
+  assert.match(view, /\{s\.trust && \(\n\s+<CheckboxInput id="f-trusted"/);
+  assert.match(view, /<CheckboxInput id="pf-trust" label="I accept that the checks run model-written code on this computer without OS isolation"/);
 });
 
 test('sign-in controls start hidden, keep their bounds and announce progress', () => {
-  assert.match(html, /<button type="button" class="btn" id="accounts-open"[^>]*hidden>/, 'the Accounts button waits for /api/auth');
-  assert.match(html, /<div class="run-actions" id="run-actions" hidden>[\s\S]*id="accounts-open"[\s\S]*<\/div>\s*<\/div>\s*<\/header>/, 'it lives with the run controls');
-  assert.match(html, /id="model-fields" hidden/);
-  assert.match(html, /<input id="login-code-input"[^>]*maxlength="4096"[^>]*autocomplete="off"/);
-  assert.match(html, /id="login-progress" role="status" aria-live="polite"/);
-  assert.match(html, /<dialog class="drawer" id="accounts-dialog" aria-labelledby="accounts-title">/);
-  for (const role of ['michael', 'dwight', 'angela']) assert.match(html, new RegExp(`<label for="f-model-${role}">`));
+  // the Accounts handle is part of the top bar's store; the view bar shows it with the run controls once /api/auth answered
+  const topbar = js['topbar-store.js'];
+  assert.match(topbar, /accounts: \{ shown: false, /, 'the Accounts handle waits for /api/auth');
+  assert.match(js['viewbar.js'], /viewbar\.set\('accounts', \{ shown: t\.actions\.shown && t\.accounts\.shown,/, 'it lives with the run controls');
+  assert.match(js['viewbar-store.js'], /accounts: \{ shown: false,/);
+  assert.match(html, /<section id="run-island" aria-label="New run"><\/section>/, 'the New run drawer, its model fields included, is an island');
+  // the drawer is an island (visualizer/src/accounts/); the island tests check its fields and live regions
+  assert.match(html, /<section id="accounts-island" aria-label="Accounts"><\/section>/);
   // the page shows the sign-in address but never opens or links it
-  assert.doesNotMatch(js['accounts-panel.js'], /window\.open|location\.(href|assign)|\.href\s*=|createElement\('a'\)/);
+  const drawer = readFileSync(path.join(PUBLIC, '..', 'src', 'accounts', 'accounts-drawer.jsx'), 'utf8');
+  for (const [f, text] of [['accounts-panel.js', js['accounts-panel.js']], ['accounts-store.js', js['accounts-store.js']], ['accounts-drawer.jsx', drawer]]) {
+    assert.doesNotMatch(text, /window\.open|location\.(href|assign)|\.href\s*=|createElement\('a'\)|<a\b|<Link\b|href=/, f);
+  }
 });

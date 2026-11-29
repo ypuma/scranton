@@ -39,6 +39,13 @@ hashes. A source checkout generates the same inventory as
 - **Node packages:** the production packages under `app/node_modules/` retain
   the notices supplied in their npm distributions. The package versions are
   pinned by `app/package-lock.json`.
+- **Browser UI bundle:** `app/visualizer/public/app/app.js` and `app.css` are
+  built from `visualizer/src/` and include React, Astryx and their bundled
+  dependencies, pinned by `visualizer/package-lock.json`. The inventory's `ui`
+  list names each package with its license texts in `app/licenses/ui/`.
+  `@astryxdesign/core`, `@astryxdesign/theme-neutral` and `@stylexjs/stylex`
+  declare MIT but publish no license file; their entries are the MIT text with
+  the copyright line of their own sources and say so (`generated`).
 
 ## Pi / @earendil-works/pi-ai 1.5.2
 

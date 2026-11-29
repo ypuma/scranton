@@ -3,6 +3,7 @@
 // and the reads after an undo. The server is a stub that follows the restore-points contract; nothing here starts a
 // run. Also the New project dialog's default folder from GET /api/projects projectsRoot.
 import { test } from 'node:test';
+import { confirmProbe } from './fixtures/confirm.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { installTree } from './fixtures/tree-dom.js';
@@ -11,6 +12,7 @@ import { fakeStorage } from './fixtures/run-drawer.js';
 import { createControlPanel } from '../../visualizer/public/js/control-panel.js';
 import { createRunRail } from '../../visualizer/public/js/run-rail.js';
 import { createUndo } from '../../visualizer/public/js/undo-panel.js';
+import { railProbe } from './fixtures/rail-probe.js';
 import { createSidePanel } from '../../visualizer/public/js/side-panel.js';
 import { createNav, folderHint } from '../../visualizer/public/js/nav.js';
 import { teamRunView } from '../../visualizer/public/js/activity-model.js';
@@ -53,7 +55,8 @@ function railRun({ live = false, runId = 'r1', writes = ['todo.js', 'README.md']
 // engine: the chat's engine in the projects document; state.active: the control document says a run is going
 // ('recovery': the chat needs recovery).
 async function harness({ points = [POINT], engine = null, undo, get, view = railRun() } = {}) {
-  const $ = installTree();
+  const page$ = installTree();
+  let $ = page$;
   globalThis.localStorage = fakeStorage();
   const requests = [];
   const server = {
@@ -87,6 +90,8 @@ async function harness({ points = [POINT], engine = null, undo, get, view = rail
     viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, openChanges() {}, undo: undoPanel,
     folder: () => (engine === 'pipeline' ? null : FOLDER),
   });
+  // the rail and its undo are an island: their ids are answered from their snapshots
+  $ = railProbe({ rail, undo: undoPanel }, page$);
   await undoPanel.setScope({ project: 'core', chat: 'a' });
   rail.render(state.view);
   const draw = (patch = {}) => {
@@ -95,7 +100,7 @@ async function harness({ points = [POINT], engine = null, undo, get, view = rail
   };
   const gets = () => requests.filter((r) => r.method === 'GET' && r.url.endsWith('/restore-points'));
   const posts = () => requests.filter((r) => r.method === 'POST');
-  return { $, server, requests, gets, posts, state, draw, undo: undoPanel, rail, nav, panel };
+  return { confirm: confirmProbe(panel.confirmStore), $, server, requests, gets, posts, state, draw, undo: undoPanel, rail, nav, panel };
 }
 
 const shown = (node) => !node.hidden;
@@ -159,13 +164,16 @@ test('the rail offers Undo these changes under the files line, and takes it away
   assert.equal(shown(h.$('rail-undo')), false, 'the run on screen is live');
   h.draw({ view: railRun() });
   assert.equal(shown(h.$('rail-undo-run')), true);
-  const html = read('index.html');
-  const outcome = html.slice(html.indexOf('id="rail-outcome"'), html.indexOf('id="rail-agents-title"'));
-  assert.match(outcome, /id="rail-outcome-files"[\s\S]*<div class="outcome-undo" id="rail-undo" hidden>/, 'under the outcome, after the files line');
-  assert.match(outcome, /<button type="button" class="btn btn-small" id="rail-undo-run" aria-haspopup="dialog" hidden>Undo these changes<\/button>/);
-  assert.match(outcome, /<ul class="outcome-conflicts" id="rail-undo-conflicts" aria-labelledby="rail-undo-result" hidden><\/ul>\s*<p class="outcome-undo-stuck" id="rail-undo-stuck-text" hidden><\/p>\s*<ul class="outcome-conflicts" id="rail-undo-stuck" aria-labelledby="rail-undo-stuck-text" hidden><\/ul>/);
-  assert.match(outcome, /<button type="button" class="btn btn-small" id="rail-undo-force" aria-haspopup="dialog" hidden>Overwrite the later changes<\/button>/);
-  assert.match(outcome, /<p class="outcome-undo-result" id="rail-undo-result" tabindex="-1" hidden><\/p>/, 'not a live region: the announcer says it once');
+  // the rail is an island: the undo sits in the outcome after the files line, its buttons open the confirm dialog
+  const view = readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8');
+  const outcome = view.slice(view.indexOf('function Outcome('), view.indexOf('function Access('));
+  assert.ok(outcome.indexOf('id="rail-outcome-files"') < outcome.indexOf('<Undo undo={undo} />'), 'under the outcome, after the files line');
+  const undoView = view.slice(view.indexOf('function Undo('), view.indexOf('function Outcome('));
+  assert.match(undoView, /<Button id="rail-undo-run" size="sm" label=\{u\.label\} aria-haspopup="dialog"/);
+  assert.ok(['<Files list={u.changed}', 'id="rail-undo-stuck-text"', '<Files list={u.stuck}', 'id="rail-undo-blocked-text"', '<Files list={u.blocked}', 'id="rail-undo-warnings"', 'id="rail-undo-force"']
+    .map((x) => undoView.indexOf(x)).every((at, i, list) => at > 0 && (i === 0 || at > list[i - 1])), 'what the undo did not put back, then why, then overwriting');
+  assert.match(read('js/undo-panel.js'), /export const FORCE_LABEL|forceLabel: FORCE_LABEL/);
+  assert.match(undoView, /<p className="outcome-undo-result" id="rail-undo-result" tabIndex=\{-1\}>\{u\.result\}<\/p>/, 'not a live region: the announcer says it once');
 });
 
 test('an earlier run with a later open point: a sentence instead of the control, and the later run offers it', async () => {
@@ -176,7 +184,7 @@ test('an earlier run with a later open point: a sentence instead of the control,
   h.draw({ view: railRun({ runId: 'r2' }) });
   assert.deepEqual(undoTexts(h.$), ['Undo these changes']);
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => r.body), [{ runId: 'r2' }], 'never the earlier run');
   // the later run is undone now: the earlier one is next
   h.server.points = [{ ...r2, undoneAt: UNDONE_AT, remaining: 0 }, POINT];
@@ -194,7 +202,7 @@ test('no offer for a pipeline chat, a run without a restore point, or a server t
   const old = await harness({ get: () => ({ status: 404, body: { error: 'Not found' } }) });
   assert.equal(old.gets().length, 1);
   assert.equal(shown(old.$('rail-undo')), false, 'an older server: no restore points, silently');
-  assert.equal(old.$('confirm-dialog').open, false);
+  assert.equal(old.confirm.open, false);
   assert.equal(old.$('control-announcer').textContent, '');
   // the server was replaced by an older one meanwhile: what it listed before is gone, and nothing says so
   const was = await harness();
@@ -230,9 +238,9 @@ test('a partly undone run after a reload: how many files were kept, and the undo
   assert.deepEqual(undoTexts(h.$), ['Partly undone: 1 of 3 files kept as it is.', 'Continue the undo']);
   assert.equal(h.$('rail-outcome-files-text').textContent, `3 files changed in ${FOLDER} · partly undone`);
   await h.$('rail-undo-run').click();
-  assert.equal(h.$('confirm-title').textContent, 'Continue the undo of this run?');
-  assert.equal(h.$('confirm-detail').textContent, `The 1 file of this run that was kept in ${FOLDER} is tried again: what the run replaced or deleted is put back, and what it created is removed. A file that is no longer as the run left it is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
-  await h.$('confirm-ok').click();
+  assert.equal(h.confirm.title, 'Continue the undo of this run?');
+  assert.equal(h.confirm.detail, `The 1 file of this run that was kept in ${FOLDER} is tried again: what the run replaced or deleted is put back, and what it created is removed. A file that is no longer as the run left it is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => r.body), [{ runId: 'r1' }]);
   assert.equal(h.$('rail-outcome-files-text').textContent, `3 files changed in ${FOLDER} · undone`, 'as the server says after the undo');
   const many = await harness({ points: [{ ...POINT, remaining: 2 }] });
@@ -244,29 +252,30 @@ test('the Changes panel of an undone run says so above the diff; the folder text
   const side = createSidePanel({});
   const rv = h.state.view;
   side.render(rv, { key: 'k', content: 'diff --git a/todo.js b/todo.js\n+x\n', known: true }, h.undo.note(rv.runId));
-  assert.equal(shown(h.$('changes-undone')), true);
-  assert.equal(h.$('changes-undone').textContent, `These changes were undone at ${formatWhen(UNDONE_AT)}. The list and the diff below show what the run did, not the folder as it is now.`);
+  // the side panel is an island: what it says above the diff is read from its store
+  const undone = () => side.snapshot().changes.undone;
+  assert.equal(undone(), `These changes were undone at ${formatWhen(UNDONE_AT)}. The list and the diff below show what the run did, not the folder as it is now.`);
   h.server.points = [{ ...POINT, remaining: 2 }];
   await h.undo.refresh();
   side.render(rv, { key: 'k', content: 'diff --git a/todo.js b/todo.js\n+x\n', known: true }, h.undo.note(rv.runId));
-  assert.equal(h.$('changes-undone').textContent, 'These changes were partly undone: 2 of 3 files kept as they are. The list and the diff below show what the run did, not the folder as it is now.');
+  assert.equal(undone(), 'These changes were partly undone: 2 of 3 files kept as they are. The list and the diff below show what the run did, not the folder as it is now.');
   h.server.points = [POINT];
   await h.undo.refresh();
   side.render(rv, null, h.undo.note(rv.runId));
-  assert.equal(shown(h.$('changes-undone')), false, 'a run that is not undone');
+  assert.equal(undone(), '', 'a run that is not undone');
   assert.equal(h.undo.note('r9'), '', 'another run');
 });
 
 test('the confirmation says what happens, names the folder, keeps later edits; Cancel sends nothing', async () => {
   const h = await harness();
   await h.$('rail-undo-run').click();
-  assert.equal(h.$('confirm-dialog').open, true);
-  assert.equal(h.$('confirm-title').textContent, 'Undo the changes of this run?');
-  assert.equal(h.$('confirm-detail').textContent, `The files this run replaced or deleted in ${FOLDER} are put back, and the files it created are removed. The restore point holds 3 files. A file that was changed after the run is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
-  assert.equal(h.$('confirm-ok').textContent, 'Undo changes');
-  assert.equal(globalThis.document.activeElement, h.$('confirm-cancel'), 'focus on Cancel, as for Stop and Skip');
-  await h.$('confirm-cancel').click();
-  assert.equal(h.$('confirm-dialog').open, false);
+  assert.equal(h.confirm.open, true);
+  assert.equal(h.confirm.title, 'Undo the changes of this run?');
+  assert.equal(h.confirm.detail, `The files this run replaced or deleted in ${FOLDER} are put back, and the files it created are removed. The restore point holds 3 files. A file that was changed after the run is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
+  assert.equal(h.confirm.ok, 'Undo changes');
+  // Cancel has focus first, as for Stop and Skip: confirm-dialog.test.js
+  await h.confirm.cancel();
+  assert.equal(h.confirm.open, false);
   assert.equal(h.posts().length, 0);
 });
 
@@ -274,9 +283,9 @@ test('undo: POST { runId } with the control headers, the result stated once and 
   const h = await harness();
   await h.$('rail-undo-run').click();
   const before = h.gets().length;
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => [r.url, r.body, r.headers]), [['/api/projects/core/chats/a/undo', { runId: 'r1' }, CONTROL_HEADERS]]);
-  assert.equal(h.$('confirm-dialog').open, false);
+  assert.equal(h.confirm.open, false);
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 2 files put back, 1 removed.');
   assert.equal(h.$('control-announcer').textContent, 'Undone: 2 files put back, 1 removed.');
   assert.equal(shown(h.$('rail-undo-conflicts')), false);
@@ -298,7 +307,7 @@ test('undo: POST { runId } with the control headers, the result stated once and 
 test('an answer that cannot be read claims nothing about the folder and the outcome follows the server', async () => {
   const h = await harness({ undo: () => ({ status: 200, body: { odd: true } }) });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('rail-undo-result').textContent, 'The undo was sent, but its answer could not be read. Check the folder to see which files changed.');
   assert.equal(h.$('rail-outcome-files-text').textContent, `3 files changed in ${FOLDER}`, 'the server still lists the point as open: nothing is assumed');
 });
@@ -307,8 +316,8 @@ test('a double click on the confirmation sends one POST', async () => {
   const answers = [];
   const h = await harness({ undo: () => new Promise((r) => { answers.push(r); }) });
   await h.$('rail-undo-run').click();
-  const first = h.$('confirm-ok').click();
-  const second = h.$('confirm-ok').click();
+  const first = h.confirm.accept();
+  const second = h.confirm.accept();
   await tick();
   for (const answer of answers) answer({ status: 200, body: DONE });
   await Promise.all([first, second]);
@@ -324,7 +333,7 @@ test('a chat switch while the POST is in flight: the late answer paints nothing 
   });
   assert.deepEqual(undoTexts(h.$), ['Undo these changes']);
   await h.$('rail-undo-run').click();
-  const sent = h.$('confirm-ok').click();
+  const sent = h.confirm.accept();
   await tick();
   await h.undo.setScope({ project: 'core', chat: 'b' });
   h.draw({ view: railRun({ runId: 'r9' }) });
@@ -348,7 +357,7 @@ test('conflicts: each by path with its reason, and a separate confirmed control 
     },
   });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   const text = 'Undone: 1 file put back, 0 removed. 2 files were changed after the run and kept as they are:';
   assert.equal(h.$('rail-undo-result').textContent, text);
   assert.deepEqual(h.$('rail-undo-conflicts').children.map((li) => li.textContent), ['todo.js changed after the run', 'notes.md deleted after the run']);
@@ -362,11 +371,11 @@ test('conflicts: each by path with its reason, and a separate confirmed control 
   h.draw({ active: false });
 
   await h.$('rail-undo-force').click();
-  assert.equal(h.$('confirm-title').textContent, 'Overwrite the later changes?');
-  assert.equal(h.$('confirm-detail').textContent, `The 2 files listed as changed were changed after the run in ${FOLDER}. Those changes may be your own edits or the work of a later run in another chat of this project. Undoing the files anyway puts them back or removes them as the run found them, and those changes are lost. Git history and the chat stay as they are.`);
-  assert.equal(h.$('confirm-ok').textContent, 'Overwrite changes');
+  assert.equal(h.confirm.title, 'Overwrite the later changes?');
+  assert.equal(h.confirm.detail, `The 2 files listed as changed were changed after the run in ${FOLDER}. Those changes may be your own edits or the work of a later run in another chat of this project. Undoing the files anyway puts them back or removes them as the run found them, and those changes are lost. Git history and the chat stay as they are.`);
+  assert.equal(h.confirm.ok, 'Overwrite changes');
   assert.equal(h.posts().length, 1, 'nothing is sent before the second confirmation');
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => r.body), [{ runId: 'r1' }, { runId: 'r1', force: true }]);
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 2 files put back, 0 removed.');
   assert.equal(shown(h.$('rail-undo-force')), false);
@@ -377,7 +386,7 @@ test('conflict codes: force only for changed files; files without a usable backu
   const mixed = { runId: 'r1', restored: [], removed: ['a.js'], conflicts: [{ path: 'todo.js', reason: 'changed after the run', code: 'changed' }, { path: 'big.bin', reason: 'Pre-image exceeds 1048576 bytes', code: 'unrestorable' }] };
   const h = await harness({ undo: () => ({ status: 200, body: mixed }) });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 0 files put back, 1 removed. 1 file was changed after the run and kept as it is:');
   assert.deepEqual(h.$('rail-undo-conflicts').children.map((li) => li.textContent), ['todo.js changed after the run']);
   assert.equal(h.$('rail-undo-stuck-text').textContent, '1 file could not be undone and was kept as it is:');
@@ -385,12 +394,12 @@ test('conflict codes: force only for changed files; files without a usable backu
   assert.equal(h.$('control-announcer').textContent, 'Undone: 0 files put back, 1 removed. 1 file was changed after the run and kept as it is: todo.js - changed after the run. 1 file could not be undone and was kept as it is: big.bin - Pre-image exceeds 1048576 bytes.');
   assert.equal(shown(h.$('rail-undo-force')), true);
   await h.$('rail-undo-force').click();
-  assert.match(h.$('confirm-detail').textContent, /^The file listed as changed was changed after the run in C:\\ws\\todo\. Those changes may be your own edits or the work of a later run/);
+  assert.match(h.confirm.detail, /^The file listed as changed was changed after the run in C:\\ws\\todo\. Those changes may be your own edits or the work of a later run/);
 
   const stuck = { runId: 'r1', restored: ['README.md'], removed: [], conflicts: [{ path: 'big.bin', reason: 'no backup', code: 'unrestorable' }, { path: 'huge.bin', reason: 'no backup', code: 'unrestorable' }] };
   const s = await harness({ undo: () => ({ status: 200, body: stuck }) });
   await s.$('rail-undo-run').click();
-  await s.$('confirm-ok').click();
+  await s.confirm.accept();
   assert.equal(s.$('rail-undo-result').textContent, 'Undone: 1 file put back, 0 removed.');
   assert.equal(shown(s.$('rail-undo-conflicts')), false);
   assert.equal(s.$('rail-undo-stuck-text').textContent, '2 files could not be undone and were kept as they are:');
@@ -413,7 +422,7 @@ test('blocked files only: listed apart with the server\'s reason, no force, and 
     },
   });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 2 files put back, 0 removed.');
   assert.equal(shown(h.$('rail-undo-conflicts')), false, 'not listed as changed');
   assert.equal(h.$('rail-undo-blocked-text').textContent, '1 file could not be restored right now. Undo again later to retry it:');
@@ -421,34 +430,35 @@ test('blocked files only: listed apart with the server\'s reason, no force, and 
   assert.equal(shown(h.$('rail-undo-force')), false, 'force cannot help');
   assert.deepEqual(undoTexts(h.$), ['Continue the undo', 'Undone: 2 files put back, 0 removed.', '1 file could not be restored right now. Undo again later to retry it:'], 'the result keeps the way to retry');
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => r.body), [{ runId: 'r1' }, { runId: 'r1' }], 'tried again without force');
   assert.equal(shown(h.$('rail-undo-blocked')), false);
 
   // nothing undone yet: the state stays offer, and the control with it
   const all = await harness({ undo: () => ({ status: 200, body: { runId: 'r1', restored: [], removed: [], conflicts: [{ path: 'a.js', reason: EBUSY, code: 'blocked' }, { path: 'b.js', reason: EBUSY, code: 'blocked' }] } }) });
   await all.$('rail-undo-run').click();
-  await all.$('confirm-ok').click();
+  await all.confirm.accept();
   assert.equal(all.$('rail-undo-blocked-text').textContent, '2 files could not be restored right now. Undo again later to retry them:');
   assert.equal(shown(all.$('rail-undo-force')), false);
   assert.equal(shown(all.$('rail-undo-run')), true);
   assert.equal(all.$('rail-undo-run').textContent, 'Undo these changes');
-  const html = read('index.html');
-  assert.match(html, /id="rail-undo-stuck" aria-labelledby="rail-undo-stuck-text" hidden><\/ul>\s*<p class="outcome-undo-stuck" id="rail-undo-blocked-text" hidden><\/p>\s*<ul class="outcome-conflicts" id="rail-undo-blocked" aria-labelledby="rail-undo-blocked-text" hidden><\/ul>/);
+  const undoView = readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8');
+  assert.ok(undoView.indexOf('<Files list={u.stuck}') < undoView.indexOf('id="rail-undo-blocked-text"') && undoView.indexOf('id="rail-undo-blocked-text"') < undoView.indexOf('<Files list={u.blocked}'),
+    'the blocked files after the stuck ones, each list after what it is about');
 });
 
 test('changed and blocked files: force for the changed ones only, both groups listed', async () => {
   const mixed = { runId: 'r1', restored: ['README.md'], removed: [], conflicts: [{ path: 'todo.js', reason: 'changed after the run', code: 'changed' }, { path: 'notes.md', reason: EBUSY, code: 'blocked' }] };
   const h = await harness({ undo: () => { h.server.points = [{ ...POINT, remaining: 2 }]; return { status: 200, body: mixed }; } });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 1 file put back, 0 removed. 1 file was changed after the run and kept as it is:');
   assert.deepEqual(items(h.$('rail-undo-conflicts')), ['todo.js changed after the run']);
   assert.deepEqual(items(h.$('rail-undo-blocked')), [`notes.md ${EBUSY}`]);
   assert.equal(shown(h.$('rail-undo-force')), true);
   assert.equal(shown(h.$('rail-undo-run')), true, 'retrying the blocked file needs no force');
   await h.$('rail-undo-force').click();
-  assert.match(h.$('confirm-detail').textContent, /^The file listed as changed was changed after the run/);
+  assert.match(h.confirm.detail, /^The file listed as changed was changed after the run/);
 });
 
 test('an unknown conflict code is listed with its reason and offers no force; a missing code is still changed', async () => {
@@ -457,7 +467,7 @@ test('an unknown conflict code is listed with its reason and offers no force; a 
   assert.equal(parseUndo({ restored: [], removed: [], conflicts: [{ path: 'z', code: null }] }).conflicts[0].code, 'changed');
   const h = await harness({ undo: () => ({ status: 200, body: odd }) });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('rail-undo-result').textContent, 'Undone: 0 files put back, 1 removed.');
   assert.deepEqual(h.$('rail-undo-blocked').children.map((li) => [li.textContent, li.children.map((c) => c.children.length)]),
     [['x.db Locked by the <b>server</b>', [0, 0]], ['y.db could not be written right now', [0, 0]]], 'text, never markup');
@@ -472,7 +482,7 @@ test('the announcement says how many files could not be restored right now', asy
   ] };
   const h = await harness({ undo: () => ({ status: 200, body: all }) });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   assert.equal(h.$('control-announcer').textContent, 'Undone: 1 file put back, 0 removed. 1 file was changed after the run and kept as it is: todo.js - changed after the run.'
     + ' 1 file could not be undone and was kept as it is: big.bin - no backup.'
     + ` 2 files could not be restored right now. Undo again later to retry them: notes.md - ${EBUSY}; lib.dll - ${EBUSY}.`);
@@ -489,17 +499,17 @@ test('errors: every 409 in the server\'s own sentence, 404 and no answer as the 
   const h = await harness({ undo: () => answers.shift() });
   await h.$('rail-undo-run').click();
   for (const sentence of sentences) {
-    await h.$('confirm-ok').click();
-    assert.equal(h.$('confirm-dialog').open, true, 'the existing error path: the dialog stays and says why');
-    assert.equal(h.$('confirm-error').textContent, sentence);
-    assert.equal(shown(h.$('confirm-error')), true);
+    await h.confirm.accept();
+    assert.equal(h.confirm.open, true, 'the existing error path: the dialog stays and says why');
+    assert.equal(h.confirm.error, sentence);
+    assert.notEqual(h.confirm.error, '');
   }
-  await h.$('confirm-ok').click();
-  assert.equal(h.$('confirm-error').textContent, ACTIVE_TEXT, 'a 409 without a sentence');
-  await h.$('confirm-ok').click();
-  assert.equal(h.$('confirm-error').textContent, 'No restore point for run r1');
-  await h.$('confirm-ok').click();
-  assert.equal(h.$('confirm-error').textContent, 'The server did not answer. Is it still running?');
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, ACTIVE_TEXT, 'a 409 without a sentence');
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, 'No restore point for run r1');
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, 'The server did not answer. Is it still running?');
   assert.equal(shown(h.$('rail-undo-result')), false, 'nothing claims an undo happened');
   assert.equal(h.state.undone, 0);
   assert.equal(undoError(409, null), ACTIVE_TEXT);
@@ -511,11 +521,11 @@ test('the page knows the chat needs recovery: the dialog says that, not that a r
   const h = await harness();
   await h.$('rail-undo-run').click();
   h.state.active = 'recovery';
-  await h.$('confirm-ok').click();
-  assert.equal(h.$('confirm-error').textContent, 'This chat needs recovery first: an earlier run still holds it. Recover it, then undo.');
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, 'This chat needs recovery first: an earlier run still holds it. Recover it, then undo.');
   h.state.active = true;
-  await h.$('confirm-ok').click();
-  assert.equal(h.$('confirm-error').textContent, ACTIVE_TEXT);
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, ACTIVE_TEXT);
   assert.equal(h.posts().length, 0);
 });
 
@@ -536,19 +546,19 @@ async function newProjectDialog(projects) {
   const nav = createNav({ getScope: () => null, navigate() {}, openRun() {}, announce() {} });
   await nav.refresh();
   nav.newProject();
-  return $;
+  // the hint as the island shows it (form-dialog-store.js)
+  return () => nav.dialog.snapshot().hint;
 }
 
 test('New project: the hint names the server\'s projectsRoot, and keeps today\'s words without it', async () => {
   const base = { mode: 'registry', maxConcurrentRuns: 4, running: 0, projects: [] };
   const root = 'C:\\Users\\me\\Documents\\Scranton\\projects';
   const withRoot = await newProjectDialog({ ...base, projectsRoot: root });
-  assert.equal(withRoot('p-folder-hint').textContent, `Absolute path of the folder the agents work in. Leave it empty to create a new folder for the project in ${root}.`);
+  assert.equal(withRoot(), `Absolute path of the folder the agents work in. Leave it empty to create a new folder for the project in ${root}.`);
   const without = await newProjectDialog(base);
   const today = 'Absolute path of the folder the agents work in. Leave it empty to create a new folder for the project under Documents/Scranton/projects in your user folder.';
-  assert.equal(without('p-folder-hint').textContent, today);
+  assert.equal(without(), today);
   assert.equal(folderHint(null), today);
-  assert.ok(read('index.html').includes(`<span class="hint" id="p-folder-hint">${today}</span>`), 'the page says the same before the first answer');
   // a relative or odd value is no folder to name
   for (const odd of ['projects', 7, '']) assert.equal(parseProjects({ ...base, projectsRoot: odd }).projectsRoot, null);
   assert.equal(parseProjects({ ...base, projectsRoot: root }).projectsRoot, root);
@@ -562,7 +572,7 @@ test('a result belongs to its run and to the points read after it: another run, 
   const conflicted = async () => {
     const h = await harness({ undo: () => { h.server.points = [kept]; return { status: 200, body: CONFLICTED }; } });
     await h.$('rail-undo-run').click();
-    await h.$('confirm-ok').click();
+    await h.confirm.accept();
     assert.equal(shown(h.$('rail-undo-force')), true, 'the conflicts of the answer just read');
     return h;
   };
@@ -573,7 +583,7 @@ test('a result belongs to its run and to the points read after it: another run, 
   picked.draw({ view: railRun({ runId: 'r1' }) });
   assert.deepEqual(undoTexts(picked.$), partly);
   await picked.$('rail-undo-force').click();
-  assert.equal(picked.$('confirm-dialog').open, false, 'a hidden control asks nothing');
+  assert.equal(picked.confirm.open, false, 'a hidden control asks nothing');
   assert.equal(picked.posts().length, 1);
   // run 2 changed the same files in this chat; run 1 is replayed in the picker
   const later = await conflicted();
@@ -625,7 +635,7 @@ test('the undo in flight says so; two minutes without an answer abandon it once,
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const flush = () => new Promise((r) => setImmediate(r));
   await h.$('rail-undo-run').click();
-  const sent = h.$('confirm-ok').click();
+  const sent = h.confirm.accept();
   await flush();
   assert.equal(h.$('rail-undo-result').textContent, 'Undoing...');
   assert.equal(shown(h.$('rail-undo-result')), true);
@@ -638,13 +648,13 @@ test('the undo in flight says so; two minutes without an answer abandon it once,
   await sent;
   const unknown = 'The undo did not answer within 2 minutes, so its result is unknown. Check the folder and reload the page before you try again.';
   assert.equal(signal.aborted, true, 'the request is abandoned');
-  assert.equal(h.$('confirm-error').textContent, unknown);
+  assert.equal(h.confirm.error, unknown);
   assert.equal(h.$('rail-undo-result').textContent, unknown);
   assert.equal(h.$('control-announcer').textContent, unknown);
   assert.equal(shown(h.$('rail-undo-run')), false, 'not offered again before a reload');
-  h.$('confirm-ok').click();
+  h.confirm.accept();
   await flush();
-  assert.equal(h.$('confirm-error').textContent, unknown, 'not from the dialog either, before the points are read again');
+  assert.equal(h.confirm.error, unknown, 'not from the dialog either, before the points are read again');
   t.mock.timers.tick(600_000);
   await flush();
   assert.equal(h.posts().length, 1, 'never a second POST');
@@ -664,17 +674,17 @@ test('the unknown result of an abandoned undo stays with its run when another ru
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const flush = () => new Promise((r) => setImmediate(r));
   await h.$('rail-undo-run').click();
-  const sent = h.$('confirm-ok').click();
+  const sent = h.confirm.accept();
   await flush();
   t.mock.timers.tick(120_000);
   await sent;
-  await h.$('confirm-cancel').click();
+  await h.confirm.cancel();
   const unknown = 'The undo did not answer within 2 minutes, so its result is unknown. Check the folder and reload the page before you try again.';
   h.draw({ view: railRun({ runId: 'r0' }) });
   h.draw({ view: railRun({ runId: 'r1' }) });
   assert.deepEqual(undoTexts(h.$), [unknown], 'the run on screen again: still unknown, no control');
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   await flush();
   assert.equal(h.posts().length, 1, 'never a second POST');
   t.mock.timers.reset();
@@ -688,33 +698,33 @@ test('the force dialog checks again on OK: a reading while it was open that take
   const asked = async () => {
     const h = await harness({ undo: () => { h.server.points = [kept]; return { status: 200, body: CONFLICTED }; } });
     await h.$('rail-undo-run').click();
-    await h.$('confirm-ok').click();
+    await h.confirm.accept();
     await h.$('rail-undo-force').click();
-    assert.equal(h.$('confirm-title').textContent, 'Overwrite the later changes?');
+    assert.equal(h.confirm.title, 'Overwrite the later changes?');
     return h;
   };
   // a later run finished meanwhile: undo works backwards
   const later = await asked();
   later.server.points = [r2, kept];
   await later.undo.refresh();
-  await later.$('confirm-ok').click();
+  await later.confirm.accept();
   assert.deepEqual(later.posts().map((r) => r.body), [{ runId: 'r1' }], 'no force: true');
-  assert.equal(later.$('confirm-dialog').open, false);
+  assert.equal(later.confirm.open, false);
   assert.deepEqual(undoTexts(later.$), [OLDER]);
   // undone meanwhile
   const undone = await asked();
   undone.server.points = [{ ...kept, undoneAt: UNDONE_AT, remaining: 0 }];
   await undone.undo.refresh();
-  await undone.$('confirm-ok').click();
+  await undone.confirm.accept();
   assert.equal(undone.posts().length, 1);
-  assert.equal(undone.$('confirm-dialog').open, false);
+  assert.equal(undone.confirm.open, false);
   assert.deepEqual(undoTexts(undone.$), [`These changes were undone at ${formatWhen(UNDONE_AT)}.`]);
   // the same points read again: the result with the changed files is gone
   const reread = await asked();
   await reread.undo.refresh();
-  await reread.$('confirm-ok').click();
+  await reread.confirm.accept();
   assert.equal(reread.posts().length, 1);
-  assert.equal(reread.$('confirm-dialog').open, false);
+  assert.equal(reread.confirm.open, false);
   assert.deepEqual(undoTexts(reread.$), ['Partly undone: 2 of 3 files kept as they are.', 'Continue the undo']);
 });
 
@@ -722,16 +732,16 @@ test('the confirmation checks again on OK: another run on screen, or a point tha
   const moved = await harness();
   await moved.$('rail-undo-run').click();
   moved.draw({ view: railRun({ runId: 'r0' }) });
-  await moved.$('confirm-ok').click();
+  await moved.confirm.accept();
   assert.equal(moved.posts().length, 0, 'not the run the dialog was opened for');
-  assert.equal(moved.$('confirm-dialog').open, false);
+  assert.equal(moved.confirm.open, false);
   const older = await harness();
   await older.$('rail-undo-run').click();
   older.server.points = [{ ...POINT, runId: 'r2', createdAt: '2026-11-21T11:00:00.000Z' }, POINT];
   await older.undo.refresh();
-  await older.$('confirm-ok').click();
+  await older.confirm.accept();
   assert.equal(older.posts().length, 0);
-  assert.equal(older.$('confirm-dialog').open, false);
+  assert.equal(older.confirm.open, false);
   assert.deepEqual(undoTexts(older.$), [OLDER]);
 });
 
@@ -739,7 +749,7 @@ test('warnings of an undo are listed after its result as text; the newer 409 sen
   const warned = { ...DONE, warnings: ['Could not remove the directory src/<b>old</b>: it is not empty.', 7, '', 'Could not remove the directory lib: in use.'] };
   const h = await harness({ undo: () => ({ status: 200, body: warned }) });
   await h.$('rail-undo-run').click();
-  await h.$('confirm-ok').click();
+  await h.confirm.accept();
   const list = h.$('rail-undo-warnings');
   assert.equal(shown(list), true);
   assert.deepEqual(list.children.map((li) => [li.textContent, li.children.length]), [
@@ -748,7 +758,7 @@ test('warnings of an undo are listed after its result as text; the newer 409 sen
   assert.equal(h.$('control-announcer').textContent, 'Undone: 2 files put back, 1 removed. Could not remove the directory src/<b>old</b>: it is not empty. Could not remove the directory lib: in use.');
   const plain = await harness();
   await plain.$('rail-undo-run').click();
-  await plain.$('confirm-ok').click();
+  await plain.confirm.accept();
   assert.equal(shown(plain.$('rail-undo-warnings')), false, 'no warnings, no list');
 
   const ids = Array.from({ length: 10 }, (_, i) => `run-20261121-1${i}0000-a${i}b2`);
@@ -760,8 +770,8 @@ test('warnings of an undo are listed after its result as text; the newer 409 sen
   const e = await harness({ undo: () => answers.shift() });
   await e.$('rail-undo-run').click();
   for (const sentence of sentences) {
-    await e.$('confirm-ok').click();
-    assert.equal(e.$('confirm-error').textContent, sentence);
+    await e.confirm.accept();
+    assert.equal(e.confirm.error, sentence);
   }
 });
 
@@ -771,7 +781,8 @@ const AS_DONE = 'The list and the diff below show what the run did, not the fold
 const changesText = (h) => {
   const side = createSidePanel({});
   side.render(h.state.view, null, h.undo.note('r1'));
-  return shown(h.$('changes-undone')) ? h.$('changes-undone').textContent : '';
+  // the side panel is an island: what it says above the diff is read from its store
+  return side.snapshot().changes.undone;
 };
 
 test('a counting server: files without a backup before any undo are no partial undo; the confirmation says how many stay', async () => {
@@ -780,13 +791,13 @@ test('a counting server: files without a backup before any undo are no partial u
   assert.equal(h.$('rail-outcome-files-text').textContent, `3 files changed in ${FOLDER}`);
   assert.equal(changesText(h), '');
   await h.$('rail-undo-run').click();
-  assert.equal(h.$('confirm-title').textContent, 'Undo the changes of this run?');
-  assert.equal(h.$('confirm-detail').textContent, `The files this run replaced or deleted in ${FOLDER} are put back, and the files it created are removed. The restore point holds 3 files. 1 file cannot be put back because no backup exists for it; it stays as the run left it. A file that was changed after the run is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
-  await h.$('confirm-ok').click();
+  assert.equal(h.confirm.title, 'Undo the changes of this run?');
+  assert.equal(h.confirm.detail, `The files this run replaced or deleted in ${FOLDER} are put back, and the files it created are removed. The restore point holds 3 files. 1 file cannot be put back because no backup exists for it; it stays as the run left it. A file that was changed after the run is kept as it is and listed afterwards. Git history and the chat stay as they are.`);
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((r) => r.body), [{ runId: 'r1' }]);
   const two = await harness({ points: [{ ...COUNTED, remaining: 1, unrestorable: 2 }] });
   await two.$('rail-undo-run').click();
-  assert.match(two.$('confirm-detail').textContent, / 2 files cannot be put back because no backup exists for them; they stay as the run left them\. /);
+  assert.match(two.confirm.detail, / 2 files cannot be put back because no backup exists for them; they stay as the run left them\. /);
 });
 
 test('a counting server: a run whose files all have no backup cannot be undone, and nothing calls it undone', async () => {

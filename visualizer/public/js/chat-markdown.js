@@ -1,7 +1,7 @@
 // The Markdown subset of the Chat view (.enma/chat-view-contract.md sections 7 and 13.9): paragraphs, three
 // heading levels, lists, fenced and inline code, bold and a rule. Everything else stays the text it is: links,
-// images, tables and raw HTML are never turned into elements. The tokenizer is pure; the builder only calls
-// createElement and createTextNode on the document it is given and never parses HTML.
+// images, tables and raw HTML are never turned into elements. The tokenizer is pure; the islands draw its blocks
+// (visualizer/src/shared/text.jsx Blocks) as React elements and text, never as HTML.
 
 const FENCE = /^ {0,3}(`{3,})([^`]*)$/;
 const RULE = /^ {0,3}-{3,}\s*$/;
@@ -154,49 +154,4 @@ export function parseMarkdown(text) {
     blocks.push({ type: 'p', spans: parseInline(para.join('\n')) });
   }
   return blocks;
-}
-
-function inline(spans, doc) {
-  return spans.map((s) => {
-    if (s.type === 'text') return doc.createTextNode(s.text);
-    const e = doc.createElement(s.type === 'code' ? 'code' : 'strong');
-    if (s.type === 'code') e.textContent = s.text;
-    else e.append(...inline(s.spans, doc));
-    return e;
-  });
-}
-
-function list(block, doc) {
-  const e = doc.createElement(block.type);
-  if (block.type === 'ol' && block.start !== 1) e.start = block.start;
-  for (const it of block.items) {
-    const li = doc.createElement('li');
-    li.append(...inline(it.spans, doc), ...it.lists.map((l) => list(l, doc)));
-    e.append(li);
-  }
-  return e;
-}
-
-// blocks of parseMarkdown -> elements
-export function buildMarkdown(blocks, doc = globalThis.document) {
-  return blocks.map((b) => {
-    if (b.type === 'ul' || b.type === 'ol') return list(b, doc);
-    if (b.type === 'rule') return doc.createElement('hr');
-    if (b.type === 'code') {
-      const pre = doc.createElement('pre');
-      const code = doc.createElement('code');
-      code.textContent = b.text;
-      if (b.lang) pre.dataset.lang = b.lang;
-      pre.append(code);
-      return pre;
-    }
-    // the page's own headings are h1 and h2, so a message starts at h3
-    const e = doc.createElement(b.type === 'h' ? `h${b.level + 2}` : 'p');
-    e.append(...inline(b.spans, doc));
-    return e;
-  });
-}
-
-export function renderMarkdown(text, doc = globalThis.document) {
-  return buildMarkdown(parseMarkdown(text), doc);
 }

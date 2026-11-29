@@ -498,7 +498,7 @@ test('folderName names the project folder for the Apply button', () => {
 test('no pipeline module writes markup: every text goes through textContent', () => {
   const dir = fileURLToPath(new URL('../../visualizer/public/js/', import.meta.url));
   const files = readdirSync(dir).filter((f) => f.startsWith('pipeline-'));
-  assert.deepEqual(files.sort(), ['pipeline-form.js', 'pipeline-model.js', 'pipeline-view.js']);
+  assert.deepEqual(files.sort(), ['pipeline-form-store.js', 'pipeline-model.js', 'pipeline-view.js']);
   for (const f of files) {
     const src = readFileSync(dir + f, 'utf8');
     assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser|createContextualFragment/, f);

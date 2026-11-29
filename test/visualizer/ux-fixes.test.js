@@ -55,7 +55,7 @@ test('status: a lane that is over says how it ended, and a role the run never ca
   assert.equal(settledStatus(going, going.instances['dwight-m1']), 'thinking');
 
   assert.match(read('js/dashboard.js'), /live: 'Connected'/, 'the connection is not called Live beside a run that ended');
-  assert.match(read('js/run-rail.js'), /say\(e\.agentsTitle, view\.live \? 'Agents now' : 'Agents'\);/);
+  assert.match(read('js/run-rail.js'), /agentsTitle: view\?\.live \? 'Agents now' : 'Agents'/);
   const css = read('styles.css');
   assert.match(css, /\.agent\[data-status="failed"\] \.status \{ color: var\(--bad\); font-weight: 600; \}/);
   assert.match(css, /\.act\[data-status="stopped"\] :is\(\.act-glyph, \.act-status\) \{ color: var\(--warn\); \}/);
@@ -94,8 +94,10 @@ test('event log: plain words for the types, and Key events leaves the status tic
     if (e.type === 'agent_status') assert.equal(cats[i], e.tone === 'muted' ? 'ticks' : e.category, 'an error or a block is no tick');
     else assert.equal(cats[i], e.category);
   }
-  const html = read('index.html');
-  assert.match(html, /<button type="button" class="seg" data-filter="main" aria-pressed="true"[^>]*>Key events<\/button>\s*<button type="button" class="seg" data-filter="all" aria-pressed="false">All <span class="seg-count" data-count="all">0<\/span><\/button>/);
+  // the event log is an island: Key events first and chosen, then All with its count
+  const view = readFileSync(new URL('../../visualizer/src/log/event-log.jsx', import.meta.url), 'utf8');
+  assert.match(view, /\{ id: 'main', label: 'Key events', title: '[^']+' \},\s*\{ id: 'all', label: 'All', count: 'all' \}/);
+  assert.match(view, /const \[filter, setFilter\] = useState\('main'\);/);
   assert.match(read('styles.css'), /\.log\[data-filter="main"\] tbody tr\[data-cat="ticks"\],/);
-  assert.match(read('js/log.js'), /f === 'main' \? tr\.dataset\.cat !== 'ticks' : tr\.dataset\.cat === f/, 'the keyboard skips what the filter hides');
+  assert.match(view, /filter === 'all' \|\| \(filter === 'main' \? row\.cat !== 'ticks' : row\.cat === filter\)/, 'the keyboard skips what the filter hides');
 });

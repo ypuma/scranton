@@ -1,9 +1,13 @@
 // A request made for one chat must never land in the chat that replaced it on screen while the request waited
 // (review finding: a follow-up awaited /api/models and then posted to the next chat's /runs).
 import { test } from 'node:test';
+import { confirmProbe } from './fixtures/confirm.js';
 import assert from 'node:assert/strict';
 import { createControlPanel } from '../../visualizer/public/js/control-panel.js';
-import { createModelPicker } from '../../visualizer/public/js/accounts-panel.js';
+import { createModelPickerStore } from '../../visualizer/public/js/model-picker-store.js';
+import { runProbe } from './fixtures/run-probe.js';
+import { panelsProbe } from './fixtures/panels-probe.js';
+import { topbarProbe } from './fixtures/topbar-probe.js';
 import { createState } from '../../visualizer/public/js/state.js';
 import { installDom } from './fixtures/fake-dom.js';
 
@@ -16,7 +20,7 @@ const CONTROL = (chat, alive) => ({
 // Two chats, a and b, of one project; posts lists every POST the panel sent.
 // realModels: the drawer's real model picker, whose GET /api/models waits until releaseModels().
 function harness({ alive = false, realModels = false } = {}) {
-  const $ = installDom();
+  const page$ = installDom();
   const posts = [];
   const scope = { chat: 'a' };
   let release;
@@ -32,13 +36,14 @@ function harness({ alive = false, realModels = false } = {}) {
     return { ok: true, status: opts.method === 'POST' ? 202 : 200, json: async () => body };
   };
   const models = realModels
-    ? createModelPicker({ openAccounts() {}, canOpenAccounts: () => false })
+    ? createModelPickerStore({ openAccounts() {}, canOpenAccounts: () => false })
     : { open: held, selection: () => ({ models: {} }), sync() {} };
   const stub = { setHumanWhere() {}, setRunMode() {} };
   const panel = createControlPanel({
     dashboard: stub, pipeline: stub, lanes: stub, models, getState: () => createState(),
     url: (suffix) => `/api/projects/core/chats/${scope.chat}/${suffix}`,
   });
+  const $ = runProbe({ form: panel.runForm, picker: realModels ? models : null, submit: panel.submitRun }, panelsProbe(panel.panels, topbarProbe(panel.topbar, page$)));
   // the human acknowledged the default trusted host earlier, so only the chat switch can stop a post
   $('f-trusted').checked = true;
   // what main.js bind() does on a chat switch
@@ -46,7 +51,7 @@ function harness({ alive = false, realModels = false } = {}) {
     scope.chat = chat;
     panel.reset();
   };
-  return { $, panel, posts, switchTo, releaseModels: () => release(), tick: () => new Promise((r) => setTimeout(r, 10)) };
+  return { confirm: confirmProbe(panel.confirmStore), $, panel, posts, switchTo, releaseModels: () => release(), tick: () => new Promise((r) => setTimeout(r, 10)) };
 }
 
 test('a follow-up that waited for the model list is not started in the chat switched to meanwhile', async (t) => {
@@ -83,10 +88,10 @@ test('a Stop confirmed after a chat switch never stops the run of the new chat',
   h.panel.setMode('live');
   await h.tick();
   await h.$('stop-run').fire('click');
-  assert.equal(h.$('confirm-dialog').open, true);
+  assert.equal(h.confirm.open, true);
   h.switchTo('b');
   await h.tick();
-  await h.$('confirm-ok').fire('click');
+  await h.confirm.accept();
   assert.deepEqual(h.posts, []);
 });
 

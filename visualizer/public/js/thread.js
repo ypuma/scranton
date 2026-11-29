@@ -7,19 +7,13 @@ import {
 } from './scope.js';
 import { pipelineComposerGate, byteLength, taskBytesError, TASK_MAX_BYTES } from './pipeline-model.js';
 import { shortcut } from './platform.js';
+import { createChatHeadStore } from './chat-head-store.js';
 
 const $ = (id) => document.getElementById(id);
 const RUNS_ON = new Set(['run_started', 'run_finished']);
 const PLACEHOLDER = 'Ask a question or describe a task...';
 const HINT = 'Earlier turns of this chat are given to the team as context.';
 const PIPELINE_HINT = 'Starts a pipeline run with the choices under Options.';
-
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
 
 async function getDoc(url) {
   try {
@@ -38,15 +32,38 @@ async function getDoc(url) {
 //   { gate() -> { loaded, active, runs } (pipeline-model.js pipelineComposerGate), note() -> { text, tone } | null,
 //     start(task) -> what control.startFollowUp answers, options({ task, problem, onStarted }) }
 // accounts: { missing() -> true when nobody is signed in and no key is known, open() } for the empty states; null: none
-export function createThread({ scope, nav, control, onReplay, view = () => 'dashboard', hasRun = () => false, onRuns = null, keepEvent = () => true, pipeline = null, accounts = null }) {
-  const e = {
-    root: $('thread'), project: $('thread-project'), sep: $('thread-sep'), title: $('thread-title'), state: $('thread-state'), rename: $('thread-rename'),
-    runs: $('thread-runs'), picker: $('run-picker'), status: $('thread-status'),
-    empty: $('thread-empty'), emptyTitle: $('thread-empty-title'), emptyDetail: $('thread-empty-detail'), emptyAction: $('thread-empty-action'),
-    emptyAccounts: $('thread-empty-accounts'), emptyAccountsOpen: $('thread-empty-accounts-open'),
-    banner: $('replay-banner'), bannerDetail: $('replay-detail'), back: $('replay-back'),
-    form: $('followup'), label: $('followup-label'), text: $('followup-text'), send: $('followup-send'), options: $('followup-options'),
-    hint: $('followup-hint'), count: $('followup-count'), fStatus: $('followup-status'), fix: $('followup-fix'),
+// head: the chat header (chat-head-store.js), whose names, picker, empty state, banner and status line this fills
+export function createThread({ scope, nav, control, onReplay, view = () => 'dashboard', hasRun = () => false, onRuns = null, keepEvent = () => true, pipeline = null, accounts = null, head = createChatHeadStore() }) {
+  // The Follow up composer as its island draws it (visualizer/src/thread/followup.jsx): shown, off (a run is going),
+  // its label, the text and its count, the hint under it, the status line, whether Open Options is offered, and
+  // focus requests ('text', 'fix', 'status').
+  const composerListeners = new Set();
+  let draft = '';
+  let invalid = false;
+  let line = { text: '', tone: '' };
+  let gateView = { hidden: true, disabled: true, label: 'Follow up', reason: '' };
+  let hintText = '';
+  let focusReq = { to: null, seq: 0 };
+  let composerSnap = null;
+  const drawComposer = () => {
+    composerSnap = {
+      shown: !gateView.hidden, off: gateView.disabled && !submitting, label: gateView.label, text: draft, invalid,
+      count: pipelineChat() ? `${byteLength(draft)} / ${TASK_MAX_BYTES} bytes` : `${draft.length} / ${REQUEST_MAX}`,
+      maxLength: REQUEST_MAX, placeholder: PLACEHOLDER, textDisabled: gateView.disabled && !submitting, sendDisabled: gateView.disabled,
+      optionsDisabled: gateView.disabled, sendLabel: submitting ? 'Starting...' : gateView.label,
+      fix: Boolean(problem) && !(gateView.disabled && !submitting), hint: hintText, status: line, focus: focusReq,
+    };
+    for (const fn of composerListeners) fn();
+  };
+  const wantComposer = (to) => {
+    focusReq = { to, seq: focusReq.seq + 1 };
+    drawComposer();
+  };
+  // the line under the composer: unchanged text is not drawn again
+  const fSay = (text, tone = '') => {
+    if (line.text === text && line.tone === tone) return;
+    line = { text, tone };
+    drawComposer();
   };
   let active = false;
   let runs = [];
@@ -68,11 +85,8 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     onRuns?.();
   }
 
-  function say(box, text, tone = '') {
-    if (box.textContent === text && box.dataset.tone === tone) return;
-    box.textContent = text;
-    box.dataset.tone = tone;
-  }
+  // the status line under the header
+  const headStatus = (text, tone = '') => head.set('status', { text, tone });
 
   function loadRuns() {
     const url = scope.get()?.chat ? scope.url('runs') : null;
@@ -84,7 +98,7 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
       const parsed = parseRuns(doc);
       runsGen = mine;
       if (parsed) runs = parsed;
-      else if (status !== 0) say(e.status, `The run history could not be loaded (HTTP ${status}).`, 'error');
+      else if (status !== 0) headStatus(`The run history could not be loaded (HTTP ${status}).`, 'error');
       render();
       if (parsed) changed();
     });
@@ -106,42 +120,31 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     return { ok: true };
   }
 
-  function fillPicker() {
+  function fillPicker(shown) {
     const choices = runChoices(runs);
-    const key = JSON.stringify(choices);
-    if (key !== runsKey) {
-      runsKey = key;
-      e.picker.replaceChildren(...choices.map((c) => {
-        const o = el('option', '', c.text);
-        o.value = c.value;
-        o.title = c.title;
-        return o;
-      }));
-    }
-    // one choice is no choice: the picker appears once the chat has an earlier run to replay
-    e.runs.dataset.choices = String(choices.length);
-    e.picker.value = replay?.runId ?? loading ?? 'live';
-    e.picker.disabled = Boolean(loading) || choices.length < 2;
-    e.picker.title = choices.length < 2 ? 'This chat has no earlier runs yet' : 'Show the live run or replay an earlier one';
+    // one choice is no choice: the picker is drawn once the chat has an earlier run to replay
+    head.set('picker', {
+      shown, choices, value: replay?.runId ?? loading ?? 'live', disabled: Boolean(loading) || choices.length < 2,
+      title: choices.length < 2 ? 'This chat has no earlier runs yet' : 'Show the live run or replay an earlier one',
+    });
   }
 
   function renderEmpty(doc, s) {
     const p = findProject(doc, s?.project);
-    if (!doc?.projects.length) {
-      e.emptyTitle.textContent = 'No project yet.';
-      e.emptyDetail.textContent = doc?.mode === 'single' ? '' : 'Create one for a folder on this computer; every project keeps its own chats.';
-      e.emptyAction.textContent = '+ New project';
-      e.emptyAction.hidden = doc?.mode === 'single';
-      emptyAction = () => nav.newProject();
-    } else {
-      e.emptyTitle.textContent = `No chat in ${p?.name ?? 'this project'} yet.`;
-      e.emptyDetail.textContent = 'Start one with a goal for the agents.';
-      e.emptyAction.textContent = '+ New chat';
-      e.emptyAction.hidden = doc.mode === 'single' || !p;
-      emptyAction = () => p && nav.newChat(p.id);
-    }
     // before the first run: a run without a model fails at its first agent
-    e.emptyAccounts.hidden = !accounts?.missing();
+    const missing = Boolean(accounts?.missing());
+    if (!doc?.projects.length) {
+      emptyAction = () => nav.newProject();
+      return head.set('empty', {
+        shown: true, title: 'No project yet.', detail: doc?.mode === 'single' ? '' : 'Create one for a folder on this computer; every project keeps its own chats.',
+        action: doc?.mode === 'single' ? '' : '+ New project', accounts: missing,
+      });
+    }
+    emptyAction = () => p && nav.newChat(p.id);
+    head.set('empty', {
+      shown: true, title: `No chat in ${p?.name ?? 'this project'} yet.`, detail: 'Start one with a goal for the agents.',
+      action: doc.mode === 'single' || !p ? '' : '+ New chat', accounts: missing,
+    });
   }
 
   function render() {
@@ -149,51 +152,44 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     const s = scope.get();
     if (!active) {
       // no projects (the demo recording, an older server): the head is the view switch alone, once a run is there
-      e.root.hidden = !hasRun();
-      for (const x of [e.project, e.sep, e.title, e.state, e.rename, e.runs]) x.hidden = true;
+      head.set('thread', { shown: hasRun(), chat: false });
+      head.set('name', { project: '', projectTitle: '', title: '', state: '', loud: false, rename: false });
+      head.set('picker', { shown: false });
       return;
     }
-    e.root.hidden = false;
     const chat = findChat(doc, s);
     const project = findProject(doc, s?.project);
     document.body.dataset.scope = chat ? 'chat' : 'none';
-    e.empty.hidden = Boolean(chat);
-    e.project.textContent = project?.name ?? '';
-    // a cut name is read here in full, over the folder as the sidebar says it
-    e.project.title = [project?.name, project?.workspace].filter(Boolean).join('\n');
-    // the separator never stands without the name before it
-    e.project.hidden = !project;
+    head.set('thread', { shown: true, chat: Boolean(chat) });
     if (!chat) {
       renderEmpty(doc, s);
-      e.title.textContent = '';
-      for (const x of [e.title, e.state, e.rename, e.runs, e.banner, e.form]) x.hidden = true;
-      e.sep.hidden = true;
+      head.set('name', {
+        project: project?.name ?? '', projectTitle: [project?.name, project?.workspace].filter(Boolean).join('\n'), title: '', state: '', loud: false, rename: false,
+      });
+      head.set('picker', { shown: false });
+      head.set('banner', { shown: false });
+      gateView = { ...gateView, hidden: true };
+      drawComposer();
       return;
     }
+    head.set('empty', { shown: false });
     // a pipeline chat has its own run selector (Details) and starts its runs through the pipeline routes
     const isPipeline = chat.engine === 'pipeline';
-    for (const x of [e.title, e.state]) x.hidden = false;
-    // the Chat view shows every run of the chat in one conversation, so it has no run to pick
-    e.runs.hidden = isPipeline || view() === 'chat';
-    // a single-mode server refuses renames (409 single_mode)
-    e.rename.hidden = doc.mode === 'single';
-    e.sep.hidden = !project;
-    e.title.textContent = chat.title;
-    // two lines at most are drawn: the whole title is a hover away
-    e.title.title = chat.title;
     const status = CHAT_STATUS[chat.status] ?? CHAT_STATUS.idle;
-    e.state.textContent = `${status.glyph} ${status.label}`;
-    if (chat.status === 'needs_human' || chat.status === 'failed') e.state.dataset.tone = 'loud';
-    else delete e.state.dataset.tone;
+    head.set('name', {
+      // a cut name is read in full, over the folder as the sidebar says it; two lines of the title are drawn
+      project: project?.name ?? '', projectTitle: [project?.name, project?.workspace].filter(Boolean).join('\n'), title: chat.title,
+      state: `${status.glyph} ${status.label}`, loud: chat.status === 'needs_human' || chat.status === 'failed',
+      // a single-mode server refuses renames (409 single_mode)
+      rename: doc.mode !== 'single',
+    });
     if (runsGen !== scope.gen()) runs = [];
-    fillPicker();
-
-    e.banner.hidden = !replay;
-    if (replay) {
-      const n = runs.findIndex((r) => r.runId === replay.runId) + 1;
-      e.bannerDetail.textContent = [n ? `run ${n}` : '', replay.runId, replay.run?.goal ? `"${replay.run.goal}"` : ''].filter(Boolean).join(' · ');
-      e.bannerDetail.title = replay.run?.goal ?? replay.runId;
-    }
+    // the Chat view shows every run of the chat in one conversation, so it has no run to pick
+    fillPicker(!isPipeline && view() !== 'chat');
+    const n = replay ? runs.findIndex((r) => r.runId === replay.runId) + 1 : 0;
+    head.set('banner', replay
+      ? { shown: true, detail: [n ? `run ${n}` : '', replay.runId, replay.run?.goal ? `"${replay.run.goal}"` : ''].filter(Boolean).join(' · '), title: replay.run?.goal ?? replay.runId }
+      : { shown: false, detail: '', title: '' });
 
     const snap = control.snapshot();
     const gate = isPipeline
@@ -206,20 +202,12 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     // the Chat view does not show the pipeline view's message line: what it says there is said under the head
     if (isPipeline) {
       const note = view() === 'chat' ? pipeline?.note() : null;
-      say(e.status, note?.text ?? '', note?.tone ?? '');
+      headStatus(note?.text ?? '', note?.tone ?? '');
     }
-    e.form.hidden = gate.hidden;
-    e.form.dataset.off = String(gate.disabled && !submitting);
-    e.label.textContent = gate.label;
-    e.text.disabled = gate.disabled && !submitting;
-    e.text.placeholder = PLACEHOLDER;
-    e.send.disabled = gate.disabled;
-    e.options.disabled = gate.disabled;
-    e.send.textContent = submitting ? 'Starting...' : gate.label;
-    e.fix.hidden = !problem || (gate.disabled && !submitting);
-    e.hint.textContent = gate.reason || `${isPipeline ? PIPELINE_HINT : HINT} ${shortcut('Enter')} starts.`;
-    // the unit follows the chat on screen
-    updateCount();
+    gateView = gate;
+    hintText = gate.reason || `${isPipeline ? PIPELINE_HINT : HINT} ${shortcut('Enter')} starts.`;
+    // the unit of the count follows the chat on screen
+    drawComposer();
   }
 
   // ------------------------------------------------------------ replay
@@ -229,22 +217,22 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     if (!url) return;
     const mine = scope.gen();
     loading = runId;
-    say(e.status, 'Loading the earlier run...', 'busy');
+    headStatus('Loading the earlier run...', 'busy');
     render();
     const { status, doc } = await getDoc(url);
     if (mine !== scope.gen() || loading !== runId) return;
     loading = null;
     const r = doc ? replayRun(doc, runId) : null;
     if (!r) {
-      say(e.status, doc ? 'The server sent no events for this run.' : replayError(status), 'error');
+      headStatus(doc ? 'The server sent no events for this run.' : replayError(status), 'error');
       render();
       return;
     }
     replay = { runId, state: r.state, run: runs.find((x) => x.runId === runId) ?? null };
-    say(e.status, '');
+    headStatus('');
     onReplay(replay);
     render();
-    e.back.focus();
+    head.want('replay-back');
   }
 
   function back() {
@@ -254,99 +242,92 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
       return;
     }
     replay = null;
-    say(e.status, '');
+    headStatus('');
     onReplay(null);
     render();
-    e.picker.focus();
+    head.want('run-picker');
   }
 
-  e.picker.addEventListener('change', () => show(e.picker.value));
-  e.back.addEventListener('click', back);
-  e.rename.addEventListener('click', () => {
+  head.on('picker', (runId) => show(runId));
+  head.on('back', back);
+  head.on('rename', () => {
     const s = scope.get();
-    if (s?.chat && !e.rename.hidden) nav.rename('chat', s);
+    if (s?.chat && head.snapshot().name.rename) nav.rename('chat', s);
   });
-  e.emptyAction.addEventListener('click', () => emptyAction?.());
-  e.emptyAccountsOpen.addEventListener('click', () => accounts?.open());
+  head.on('emptyAction', () => emptyAction?.());
+  head.on('accounts', () => accounts?.open());
 
   // ------------------------------------------------------------ follow up
   function setProblem(next) {
     problem = next;
-    e.fix.hidden = !problem;
+    drawComposer();
   }
 
-  // a pipeline chat's task cap is in bytes, a Team request's in chars
-  function updateCount() {
-    const text = pipelineChat() ? `${byteLength(e.text.value)} / ${TASK_MAX_BYTES} bytes` : `${e.text.value.length} / ${REQUEST_MAX}`;
-    if (e.count.textContent !== text) e.count.textContent = text;
-  }
-
-  e.text.addEventListener('input', () => {
-    e.text.removeAttribute('aria-invalid');
-    updateCount();
-  });
-  e.text.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
-      ev.preventDefault();
-      e.form.requestSubmit();
-    }
-  });
   const started = () => {
+    draft = '';
     setProblem(null);
-    e.text.value = '';
-    updateCount();
-    say(e.fStatus, view() === 'chat' ? 'Run started.' : 'Run started. Its events appear below; the composer opens again once it has finished.');
+    fSay(view() === 'chat' ? 'Run started.' : 'Run started. Its events appear below; the composer opens again once it has finished.');
     loadRuns();
     nav.refresh();
   };
   const pipelineChat = () => findChat(nav.doc(), scope.get())?.engine === 'pipeline';
   // Options: the drawer of the chat's engine, starting from what the composer holds
   const openOptions = (fix) => (pipelineChat()
-    ? pipeline?.options({ task: e.text.value, onStarted: started, problem: fix })
-    : control.openRun({ request: e.text.value, onStarted: started, ...(fix ? { problem: fix } : {}) }));
-  e.options.addEventListener('click', () => openOptions(null));
-  e.fix.addEventListener('click', () => openOptions(problem));
-  e.form.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    if (submitting || e.send.disabled) return;
-    const goal = e.text.value.trim();
-    if (!goal) {
-      say(e.fStatus, 'Describe what the agents should do next.', 'error');
-      e.text.setAttribute('aria-invalid', 'true');
-      e.text.focus();
-      return;
-    }
+    ? pipeline?.options({ task: draft, onStarted: started, problem: fix })
+    : control.openRun({ request: draft, onStarted: started, ...(fix ? { problem: fix } : {}) }));
+  async function submit() {
+    if (submitting || gateView.disabled) return;
+    const goal = draft.trim();
+    const refuse = (text) => {
+      invalid = true;
+      fSay(text, 'error');
+      wantComposer('text');
+    };
+    if (!goal) return refuse('Describe what the agents should do next.');
     const tooLong = pipelineChat() ? taskBytesError(goal) : '';
-    if (tooLong) {
-      say(e.fStatus, tooLong, 'error');
-      e.text.setAttribute('aria-invalid', 'true');
-      e.text.focus();
-      return;
-    }
+    if (tooLong) return refuse(tooLong);
     const mine = scope.gen();
     submitting = true;
     setProblem(null);
-    say(e.fStatus, 'Starting the run...', 'busy');
+    fSay('Starting the run...', 'busy');
     render();
     const r = await (pipelineChat() ? pipeline.start(goal) : control.startFollowUp(goal));
     submitting = false;
     if (mine !== scope.gen()) return;
     if (r.ok) started();
     else if (r.options) {
-      say(e.fStatus, r.error, 'error');
+      fSay(r.error, 'error');
       setProblem({ error: r.error, field: r.field, fields: r.fields });
     } else {
-      say(e.fStatus, r.error, 'error');
-      if (r.field === 'request') e.text.setAttribute('aria-invalid', 'true');
-      e.text.focus();
+      if (r.field === 'request') invalid = true;
+      fSay(r.error, 'error');
+      wantComposer('text');
     }
     render();
-    if (r.options && !e.fix.hidden) e.fix.focus();
+    if (r.options && composerSnap.fix) wantComposer('fix');
     // a pipeline chat has no second composer to hand the focus to: the line that says the run started takes it
-    else if (r.ok && pipelineChat() && e.text.disabled) e.fStatus.focus();
-  });
+    else if (r.ok && pipelineChat() && composerSnap.textDisabled) wantComposer('status');
+  }
 
+  drawComposer();
   return {
+    head,
+    // the Follow up composer for its island
+    composer: {
+      snapshot: () => composerSnap,
+      subscribe(fn) {
+        composerListeners.add(fn);
+        return () => composerListeners.delete(fn);
+      },
+      setText(v) {
+        draft = v;
+        invalid = false;
+        drawComposer();
+      },
+      submit,
+      options: () => openOptions(null),
+      fix: () => openOptions(problem),
+    },
     // projects mode: the header is shown
     activate() {
       active = true;
@@ -361,10 +342,11 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
       version += 1;
       submitting = false;
       setProblem(null);
-      say(e.status, '');
-      say(e.fStatus, '');
-      e.text.value = '';
-      updateCount();
+      headStatus('');
+      draft = '';
+      invalid = false;
+      line = { text: '', tone: '' };
+      drawComposer();
       render();
       loadRuns();
     },

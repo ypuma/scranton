@@ -26,13 +26,15 @@ export class Scroller extends FakeEl {
 // -> { show(el, on), resize(el, px, notify) }
 export function installObservers() {
   const observers = [];
-  globalThis.ResizeObserver = class {
+  // defined, not assigned: after an island test in the same file happy-dom's globals are getters
+  const set = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  set('ResizeObserver', class {
     constructor(cb) { this.cb = cb; observers.push(this); }
     // a browser reports the size once on observe(), so the first change seen is a real one
     observe(el) { this.el = el; this.cb([]); }
-  };
-  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
-  globalThis.CSS = { escape: (s) => s };
+  });
+  set('requestAnimationFrame', (fn) => { fn(); return 0; });
+  set('CSS', { escape: (s) => s });
   // the box gets (or loses) its size: what a tab switch or the dashboard appearing does
   const show = (el, on) => {
     el.shown = on;

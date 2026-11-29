@@ -3,155 +3,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createLog } from '../../visualizer/public/js/log.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
-import { FakeEl, installDom } from './fixtures/fake-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { logHarness, ENTRY_TS } from './fixtures/log.js';
 
-const ROW_PX = 20;
-const VIEW_PX = 100;
+// the grid is an island (src/log/), rendered in happy-dom; the harness keeps the scroll box and keys of the older
+// fake DOM (fixtures/log.js)
+const harness = (opts) => logHarness(opts);
 
-// an element in a tree: parents, removal and focus events bubble the way the log relies on
-class Node extends FakeEl {
-  constructor(tag = '') {
-    super();
-    this.tagName = tag.toUpperCase();
-    this.className = '';
-    this.classList = new Set();
-    this.parentNode = null;
-    this.tabIndex = tag === 'td' ? -1 : 0;
-  }
-  get children() { return this.childNodes; }
-  get firstElementChild() { return this.childNodes[0]; }
-  hasAttribute(k) { return this.attrs.has(k); }
-  append(...nodes) {
-    for (const n of nodes) {
-      for (const c of n.fragment ? n.childNodes.splice(0) : [n]) {
-        c.parentNode = this;
-        this.childNodes.push(c);
-      }
-    }
-  }
-  replaceChildren(...c) {
-    // like remove(): a browser moves the focus of a removed element to the page
-    for (const n of this.childNodes) {
-      if (n.contains(document.activeElement)) document.activeElement = document.body;
-      n.parentNode = null;
-    }
-    this.childNodes = [];
-    this.append(...c);
-  }
-  remove() {
-    const p = this.parentNode;
-    if (!p) return;
-    // a browser moves the focus of a removed element to the page
-    if (this.contains(document.activeElement)) document.activeElement = document.body;
-    p.childNodes.splice(p.childNodes.indexOf(this), 1);
-    this.parentNode = null;
-  }
-  contains(n) {
-    for (let x = n; x; x = x.parentNode) if (x === this) return true;
-    return false;
-  }
-  closest(sel) {
-    for (let x = this; x; x = x.parentNode) if (x.tagName === sel.toUpperCase()) return x;
-    return null;
-  }
-  focus(opts) {
-    const before = document.activeElement;
-    document.activeElement = this;
-    this.focusOptions = opts;
-    for (let x = before; x; x = x.parentNode) x.listeners?.get('focusout')?.forEach((fn) => fn({ target: before, relatedTarget: this }));
-    for (let x = this; x; x = x.parentNode) x.listeners?.get('focusin')?.forEach((fn) => fn({ target: this }));
-  }
-  scrollIntoView() { Node.scrolled?.(this); }
-  // what is on screen as text
-  get text() { return [this.textContent, ...this.childNodes.map((c) => c.text)].join(' '); }
-}
-
-const ENTRY_TS = (seq) => new Date(Date.UTC(2026, 10, 8, 12, 0, seq)).toISOString();
-
-// frames: rAF callbacks wait for frame(), the way a browser sends scroll events before them
-function harness({ frames = false } = {}) {
-  installDom();
-  globalThis.ResizeObserver = undefined;
-  const queued = [];
-  globalThis.requestAnimationFrame = (fn) => { if (frames) queued.push(fn); else fn(); return 0; };
-  let selection = '';
-  globalThis.getSelection = () => selection;
-  document.createElement = (tag) => new Node(tag);
-  document.createDocumentFragment = () => Object.assign(new Node(), { fragment: true });
-
-  const table = new Node('table');
-  table.dataset.filter = 'all';
-  const body = new Node('tbody');
-  table.append(body);
-  const shown = () => body.children.filter((tr) => table.dataset.filter === 'all' || tr.dataset.cat === table.dataset.filter);
-  // a scroll box with a browser's clamping; the rows the filter hides take no space
-  const scroller = new (class extends Node {
-    get clientHeight() { return VIEW_PX; }
-    set clientHeight(v) {}
-    get scrollHeight() { return shown().length * ROW_PX; }
-    set scrollHeight(v) {}
-    get scrollTop() { return this.top ?? 0; }
-    set scrollTop(v) { this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)); }
-  })('div');
-  scroller.append(table);
-  Node.scrolled = (tr) => {
-    const top = shown().indexOf(tr) * ROW_PX;
-    const before = scroller.scrollTop;
-    if (top < before) scroller.scrollTop = top;
-    else if (top + ROW_PX > before + VIEW_PX) scroller.scrollTop = top + ROW_PX - VIEW_PX;
-    if (scroller.scrollTop !== before) scroller.fire('scroll');
-  };
-  const jump = new Node('button');
-  jump.hidden = true;
-  const filters = new Node('div');
-  const log = createLog({ table, body, scroller, empty: new Node('p'), jump, filters });
-
-  let entries = [];
-  let keep = Infinity;
-  let runId = 'r1';
-  const render = () => log.render({ runId, log: entries.slice(-keep) });
-  const add = (n, category) => {
-    for (let i = 0; i < n; i++) {
-      const seq = entries.length + 1;
-      entries.push({ seq, ts: ENTRY_TS(seq), source: 'dwight', type: seq % 2 ? 'tool_call' : 'handoff', category: category ?? (seq % 2 ? 'tools' : 'handoffs'), tone: '', text: `row ${seq}` });
-    }
-    render();
-  };
-  const row = (seq) => body.children.find((tr) => tr.dataset.seq === String(seq));
-  const cell = (seq) => row(seq).childNodes.find((td) => td.className === 't-detail');
-  const cellAt = (seq, col) => row(seq).childNodes[col];
-  const stopCells = () => body.children.flatMap((tr) => tr.childNodes).filter((td) => td.tabIndex === 0);
-  const stops = () => stopCells().map((td) => Number(td.parentNode.dataset.seq));
-  const focused = () => Number(document.activeElement?.parentNode?.dataset?.seq);
-  // column of the focused cell, -1 when the focus is not on a cell
-  const col = () => document.activeElement?.parentNode?.childNodes?.indexOf(document.activeElement) ?? -1;
-  const key = (k, mods = {}) => {
-    const out = { prevented: false };
-    body.fire('keydown', { key: k, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods, target: document.activeElement, preventDefault() { out.prevented = true; } });
-    return out;
-  };
-  const filter = (name) => filters.fire('click', { target: { closest: () => ({ dataset: { filter: name } }) } });
-  const click = (target) => body.fire('click', { target });
-  return {
-    log, table, body, scroller, jump, add, row, cell, cellAt, stopCells, stops, focused, col, key, filter, click,
-    frame: () => { for (const fn of queued.splice(0)) fn(); },
-    expanded: (seq) => row(seq).childNodes.map((td) => td.getAttribute('aria-expanded')),
-    // the rows of the scroll box on screen
-    inView: (seq) => {
-      const top = (Number(seq) - 1) * ROW_PX;
-      return top >= scroller.scrollTop && top + ROW_PX <= scroller.scrollTop + VIEW_PX;
-    },
-    select: (text) => { selection = text; },
-    // the reducer keeps the newest n rows: the next row pushes the oldest out
-    trimTo: (n) => { keep = n; add(1); },
-    newRun: (id, n) => { runId = id; entries = []; keep = Infinity; add(n); },
-  };
-}
-
-test('the event log is one tab stop: a grid whose newest row holds the roving tabindex', () => {
-  const h = harness();
+test('the event log is one tab stop: a grid whose newest row holds the roving tabindex', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(6);
   assert.deepEqual(h.stops(), [6], 'only the newest row is in the tab order');
   for (const tr of h.body.children) assert.equal(h.cell(tr.dataset.seq).getAttribute('aria-expanded'), 'false');
@@ -159,13 +20,15 @@ test('the event log is one tab stop: a grid whose newest row holds the roving ta
   h.add(2);
   assert.deepEqual(h.stops(), [8], 'the stop goes on to the newest row while nobody is in the log');
 
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  assert.match(html, /<div class="log-scroll" id="log-scroll">/, 'the scroll box is no tab stop of its own');
-  assert.match(html, /<table class="log" id="log" data-filter="main" role="grid" aria-readonly="true" aria-label="[^"]+">/);
+  // the island: the scroll box is no tab stop of its own; the grid starts on Key events
+  const view = readFileSync(new URL('../../visualizer/src/log/event-log.jsx', import.meta.url), 'utf8');
+  assert.match(view, /<div className="log-scroll" id="log-scroll" ref=\{scroller\} onScroll=\{onScroll\}>/, 'the scroll box is no tab stop of its own');
+  assert.match(view, /<table className="log" id="log" ref=\{table\} data-filter=\{filter\} [^>]*role="grid" aria-readonly="true" aria-label="[^"]+" tabIndex=\{-1\}>/);
+  assert.match(view, /useState\('main'\)/, 'Key events first');
 });
 
-test('Up, Down, Ctrl+Home and Ctrl+End move between the rows the filter shows', () => {
-  const h = harness();
+test('Up, Down, Ctrl+Home and Ctrl+End move between the rows the filter shows', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   h.cell(8).focus();
   h.key('ArrowUp');
@@ -195,24 +58,24 @@ test('Up, Down, Ctrl+Home and Ctrl+End move between the rows the filter shows', 
   assert.equal(h.focused(), 1);
 });
 
-test('Left and Right move between the cells of a row, and Up and Down keep the column', () => {
-  const h = harness();
+test('Left and Right move between the cells of a row, and Up and Down keep the column', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   h.cell(5).focus();
   assert.equal(h.col(), 3, 'the detail cell is the last of four');
   assert.equal(h.key('ArrowLeft').prevented, true);
-  assert.equal(document.activeElement, h.cellAt(5, 2), 'the type cell');
+  assert.equal(h.active(), h.cellAt(5, 2), 'the type cell');
   h.key('ArrowLeft');
   h.key('ArrowLeft');
-  assert.equal(document.activeElement, h.cellAt(5, 0), 'the time cell');
+  assert.equal(h.active(), h.cellAt(5, 0), 'the time cell');
   h.key('ArrowLeft');
-  assert.equal(document.activeElement, h.cellAt(5, 0), 'the first cell stays put');
+  assert.equal(h.active(), h.cellAt(5, 0), 'the first cell stays put');
   h.key('ArrowRight');
-  assert.equal(document.activeElement, h.cellAt(5, 1), 'the source cell');
+  assert.equal(h.active(), h.cellAt(5, 1), 'the source cell');
   assert.deepEqual(h.stopCells(), [h.cellAt(5, 1)], 'the tab stop is that one cell');
 
   h.key('ArrowUp');
-  assert.equal(document.activeElement, h.cellAt(4, 1), 'the same column one row up');
+  assert.equal(h.active(), h.cellAt(4, 1), 'the same column one row up');
   h.add(3);
   assert.deepEqual(h.stopCells(), [h.cellAt(4, 1)], 'the stop keeps its row and column through new rows');
   h.filter('tools');
@@ -222,30 +85,30 @@ test('Left and Right move between the cells of a row, and Up and Down keep the c
 
   h.cellAt(4, 3).focus();
   h.key('ArrowRight');
-  assert.equal(document.activeElement, h.cellAt(4, 3), 'the last cell stays put');
+  assert.equal(h.active(), h.cellAt(4, 3), 'the last cell stays put');
 });
 
-test('Home and End go to the first and last cell of the row; Ctrl+Home and Ctrl+End keep the column', () => {
-  const h = harness();
+test('Home and End go to the first and last cell of the row; Ctrl+Home and Ctrl+End keep the column', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   h.cellAt(4, 1).focus();
   assert.equal(h.key('Home').prevented, true);
-  assert.equal(document.activeElement, h.cellAt(4, 0), 'Home: first cell, same row');
+  assert.equal(h.active(), h.cellAt(4, 0), 'Home: first cell, same row');
   assert.equal(h.key('End').prevented, true);
-  assert.equal(document.activeElement, h.cellAt(4, 3), 'End: last cell, same row');
+  assert.equal(h.active(), h.cellAt(4, 3), 'End: last cell, same row');
   h.key('ArrowLeft');
   assert.equal(h.key('Home', { ctrlKey: true }).prevented, true);
-  assert.equal(document.activeElement, h.cellAt(1, 2), 'Ctrl+Home: first row, same column');
+  assert.equal(h.active(), h.cellAt(1, 2), 'Ctrl+Home: first row, same column');
   assert.equal(h.key('End', { ctrlKey: true }).prevented, true);
-  assert.equal(document.activeElement, h.cellAt(8, 2), 'Ctrl+End: last row, same column');
+  assert.equal(h.active(), h.cellAt(8, 2), 'Ctrl+End: last row, same column');
   h.filter('handoffs');
   h.cellAt(8, 0).focus();
   h.key('Home', { ctrlKey: true });
-  assert.equal(document.activeElement, h.cellAt(2, 0), 'Ctrl+Home: first row the filter shows');
+  assert.equal(h.active(), h.cellAt(2, 0), 'Ctrl+Home: first row the filter shows');
 });
 
-test('Shift, Alt, Meta and other Ctrl combinations are left to the browser', () => {
-  const h = harness();
+test('Shift, Alt, Meta and other Ctrl combinations are left to the browser', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   const combos = [
     ...['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].flatMap((k) => [
@@ -259,73 +122,73 @@ test('Shift, Alt, Meta and other Ctrl combinations are left to the browser', () 
     for (const [k, mods] of combos) {
       const label = `${Object.keys(mods).join('+')}+${k === ' ' ? 'Space' : k}`;
       assert.equal(h.key(k, mods).prevented, false, `${label} is not taken`);
-      assert.equal(document.activeElement, start, `${label} does not move the focus`);
+      assert.equal(h.active(), start, `${label} does not move the focus`);
       assert.equal(h.cell(5).getAttribute('aria-expanded'), 'false', `${label} does not open the row`);
       assert.deepEqual(h.expanded(5), ['false', 'false', 'false', 'false'], `${label} does not open the row`);
     }
   }
 });
 
-test('Enter and Space open the row from any of its cells, and the focus stays on that cell', () => {
-  const h = harness();
+test('Enter and Space open the row from any of its cells, and the focus stays on that cell', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(4);
   h.cellAt(2, 0).focus();
   assert.equal(h.key('Enter').prevented, true);
   assert.equal(h.cell(2).getAttribute('aria-expanded'), 'true');
   assert.equal(h.row(2).hasAttribute('data-expanded'), true);
-  assert.equal(document.activeElement, h.cellAt(2, 0));
-  assert.equal(document.activeElement.getAttribute('aria-expanded'), 'true', 'the focused time cell announces it');
+  assert.equal(h.active(), h.cellAt(2, 0));
+  assert.equal(h.active().getAttribute('aria-expanded'), 'true', 'the focused time cell announces it');
   assert.deepEqual(h.expanded(2), ['true', 'true', 'true', 'true']);
   h.key('ArrowRight');
   h.key(' ');
   assert.equal(h.cell(2).getAttribute('aria-expanded'), 'false', 'Space on the source cell closes it');
-  assert.equal(document.activeElement.getAttribute('aria-expanded'), 'false', 'the focused source cell announces it');
+  assert.equal(h.active().getAttribute('aria-expanded'), 'false', 'the focused source cell announces it');
   assert.deepEqual(h.expanded(2), ['false', 'false', 'false', 'false']);
 });
 
-test('a new run keeps the focus in the log instead of dropping it to the page', () => {
-  const h = harness();
+test('a new run keeps the focus in the log instead of dropping it to the page', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(6);
   h.cellAt(3, 1).focus();
   h.newRun('r2', 4);
-  assert.notEqual(document.activeElement, document.body, 'not on the page');
+  assert.notEqual(h.active(), document.body, 'not on the page');
   assert.equal(h.focused(), 4, 'on the newest row of the new run');
   assert.deepEqual(h.stops(), [4]);
 
   h.newRun('r3', 0);
-  assert.equal(document.activeElement, h.table, 'an empty new run: the grid itself holds the focus');
+  assert.equal(h.active(), h.table, 'an empty new run: the grid itself holds the focus');
   assert.equal(h.table.tabIndex, -1, 'the grid can take the focus but is no tab stop of its own');
   h.add(2);
   assert.equal(h.focused(), 2, 'the first rows take the focus back into a cell');
   assert.deepEqual(h.stops(), [2]);
 });
 
-test('render(null) keeps the focus in the log', () => {
-  const h = harness();
+test('render(null) keeps the focus in the log', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(5);
   h.cell(2).focus();
   h.log.render(null);
   assert.equal(h.body.children.length, 0);
-  assert.equal(document.activeElement, h.table, 'the grid holds the focus, not the page');
+  assert.equal(h.active(), h.table, 'the grid holds the focus, not the page');
   assert.deepEqual(h.stops(), []);
 });
 
-test('a trim that leaves no shown row keeps the focus in the log', () => {
-  const h = harness();
+test('a trim that leaves no shown row keeps the focus in the log', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(1, 'results');
   h.add(2, 'tools');
   h.filter('results');
   h.cell(1).focus();
   h.trimTo(2);
   assert.equal(h.row(1), undefined, 'row 1 is trimmed away');
-  assert.notEqual(document.activeElement, document.body, 'not on the page');
-  assert.equal(document.activeElement, h.table, 'the filter shows no row: the grid holds the focus');
+  assert.notEqual(h.active(), document.body, 'not on the page');
+  assert.equal(h.active(), h.table, 'the filter shows no row: the grid holds the focus');
   h.filter('all');
   assert.deepEqual(h.stops(), [3], 'the filter shows rows again: the oldest row left holds the stop');
 });
 
-test('Enter and Space open and close the focused row without the default action', () => {
-  const h = harness();
+test('Enter and Space open and close the focused row without the default action', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   h.cell(5).focus();
   const top = h.scroller.scrollTop;
@@ -344,8 +207,8 @@ test('Enter and Space open and close the focused row without the default action'
   assert.equal(h.key('a').prevented, false, 'other keys are left alone');
 });
 
-test('an open row shows the full timestamp, source and type as text; a closed row stays one line', () => {
-  const h = harness();
+test('an open row shows the full timestamp, source and type as text; a closed row stays one line', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(3);
   assert.match(h.row(2).text, /^ 2026-11-0[789] \d\d:\d\d Developer /, 'a closed row of another day has its date and time, nothing more');
   for (const td of h.row(2).childNodes) assert.equal(td.title, '', `${td.className} has no tooltip-only text`);
@@ -359,8 +222,8 @@ test('an open row shows the full timestamp, source and type as text; a closed ro
   assert.doesNotMatch(h.row(2).text, /Time\s|Source\s|T\d\d:\d\d/, 'closing removes it again');
 });
 
-test('an open row shows a long failure in full, reachable by keyboard', () => {
-  const h = harness();
+test('an open row shows a long failure in full, reachable by keyboard', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const long = `Build failed in C:\\work\\${'deep\\'.repeat(150)}index.js`;
   assert.equal(long.length > 700, true);
   const ev = (seq, fields) => ({ v: 1, seq, ts: ENTRY_TS(seq), runId: 'long', ...fields });
@@ -377,8 +240,8 @@ test('an open row shows a long failure in full, reachable by keyboard', () => {
   }
 });
 
-test('a click still opens a row and takes the focus, but not while text is selected', () => {
-  const h = harness();
+test('a click still opens a row and takes the focus, but not while text is selected', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(4);
   h.click(h.row(2).childNodes[0]);
   assert.equal(h.cell(2).getAttribute('aria-expanded'), 'true');
@@ -390,8 +253,8 @@ test('a click still opens a row and takes the focus, but not while text is selec
   assert.equal(h.cell(2).getAttribute('aria-expanded'), 'true', 'a selection does not collapse it');
 });
 
-test('focus and open rows survive new rows, filter changes and the trim', () => {
-  const h = harness();
+test('focus and open rows survive new rows, filter changes and the trim', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(8);
   h.cell(3).focus();
   h.key('Enter');
@@ -416,8 +279,8 @@ test('focus and open rows survive new rows, filter changes and the trim', () => 
   assert.equal(h.cell(5).getAttribute('aria-expanded'), 'true', 'an open row that stays is still open');
 });
 
-test('keyboard focus keeps tail-follow: the newest row follows, an older row out of view reads back', () => {
-  const h = harness();
+test('keyboard focus keeps tail-follow: the newest row follows, an older row out of view reads back', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(20);
   const bottom = () => h.scroller.scrollHeight - h.scroller.clientHeight;
   assert.equal(h.scroller.scrollTop, bottom());
@@ -440,8 +303,8 @@ test('keyboard focus keeps tail-follow: the newest row follows, an older row out
   assert.equal(h.jump.hidden, true);
 });
 
-test('a key move to an older row already in view stops tail-follow, with no scroll to say so', () => {
-  const h = harness();
+test('a key move to an older row already in view stops tail-follow, with no scroll to say so', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(20);
   h.cell(20).focus();
   const top = h.scroller.scrollTop;
@@ -455,8 +318,8 @@ test('a key move to an older row already in view stops tail-follow, with no scro
   assert.equal(h.jump.textContent, '10 new · Jump to latest');
 });
 
-test('a key move stops tail-follow even while a render still holds its scroll as programmatic', () => {
-  const h = harness({ frames: true });
+test('a key move stops tail-follow even while a render still holds its scroll as programmatic', { skip: islandsSkip }, async () => {
+  const h = await harness({ frames: true });
   h.add(20);
   h.cell(20).focus();
   // the render's toBottom waits for the next frame to clear programmatic; the key lands before it
@@ -470,8 +333,8 @@ test('a key move stops tail-follow even while a render still holds its scroll as
   assert.equal(h.inView(1), true);
 });
 
-test('a click that opens an older row stops tail-follow; one on the newest row follows', () => {
-  const h = harness();
+test('a click that opens an older row stops tail-follow; one on the newest row follows', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(20);
   const bottom = () => h.scroller.scrollHeight - h.scroller.clientHeight;
   h.click(h.cell(18));
@@ -489,8 +352,8 @@ test('a click that opens an older row stops tail-follow; one on the newest row f
   assert.equal(h.scroller.scrollTop, bottom(), 'and following again');
 });
 
-test('moving back down to the newest row resumes tail-follow', () => {
-  const h = harness();
+test('moving back down to the newest row resumes tail-follow', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(20);
   const bottom = () => h.scroller.scrollHeight - h.scroller.clientHeight;
   h.cell(20).focus();
@@ -514,20 +377,20 @@ test('moving back down to the newest row resumes tail-follow', () => {
 // every node of a class under a row, in document order
 const under = (node, cls) => node.childNodes.flatMap((c) => [...(c.className === cls ? [c] : []), ...(c.childNodes ? under(c, cls) : [])]);
 
-test('the detail has a box of its own, which a closed row cuts after two lines and an open row shows whole', () => {
-  const h = harness();
+test('the detail has a box of its own, which a closed row cuts after two lines and an open row shows whole', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.add(2);
   const [text] = h.cell(2).childNodes;
   assert.deepEqual([h.cell(2).childNodes.length, text.className, text.textContent], [1, 't-text', 'row 2']);
-  assert.equal(h.cell(2).textContent, '', 'the cell holds no text of its own beside it');
+  assert.deepEqual(h.cell(2).childNodes.filter((n) => typeof n === 'string'), [], 'the cell holds no text of its own beside it');
   h.cell(2).focus();
   h.key('Enter');
   assert.deepEqual(h.cell(2).childNodes.map((n) => n.className), ['t-text', 't-more'], 'opened: the same text, and what belongs to it under it');
   assert.equal(h.cell(2).childNodes[0], text);
 });
 
-test('an open row has a button that copies its whole detail; it is no cell of the grid', async () => {
-  const h = harness();
+test('an open row has a button that copies its whole detail; it is no cell of the grid', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const long = `Build failed in C:\\work\\${'deep\\'.repeat(150)}index.js\nsecond line`;
   h.log.render({ runId: 'r1', log: [1, 2, 3].map((seq) => ({ seq, ts: ENTRY_TS(seq), source: 'dwight-m2', type: 'log', category: 'results', tone: 'bad', text: seq === 2 ? long : `row ${seq}` })) });
   assert.deepEqual(under(h.body, 'copy-btn'), [], 'a closed row has none');
@@ -541,18 +404,14 @@ test('an open row has a button that copies its whole detail; it is no cell of th
 
   const copied = [];
   Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (t) => { copied.push(t); } } }, configurable: true });
-  let bubbled = true;
-  await button.fire('click', { stopPropagation() { bubbled = false; } });
+  await h.act(async () => { button.el.click(); await new Promise((done) => setTimeout(done, 0)); });
   assert.deepEqual(copied, [long], 'the text of the event, line breaks and all, not what the row has room for');
   assert.equal(button.dataset.state, 'copied');
-  assert.equal(bubbled, false, 'the click does not reach the row');
-  assert.equal(h.row(2).hasAttribute('data-expanded'), true, 'so the row stays open');
+  assert.equal(h.row(2).hasAttribute('data-expanded'), true, 'the click does not reach the row, so it stays open');
 
   // the grid keys act on cells only: Enter and Space on the button are the button's
   for (const key of ['Enter', ' ', 'ArrowUp']) {
-    const ev = { key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, target: button, prevented: false, preventDefault() { ev.prevented = true; } };
-    h.body.fire('keydown', ev);
-    assert.equal(ev.prevented, false, `${key === ' ' ? 'Space' : key} on the button is left alone`);
+    assert.equal(h.key(key, {}, button).prevented, false, `${key === ' ' ? 'Space' : key} on the button is left alone`);
   }
   assert.equal(h.row(2).hasAttribute('data-expanded'), true);
   h.cell(2).focus();

@@ -6,9 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createPipeline, keywordParts } from '../../visualizer/public/js/pipeline.js';
+import { keywordParts } from '../../visualizer/public/js/pipeline.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
 import { installTree, TreeEl } from './fixtures/tree-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
 
 const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 const parse = (text) => [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
@@ -57,17 +59,16 @@ function run(later = () => []) {
   ]);
 }
 
-function mount() {
-  installTree();
-  const root = new TreeEl('div');
-  const pipeline = createPipeline(root);
+// the row is an island: rendered in happy-dom, read through the fixture's tree (fixtures/flow.js)
+async function mount() {
+  const { root, pipeline } = await flowMount({ text: 'node' });
   pipeline.render(run());
   return (id) => root.querySelector(`[data-node="${id}"]`);
 }
 // a node's children as they are laid out: text, or the tag of an element
 const pieces = (node) => node.childNodes.map((n) => (n.nodeType === 3 ? n.textContent : `<${n.tagName.toLowerCase()}>`));
 
-test('a name wraps between its words, the status goes under a name it does not fit beside, and only a word wider than the card breaks', () => {
+test('a name wraps between its words, the status goes under a name it does not fit beside, and only a word wider than the card breaks', { skip: islandsSkip }, async () => {
   const head = rule('.agent-head');
   assert.match(head, /display: flex;/);
   assert.match(head, /flex-wrap: wrap;/, 'in a row that cannot wrap the name is squeezed beside the badge and breaks inside a word');
@@ -93,7 +94,7 @@ test('a name wraps between its words, the status goes under a name it does not f
   assert.match(rule('.badge'), /white-space: nowrap/);
 
   // a custom agent's name is its author's text, in one text node the browser wraps at its spaces
-  const card = mount();
+  const card = await mount();
   assert.deepEqual(pieces(card('a11y').querySelector('h3')), ['Accessibility Reviewer']);
   assert.deepEqual(card('a11y').querySelector('.agent-head').children.map((n) => n.className), ['', 'badge status'], 'name, then status');
   // one long word is not shortened in code, and is whole in the tooltip however the card breaks it
@@ -101,7 +102,7 @@ test('a name wraps between its words, the status goes under a name it does not f
   assert.equal(card('i18n').querySelector('h3').title, `${ONE_WORD}: Checks the translations`);
 });
 
-test('what the agent does is never cut: it wraps, the lane count in one piece with its separator behind the text', () => {
+test('what the agent does is never cut: it wraps, the lane count in one piece with its separator behind the text', { skip: islandsSkip }, async () => {
   const lines = targets('.role');
   assert.ok(lines.length > 0);
   for (const r of lines) {
@@ -113,7 +114,7 @@ test('what the agent does is never cut: it wraps, the lane count in one piece wi
   assert.match(rule('.role-lanes > span'), /white-space: nowrap/, '"2 lanes" is not split');
   assert.match(rule('.pipeline[data-wide="true"] .role-lanes'), /display: none/, 'a crowded row still leaves the count to the lanes list');
 
-  const card = mount();
+  const card = await mount();
   const role = card('dwight').querySelector('.role');
   assert.deepEqual(role.childNodes.map((n) => [n.className ?? '#text', n.textContent]), [['#text', 'Writes the code'], ['role-lanes', '\u00a0\u00b7 2 lanes']]);
   // the separator holds on to the text before it; the line breaks after it, before the count
@@ -124,7 +125,7 @@ test('what the agent does is never cut: it wraps, the lane count in one piece wi
   assert.deepEqual(pieces(card('a11y').querySelector('.role')), ['Checks the pages with a screen reader']);
 });
 
-test('a keyword breaks after an underscore, never inside a word: closed and in the opened list', () => {
+test('a keyword breaks after an underscore, never inside a word: closed and in the opened list', { skip: islandsSkip }, async () => {
   assert.deepEqual(keywordParts('REPORT_READY'), ['REPORT_', 'READY']);
   assert.deepEqual(keywordParts('TASK_COMPLETE'), ['TASK_', 'COMPLETE']);
   assert.deepEqual(keywordParts('NO_SECURITY_ISSUES'), ['NO_', 'SECURITY_', 'ISSUES']);
@@ -133,7 +134,7 @@ test('a keyword breaks after an underscore, never inside a word: closed and in t
   assert.deepEqual(keywordParts('A__B_'), ['A_', '_', 'B_']);
   for (const k of ['REPORT_READY', 'A__B_', 'BLOCKED']) assert.equal(keywordParts(k).join(''), k);
 
-  const card = mount();
+  const card = await mount();
   const word = (id) => card(id).querySelector('.fact-keyword').querySelector('.meta-value').firstElementChild;
   assert.deepEqual(pieces(word('michael')), ['REPORT_', '<wbr>', 'READY'], 'text nodes and a break opportunity, no markup from a string');
   assert.equal(word('michael').textContent, 'REPORT_READY', 'read and copied as the keyword it is');
@@ -158,10 +159,8 @@ test('a keyword breaks after an underscore, never inside a word: closed and in t
   assert.match(rule('.agent-more[open] .meta-value'), /min-width: 0/);
 });
 
-test('a card drawn again replaces its role line and its keyword in place', () => {
-  installTree();
-  const root = new TreeEl('div');
-  const pipeline = createPipeline(root);
+test('a card drawn again replaces its role line and its keyword in place', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await flowMount({ text: 'node' });
   const card = root.querySelector('[data-node="dwight"]');
   const role = card.querySelector('.role');
   const keyword = card.querySelector('.fact-keyword');

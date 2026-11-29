@@ -16,7 +16,8 @@ import {
 } from '../../visualizer/public/js/context.js';
 import { createProjectRegistry } from '../../src/core/projects.js';
 import { createContext } from '../../src/core/context/index.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { installDom } from './fixtures/fake-dom.js';
+import { contextProbe } from './fixtures/context-probe.js';
 
 const PUBLIC = fileURLToPath(new URL('../../visualizer/public/', import.meta.url));
 const html = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
@@ -290,11 +291,8 @@ function stubBudget(settings, model, used) {
 }
 
 function harness({ nav = NAV(), answers = {}, held = [], late = [], reject = [], plannerModel } = {}) {
-  const $ = installDom();
-  const close = new FakeEl();
-  $('context-dialog').querySelectorAll = () => [close];
-  $('context-dialog').querySelector = () => close;
-  $('context-line').isConnected = true;
+  const page$ = installDom();
+  page$('context-line').isConnected = true;
   const requests = [];
   const waiting = new Map();
   const server = {
@@ -349,6 +347,7 @@ function harness({ nav = NAV(), answers = {}, held = [], late = [], reject = [],
   let navDoc = nav;
   const confirms = [];
   const panel = createContextPanel({ getProjects: () => navDoc, confirm: (c) => confirms.push(c), ...(plannerModel ? { plannerModel } : {}) });
+  const { $, close, isFocused } = contextProbe(panel.store, page$);
   const tick = () => new Promise((r) => setTimeout(r, 10));
   const release = async (key) => {
     waiting.get(key)?.();
@@ -364,7 +363,7 @@ function harness({ nav = NAV(), answers = {}, held = [], late = [], reject = [],
     await $('context-line').fire('click');
     await tick();
   };
-  return { $, panel, requests, server, tick, release, scope, open, close, confirms, held, late, waiting, setNav: (d) => { navDoc = d; } };
+  return { $, panel, requests, server, tick, release, scope, open, close, confirms, held, late, waiting, isFocused, setNav: (d) => { navDoc = d; } };
 }
 
 test('indicator: shown with the chat document on 200, hidden on 404, in single mode and without a chat', async () => {
@@ -425,16 +424,15 @@ test('drawer: summary, one block per section with its verbatim text, and the Tea
   assert.deepEqual(['aria-valuenow', 'aria-valuemax', 'aria-valuetext'].map((k) => meter.getAttribute(k)), ['1053', '20000', h.$('context-usage').textContent]);
   assert.deepEqual([h.$('context-window-note').hidden, h.$('context-capped').hidden], [true, true], 'a known window, nothing capped');
   assert.equal(h.$('context-developer-usage').textContent, '≈450 of 1,280 tokens (35% of the brief\'s budget) · Automatic, 128,000-token window (assumed)');
-  assert.equal(h.$('context-developer').childNodes[0].childNodes[0].childNodes[2].textContent, '≈8 tokens');
+  // the blocks as the drawer shows them (context-store.js views; the island draws them as text, keyboard-scrollable)
+  assert.equal(h.$('context-developer').childNodes[0].size, '≈8 tokens');
   const blocks = h.$('context-sections').childNodes;
   assert.deepEqual(blocks.map((b) => b.dataset.section), ['notes', 'recent']);
-  const [summary, note, pre] = blocks[1].childNodes;
-  assert.deepEqual(summary.childNodes.map((x) => x.textContent), ['This chat - recent turns', 'Exact', '≈10 tokens']);
-  assert.equal(note.textContent, 'Exact text the next turn receives.');
-  assert.equal(pre.textContent, '#5 [success] add login\n<b>not html</b>', 'set as text, never parsed');
-  assert.equal(pre.tabIndex, 0);
+  assert.deepEqual([blocks[1].title, blocks[1].kind, blocks[1].size], ['This chat - recent turns', 'Exact', '≈10 tokens']);
+  assert.equal(blocks[1].note, 'Exact text the next turn receives.');
+  assert.equal(blocks[1].text, '#5 [success] add login\n<b>not html</b>', 'handed on as text, never parsed');
   assert.equal(h.$('context-developer-section').hidden, false);
-  assert.equal(h.$('context-developer').childNodes[0].childNodes[2].textContent, 'Notes: Use tabs.\n#5 [success] add login');
+  assert.equal(h.$('context-developer').childNodes[0].text, 'Notes: Use tabs.\n#5 [success] add login');
   assert.equal(h.$('context-restore').hidden, true, 'no marker, nothing to restore');
   assert.equal(h.$('context-cross').checked, true);
   assert.equal(h.$('context-notes').value, 'Use tabs.');
@@ -464,9 +462,9 @@ test('a pipeline chat shows readable summaries and no developer brief', async ()
   await h.open();
   assert.equal(h.$('context-engine').textContent, 'Pipeline');
   assert.equal(h.$('context-developer-section').hidden, true);
-  const [summary, note] = h.$('context-sections').childNodes[0].childNodes;
-  assert.equal(summary.childNodes[1].textContent, 'Summary');
-  assert.match(note.textContent, /readable summary .* not the literal text/);
+  const [block] = h.$('context-sections').childNodes;
+  assert.equal(block.kind, 'Summary');
+  assert.match(block.note, /readable summary .* not the literal text/);
 });
 
 test('a pipeline chat reads its document with the planner pick; without one the window is unknown and nothing can be set per model', async () => {
@@ -643,7 +641,7 @@ test('budget: Reset to default removes the override that applies, else the proje
   assert.deepEqual(h.requests.filter((r) => r.method === 'POST').at(-1).body, { budget: null });
   assert.deepEqual(h.server.budget, RULE);
   assert.equal(h.$('context-budget-reset').disabled, true, 'at the default nothing is left to reset');
-  assert.equal(globalThis.document.activeElement, h.$('context-budget-value'), 'the focus leaves the button that is off now');
+  assert.ok(h.isFocused(h.$('context-budget-value')), 'the focus leaves the button that is off now');
 });
 
 test('budget: out-of-range values are refused here, a refused save keeps the draft and says why', async () => {
@@ -670,7 +668,7 @@ test('budget: out-of-range values are refused here, a refused save keeps the dra
   assert.equal(h.$('context-budget-status').textContent, 'Invalid budget');
   assert.equal(h.$('context-budget-status').dataset.tone, 'error');
   assert.equal(h.$('context-budget-value').value, '200000', 'the draft stays');
-  assert.equal(globalThis.document.activeElement, h.$('context-budget-value'));
+  assert.ok(h.isFocused(h.$('context-budget-value')));
 });
 
 test('Start fresh asks inline first; Restore shows only with a marker; both re-render from the answer', async () => {
@@ -683,19 +681,15 @@ test('Start fresh asks inline first; Restore shows only with a marker; both re-r
   assert.equal(h.$('context-reset-confirm').hidden, false);
   assert.equal(h.$('context-reset').getAttribute('aria-expanded'), 'true');
   assert.match(h.$('context-reset-question').textContent, /Leave the 5 earlier turns of this chat out of the next turns\? They are also left out of what the other chats of this project see of this chat\. Project notes and project memory stay/);
-  assert.equal(globalThis.document.activeElement, h.$('context-reset-cancel'));
+  assert.ok(h.isFocused(h.$('context-reset-cancel')));
   await h.$('context-reset-cancel').fire('click');
   assert.equal(h.$('context-reset-confirm').hidden, true);
   assert.equal(h.requests.length, before);
-  assert.equal(globalThis.document.activeElement, h.$('context-reset'));
+  assert.ok(h.isFocused(h.$('context-reset')));
 
   await h.$('context-reset').fire('click');
-  // a block the human opened stays open across the rebuild; a real childNodes is a NodeList, without filter()
-  const list = h.$('context-sections').childNodes;
-  list[0].open = true;
-  h.$('context-sections').childNodes = { length: list.length, item: (i) => list[i], [Symbol.iterator]: () => list[Symbol.iterator]() };
+  // a block the human opened stays open across the rebuild: context-island.test.js
   await h.$('context-reset-ok').fire('click');
-  assert.equal(h.$('context-sections').childNodes[0].open, true);
   const post = h.requests[before];
   assert.deepEqual([post.method, post.url, post.body, post.headers['X-Scranton-Client']], ['POST', '/api/projects/core/chats/a/context/reset', {}, '1']);
   assert.equal(h.$('context-reset-confirm').hidden, true);
@@ -709,7 +703,7 @@ test('Start fresh asks inline first; Restore shows only with a marker; both re-r
   assert.deepEqual([restore.method, restore.url, restore.body], ['POST', '/api/projects/core/chats/a/context/restore', {}]);
   assert.equal(h.$('context-restore').hidden, true);
   assert.equal(h.$('context-line-text').textContent, `Context: 5 turns · 2 other chats · notes${T}`);
-  assert.equal(globalThis.document.activeElement, h.$('context-reset'), 'the focus leaves the button that went');
+  assert.ok(h.isFocused(h.$('context-reset')), 'the focus leaves the button that went');
 });
 
 test('Escape leaves the inline confirmation first, then closes; the focus goes back to the indicator', async () => {
@@ -726,7 +720,8 @@ test('Escape leaves the inline confirmation first, then closes; the focus goes b
   await h.$('context-dialog').fire('cancel', { preventDefault() { prevented = true; } });
   assert.equal(prevented, false, 'nothing unsaved: the browser closes it');
   h.$('context-dialog').close();
-  assert.equal(globalThis.document.activeElement, h.$('context-line'));
+  assert.equal(h.$('context-dialog').open, false);
+  // the focus goes back to the indicator that opened the drawer: Astryx's Drawer returns it there
 
   await h.open();
   h.$('context-notes').value = 'draft';
@@ -811,8 +806,8 @@ test('wording: one token is "≈1 token" wherever a count is printed with the wo
   h.server.chats.a = chatDoc({ sections: [{ id: 'notes', title: 'Project notes', chars: 1, tokens: 1, text: 'x', exact: true }], developer: { ...chatDoc().developer, tokens: 1 } });
   await h.scope('a');
   await h.open();
-  assert.equal(h.$('context-sections').childNodes[0].childNodes[0].childNodes[2].textContent, '≈1 token');
-  assert.equal(h.$('context-developer').childNodes[0].childNodes[0].childNodes[2].textContent, '≈1 token');
+  assert.equal(h.$('context-sections').childNodes[0].size, '≈1 token');
+  assert.equal(h.$('context-developer').childNodes[0].size, '≈1 token');
 });
 
 test('a reply for the chat that was on screen before is dropped', async () => {
@@ -867,19 +862,25 @@ test('an unreadable 200 keeps the routes and says so', async () => {
   assert.equal(h.$('context-error').textContent, UNREADABLE);
 });
 
-// every write of a node's text, to tell a rewrite of the same alert from a new one
-function writes(node) {
+// every change of what an element of the drawer says, to tell a rewrite of the same alert from a new one; the
+// island rewrites a text only when it changed, so its changes are its writes
+function writes(h, id) {
   const seen = [];
-  let v = node.textContent;
-  Object.defineProperty(node, 'textContent', { get: () => v, set: (x) => { v = x; seen.push(x); }, configurable: true });
+  let v = h.$(id).textContent;
+  h.panel.store.subscribe(() => {
+    const now = h.$(id).textContent;
+    if (now !== v) seen.push(now);
+    v = now;
+  });
   return seen;
 }
+const drawer = () => fs.readFileSync(path.join(PUBLIC, '..', 'src', 'context', 'context-drawer.jsx'), 'utf8');
 
 const TRUNCATED = 'Some turns were shortened or left out to fit the limits.';
 
 test('flags: truncated says turns were shortened or left out, in a quiet tone; degraded stays loud', async () => {
   assert.equal(flagsText(parseChatContext(chatDoc({ truncated: true }))), TRUNCATED);
-  assert.match(html, /id="context-truncated" data-tone="quiet" hidden>Shortened</);
+  assert.match(drawer(), /\{c\.truncated && <Badge id="context-truncated" variant="neutral" label="Shortened" \/>\}/, 'quiet, and only when it is so');
   const h = harness();
   h.server.chats.a = chatDoc({ truncated: true });
   await h.scope('a');
@@ -896,8 +897,8 @@ test('flags: truncated says turns were shortened or left out, in a quiet tone; d
 test('an alert is written once: typing in the notes and sidebar polls do not announce it again; it clears once', async () => {
   const answers = {};
   const h = harness({ answers });
-  const chat = writes(h.$('context-error'));
-  const project = writes(h.$('context-project-error'));
+  const chat = writes(h, 'context-error');
+  const project = writes(h, 'context-project-error');
   // a document first, so the project form (inside the content) is on screen
   await h.scope('a');
   Object.assign(answers, { 'a:get': [500, { error: 'boom' }], 'project:get': [503, { error: 'project boom' }] });
@@ -958,11 +959,12 @@ test('wording: a reset also hides this chat from the other chats; notes reach th
   const q = resetQuestion(parseChatContext(chatDoc()));
   assert.match(q, /also left out of what the other chats of this project see of this chat/);
   assert.doesNotMatch(q, /other chats stay as they are/);
-  const hint = /id="context-notes-hint">([^<]*)</.exec(html)[1];
+  const view = drawer();
+  const hint = /id="context-notes-hint">\s*([^<]*?)\s*</.exec(view)[1];
   // a v2 pack cuts notes that do not fit in half of the budget (context-budget-contract I3)
   assert.equal(hint, 'The Team planner gets them in full while they fit in half of its budget, below the request it comes with; other roles and Pipeline chats get a shortened copy. Empty clears them.');
-  assert.match(html, /<textarea id="context-notes"[^>]*maxlength="16000"/);
-  assert.match(html, /id="context-notes-count">0 \/ 16,000 · ≈0 tokens</);
+  assert.match(view, /<TextArea id="context-notes"[^>]*htmlMaxLength=\{16000\}/);
+  assert.equal(notesCount(''), '0 / 16,000 · ≈0 tokens');
 });
 
 test('notes keep the bidi marks the user typed; only displayed server text is stripped', async () => {
@@ -982,23 +984,19 @@ test('notes keep the bidi marks the user typed; only displayed server text is st
   assert.deepEqual(h.requests.find((r) => r.key === 'project:notes').body, { text: `${typed}!` });
 });
 
-test('every id inside the context drawer is used by the panel or referenced by the markup', () => {
-  const start = html.indexOf('<dialog class="drawer drawer-wide" id="context-dialog"');
-  const dialog = html.slice(start, html.indexOf('</dialog>', start));
-  const src = fs.readFileSync(path.join(PUBLIC, 'js', 'context-panel.js'), 'utf8');
-  const refs = new Set([...dialog.matchAll(/(?:aria-labelledby|aria-describedby|aria-controls|for)="([^"]+)"/g)].flatMap((m) => m[1].split(' ')));
-  const ids = [...dialog.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
-  assert.ok(ids.length > 30);
-  for (const id of ids) assert.ok(src.includes(`$('${id}')`) || refs.has(id), `#${id} is never filled nor referenced`);
+test('every id the ARIA of the drawer names is in the drawer', () => {
+  const view = drawer();
+  const ids = new Set([...view.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  assert.ok(ids.size > 30);
+  const refs = [...view.matchAll(/(?:aria-labelledby|aria-describedby|aria-controls)="([^"]+)"/g)].flatMap((m) => m[1].split(' '));
+  for (const id of refs) assert.ok(ids.has(id) || /-title$/.test(id), `#${id} is named but not drawn`);
 });
 
 test('every status line of the drawer is filled by one of the changes', async () => {
-  const start = html.indexOf('<dialog class="drawer drawer-wide" id="context-dialog"');
-  const dialog = html.slice(start, html.indexOf('</dialog>', start));
-  const ids = [...dialog.matchAll(/id="([^"]+)" role="status"/g)].map((m) => m[1]);
+  const ids = [...drawer().matchAll(/<StatusLine id="([^"]+)"/g)].map((m) => m[1]);
   assert.ok(ids.length >= 3);
   const h = harness();
-  const seen = Object.fromEntries(ids.map((id) => [id, writes(h.$(id))]));
+  const seen = Object.fromEntries(ids.map((id) => [id, writes(h, id)]));
   await h.scope('a');
   await h.open();
   h.$('context-cross').checked = false;
@@ -1029,7 +1027,8 @@ test('a second click while a change is on its way sends one request only', async
   assert.equal(h.$('context-reset-ok').disabled, true);
   await h.release('a:reset');
   assert.deepEqual(h.requests.filter((r) => r.method === 'POST').map((r) => r.key), ['a:reset']);
-  assert.equal(h.$('context-reset-ok').disabled, false);
+  assert.equal(h.$('context-reset-confirm').hidden, true, 'the answer closes the question');
+  assert.equal(h.$('context-reset').disabled, false, 'and nothing is left waiting');
 });
 
 test('closing while a notes save is on its way: no older read overwrites the saved notes, and a failure is not lost', async () => {
@@ -1104,8 +1103,9 @@ test('a failed notes or sharing change while a re-read of the chat is on its way
       h.held.length = 0;
       if (how === 'refused') answers[key] = [409, { error: 'conflict' }];
       else reject.push(key);
-      const where = h.$(kind === 'notes' ? 'context-notes-error' : 'context-cross-status');
-      const seen = writes(where);
+      const whereId = kind === 'notes' ? 'context-notes-error' : 'context-cross-status';
+      const where = h.$(whereId);
+      const seen = writes(h, whereId);
       if (kind === 'notes') {
         h.$('context-notes').value = 'Use spaces.';
         await h.$('context-notes').fire('input');
@@ -1177,14 +1177,14 @@ test('a failed reset closes the confirmation, shows the error once and keeps the
   const h = harness({ answers: { 'a:reset': [500, { error: 'reset boom' }] } });
   await h.scope('a');
   await h.open();
-  const status = writes(h.$('context-action-status'));
+  const status = writes(h, 'context-action-status');
   await h.$('context-reset').fire('click');
   await h.$('context-reset-ok').fire('click');
   h.$('context-notes').value = 'x';
   await h.$('context-notes').fire('input');
   h.panel.render();
   assert.equal(h.$('context-reset-confirm').hidden, true);
-  assert.equal(globalThis.document.activeElement, h.$('context-reset'));
+  assert.ok(h.isFocused(h.$('context-reset')));
   assert.equal(status.filter((t) => t === 'reset boom').length, 1);
   assert.equal(h.$('context-action-status').textContent, 'reset boom');
   assert.equal(h.$('context-error').hidden, true, 'the chat document itself is fine');
@@ -1482,10 +1482,10 @@ test('AGENTS.md in the drawer: the line and the nested paths as plain text; none
   assert.match(both.$('context-instructions').textContent, /^Repository instructions: AGENTS\.md/);
 });
 
-test('AGENTS.md markup: a quiet line and a disclosure in the Project section, both hidden until the server says', () => {
-  const start = html.indexOf('<form class="keyform" id="context-project"');
-  const project = html.slice(start, html.indexOf('</form>', start));
-  assert.match(project, /<p class="hint" id="context-instructions" hidden><\/p>/);
-  assert.match(project, /<details class="context-block" id="context-instructions-nested" hidden>/);
-  assert.match(project, /<pre class="context-text" id="context-instructions-paths" tabindex="0" aria-label="[^"]+"><\/pre>/);
+test('AGENTS.md markup: a quiet line and a disclosure in the Project section, both only once the server says', () => {
+  const view = fs.readFileSync(path.join(PUBLIC, '..', 'src', 'context', 'context-drawer.jsx'), 'utf8');
+  const project = view.slice(view.indexOf('<form id="context-project"'), view.indexOf('</form>', view.indexOf('<form id="context-project"')));
+  assert.match(project, /\{c\.instructions && <Text type="supporting" display="block" id="context-instructions">\{c\.instructions\}<\/Text>\}/);
+  assert.match(project, /\{c\.instructionsPaths && \(\s*<Collapsible id="context-instructions-nested" defaultIsOpen=\{false\}/);
+  assert.match(project, /id="context-instructions-paths" tabIndex=\{0\} aria-label="AGENTS\.md files in subfolders"/);
 });

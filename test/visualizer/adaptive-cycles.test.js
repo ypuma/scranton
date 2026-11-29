@@ -13,6 +13,7 @@ import { milestoneColumn, teamBoard } from '../../visualizer/public/js/activity-
 import { attemptText } from '../../visualizer/public/js/board.js';
 import { typeLabel } from '../../visualizer/public/js/log.js';
 import { installTree } from './fixtures/tree-dom.js';
+import { dashboardProbe } from './fixtures/dashboard-probe.js';
 
 const RUN = 'run-adaptive';
 
@@ -117,9 +118,9 @@ test('the breaker tile: cycle, verdict and reason, no progress X of N, tokens of
   assert.deepEqual([breakerTile(tripped).value, breakerTile(tripped).tripped], ['Budget used', true]);
 
   // rendered: plain text in the tile, the reason in full in its title, the alert headed by the contract title
-  const $ = installTree();
-  for (const cls of ['pill-glyph', 'pill-text']) $('run-status').append(Object.assign(document.createElement('span'), { className: cls }));
+  const page$ = installTree();
   const dash = createDashboard();
+  const $ = dashboardProbe(dash, page$);
   const evil = add(s, e, [check({ cycle: 3, verdict: 'stalled', reason: '<img src=x onerror=alert(1)> again', stalledCycles: 2 })]);
   const asked = add(evil, e, [
     ['circuit_breaker', { milestoneId: 'm1', state: 'tripped', cause: 'stalled', failedCycles: 3, maxFailedCycles: 12, stalledCycles: 2, maxStalledCycles: 2 }],
@@ -211,13 +212,15 @@ test('run settings: cycle limit 1..50, cycles without progress 1..10, token budg
 });
 
 test('the run settings are labelled as the contract says', () => {
+  // the New run drawer is an island; buildRunRequest names the fields as the contract does
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  assert.match(view, /<TextInput id="f-cycles" label="Cycle limit \(safety\)" value=\{f\.cycles\} placeholder="12"/);
+  assert.match(view, /<TextInput id="f-stalled" label="Stop after N cycles without progress" value=\{f\.stalled\} placeholder="2"/);
+  assert.match(view, /<TextInput id="f-budget" label="Token budget per milestone" isOptional value=\{f\.budget\} placeholder="500000"/);
+  assert.match(readFileSync(new URL('../../visualizer/public/js/run-form-store.js', import.meta.url), 'utf8'),
+    /maxCycles: f\.cycles, maxStalledCycles: f\.stalled, milestoneTokenBudget: f\.budget,/);
   const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  assert.match(html, /<label for="f-cycles">Cycle limit \(safety\)<\/label>/);
-  assert.match(html, /id="f-cycles" name="maxCycles"[^>]*placeholder="12"/);
-  assert.match(html, /<label for="f-stalled">Stop after N cycles without progress<\/label>/);
-  assert.match(html, /id="f-stalled" name="maxStalledCycles"[^>]*placeholder="2"/);
-  assert.match(html, /id="f-budget" name="milestoneTokenBudget"[^>]*placeholder="500000"/);
-  assert.doesNotMatch(html, /Max failed cycles/);
+  assert.doesNotMatch(html + view, /Max failed cycles/);
 });
 
 test('the demo shows a progress check and a stalled trip', () => {

@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createControlPanel } from '../../visualizer/public/js/control-panel.js';
-import { createPipelineForm } from '../../visualizer/public/js/pipeline-form.js';
+import { createPipelineFormStore } from '../../visualizer/public/js/pipeline-form-store.js';
+import { runProbe } from './fixtures/run-probe.js';
+import { panelsProbe } from './fixtures/panels-probe.js';
+import { topbarProbe } from './fixtures/topbar-probe.js';
 import { createState } from '../../visualizer/public/js/state.js';
 import { installDom } from './fixtures/fake-dom.js';
 import { harness as drawerHarness, CONTROL as TEAM_CONTROL } from './fixtures/run-drawer.js';
@@ -31,7 +34,7 @@ function harness({
   detect = DETECT, info = INFO, answer = { ok: true, status: 202, data: { ok: true, runId: 'abc123def456' } },
   build = { status: 202, data: { ok: true } }, timers = globalThis,
 } = {}) {
-  const $ = installDom();
+  const page$ = installDom();
   const kept = new Map();
   globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, String(v)) };
   const posts = [];
@@ -49,10 +52,12 @@ function harness({
     return { ok: true, status: 200, json: async () => structuredClone(CONTROL) };
   };
   const stub = { setHumanWhere() {}, setRunMode() {} };
+  const pipe = createPipelineFormStore({ timers });
   const panel = createControlPanel({
     dashboard: stub, pipeline: stub, lanes: stub, models: null, getState: () => createState(),
-    url: () => '/api/control', pipelineForm: createPipelineForm({ timers }),
+    url: () => '/api/control', pipelineForm: pipe,
   });
+  const $ = runProbe({ form: panel.runForm, pipe, submit: panel.submitRun }, panelsProbe(panel.panels, topbarProbe(panel.topbar, page$)));
   const sent = [];
   // ack: the human ticks the trusted host acknowledgement; only a run on the host reads it
   const open = async ({ ack = true } = {}) => {
@@ -70,16 +75,13 @@ function harness({
   };
   // the human picks 'scranton', 'docker' or 'host'; like real radio buttons, the others go off
   const pick = async (mode) => {
-    for (const m of ['scranton', 'docker', 'host']) $(`pf-${m}`).checked = m === mode;
-    await $(`pf-${mode}`).fire('change');
+    $(`pf-${mode}`).checked = true;
   };
-  // a setup or check row: its inputs as the row builds them
+  // a setup or check row: its inputs by the ids the island gives them
   const row = (list, i) => {
     const li = $(list).childNodes[i];
-    const top = li.childNodes[0];
-    return {
-      li, id: top.childNodes[1], toggle: top.childNodes[list === 'pf-setup' ? 2 : 4].childNodes[0], command: li.childNodes[2],
-      error: li.childNodes.find((n) => n.className === 'form-status pf-row-error'),
+    return li && {
+      li, id: $(`${li.key}-id`), toggle: $(`${li.key}-${list === 'pf-setup' ? 'network' : 'required'}`), command: $(`${li.key}-cmd`), error: $(`${li.key}-error`),
     };
   };
   const submit = () => $('run-form').fire('submit');
@@ -586,12 +588,12 @@ test('Scranton sandbox: first and default, with Block network off, its low hint 
   assert.deepEqual([h.$('pf-image-row').hidden, h.$('pf-trust-row').hidden, h.$('pf-build').hidden], [true, true, true]);
   await h.submit();
   assert.deepEqual(h.sent[0].sandbox, { mode: 'scranton', windowsMode: 'low' });
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  const group = html.slice(html.indexOf('aria-label="Where the checks run"'), html.indexOf('<div class="pf-sandbox-state">'));
-  assert.deepEqual([...group.matchAll(/name="pf-sandbox" value="([a-z]+)"/g)].map((m) => m[1]), ['scranton', 'docker', 'host'], 'Scranton first');
-  assert.match(group, /<input type="radio" name="pf-sandbox" value="scranton" id="pf-scranton" checked><span>Scranton sandbox /);
-  assert.match(group, /<input type="checkbox" id="pf-strict" aria-describedby="pf-strict-hint"><span>Block network \(strict\) /);
-  assert.ok(group.includes(`<span class="hint" id="pf-strict-hint">${LOW_HINT}</span>`));
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const group = view.slice(view.indexOf('label="Where the checks run"'), view.indexOf('id="pf-sandbox-status"'));
+  assert.deepEqual([...group.matchAll(/<RadioListItem id="pf-([a-z]+)" value="([a-z]+)"/g)].map((m) => m[2]), ['scranton', 'docker', 'host'], 'Scranton first');
+  assert.match(group, /<RadioListItem id="pf-scranton" value="scranton" label="Scranton sandbox"/);
+  assert.match(group, /<CheckboxInput id="pf-strict" label=\{<>Block network \(strict\) /);
+  assert.ok(group.includes('description={p.strictHint}'), 'the hint follows the Windows mode, LOW_HINT by default (checked above)');
 });
 
 // guards the strict listener (strictPick), windowsMode() in build() and WINDOWS_MODE_HINT in sync()
@@ -787,11 +789,12 @@ test('execution: evidence checks and guidance are sent explicitly, reset when th
   h.$('pf-guidance').checked = true;
   await h.submit();
   assert.deepEqual([h.sent[2].demo, h.sent[2].grounding, h.sent[2].guidance], [true, 'enforce', true]);
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  for (const s of ['<option value="enforce" selected>Enforce - reject output that is not backed by evidence</option>',
-    '<option value="observe">Observe only - record and score, reject nothing</option>', '<label for="pf-grounding">Evidence checks</label>',
-    '<input type="checkbox" id="pf-guidance" aria-describedby="pf-guidance-hint"><span>Procedural guidance (experimental) <span class="hint" id="pf-guidance-hint">Adds situational advice to the models\' prompts. Off by default until a graph has been validated.</span>']) {
-    assert.ok(html.includes(s), s);
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  for (const s of ["{ value: 'enforce', label: 'Enforce - reject output that is not backed by evidence' }",
+    "{ value: 'observe', label: 'Observe only - record and score, reject nothing' }", '<Selector id="pf-grounding" label="Evidence checks"',
+    '<CheckboxInput id="pf-guidance" label="Procedural guidance (experimental)"',
+    'description="Adds situational advice to the models\' prompts. Off by default until a graph has been validated."']) {
+    assert.ok(view.includes(s), s);
   }
 });
 
@@ -861,10 +864,10 @@ test('demo scenario: the evidence demo holds Evidence checks on Enforce and give
   assert.deepEqual(state(), held);
   await demoOn(h, false);
   assert.deepEqual(state(), free('enforce'), 'a new drawer starts from the default, not the old Observe only');
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  for (const s of ['<option value="parallel">Parallel steps</option>\n              <option value="evidence">Evidence checks</option>',
-    '</select>\n              <span class="hint" id="pf-grounding-hint" hidden>The evidence demo needs Enforce.</span>']) {
-    assert.ok(html.includes(s), s);
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  for (const s of ["{ value: 'parallel', label: 'Parallel steps' },\n  { value: 'evidence', label: 'Evidence checks' }",
+    "description={p.groundingHeld ? 'The evidence demo needs Enforce.' : undefined}"]) {
+    assert.ok(view.includes(s), s);
   }
 });
 
@@ -910,8 +913,8 @@ test('demo scenario: the trusted host needs no acknowledgement for a demo, says 
   await h.pick('host');
   assert.equal(h.$('pf-trust-demo').hidden, false);
   assert.notEqual(document.activeElement, h.$('pf-trust'), 'focus does not go to a hidden checkbox');
-  assert.match(readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8'),
-    /<p class="hint pf-note" id="pf-trust-demo" hidden>No acknowledgement is needed for the demo: only the bundled sample project runs/);
+  assert.match(readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8'),
+    /<Hint id="pf-trust-demo">No acknowledgement is needed for the demo: only the bundled sample project runs/);
   assert.notEqual(document.activeElement, h.$('pf-trust'), 'focus does not go to a hidden checkbox');
   assert.equal(h.$('pf-image').disabled, true, 'the image is a Docker setting');
   assert.equal(h.$('pf-trust').checked, false);

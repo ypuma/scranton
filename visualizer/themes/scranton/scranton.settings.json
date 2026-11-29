@@ -1,0 +1,39 @@
+{
+  "name": "scranton",
+  "like": "neutral",
+  "mode": "dark-only",
+  "settings": [
+    {
+      "thing": "accent",
+      "value": "#f1f1f1",
+      "source": "dial"
+    },
+    {
+      "thing": "font",
+      "value": "\"Geist\", system-ui, sans-serif",
+      "source": "dial"
+    },
+    {
+      "thing": "success",
+      "value": "#4cc38a",
+      "source": "dial"
+    },
+    {
+      "thing": "danger",
+      "value": "#ff7b72",
+      "source": "dial"
+    },
+    {
+      "thing": "warning",
+      "value": "#f0b849",
+      "source": "dial"
+    },
+    {
+      "thing": "info",
+      "value": "#6ea8fe",
+      "source": "dial"
+    }
+  ],
+  "palette": "367db9a862eba52a365907bf13e5665aa5612c24a008dcf121c93e906c9aed3d",
+  "lifted": []
+}

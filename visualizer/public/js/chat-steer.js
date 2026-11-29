@@ -10,13 +10,6 @@ import { scopedUrl } from './scope.js';
 import { shortcut } from './platform.js';
 import { theName } from './state.js';
 
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-
 // onChange(): something a composer did changed what the page shows (a send, a queued message going stale).
 export function createSteering({ getState, getControl, refresh, url = (suffix) => scopedUrl(null, suffix), onChange = () => {} }) {
   const mounts = [];
@@ -62,75 +55,68 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
     return entries;
   }
 
-  // One composer. e: { form, to, text, count, send, block, status }.
+  // One composer, without the DOM: a store its island draws (visualizer/src/chat/steer-composer.jsx).
   // shown({ enabled, alive }): whether the form is on screen (default: wherever this page may send at all).
   // unseen(): the status line is out of sight right now. onSent(): the server took a message of this composer.
-  function mount(e, { shown = (x) => x.enabled, unseen = () => false, onSent = () => {} } = {}) {
-    let recipientsKey = '';
+  // ids: the element ids its island gives the form and its parts { form, to, text, count, send, block, status }.
+  // -> { snapshot, subscribe, setText, setTo, submit, compose(id), seen(), render, status, reset }
+  function mount({ ids, shown = (x) => x.enabled, unseen = () => false, onSent = () => {} } = {}) {
+    const listeners = new Set();
+    let to = '';
+    let text = '';
+    let line = { text: '', tone: '', unseen: false };
+    let invalid = { to: false, text: false };
+    let focus = { to: null, seq: 0 };
+    let snap = null;
+    const want = (field) => { focus = { to: field, seq: focus.seq + 1 }; };
 
-    function status(text, tone = '') {
-      if (e.status.textContent === text && e.status.dataset.tone === tone) return;
-      e.status.textContent = text;
-      e.status.dataset.tone = tone;
+    function compute() {
+      return {
+        ids, shown: shown({ enabled, alive }), enabled, off: Boolean(blocked),
+        block: blocked || `${shortcut('Enter')} sends`,
+        recipients: recipients.map((r) => ({ id: r.id, label: `${r.name ?? r.id} (${r.status})` })),
+        to, toDisabled: !recipients.length || sending,
+        text, count: `${text.length} / ${CHAT_MAX}`,
+        sendDisabled: Boolean(blocked) || sending, sendLabel: sending ? 'Sending...' : 'Send',
+        status: line, invalid, focus,
+      };
+    }
+    function changed() {
+      snap = compute();
+      for (const fn of listeners) fn();
+    }
+
+    function status(t, tone = '') {
       // news that comes in while the line is out of sight shows until it is seen
-      e.status.dataset.unseen = String(Boolean(text) && unseen());
+      line = { text: t, tone, unseen: Boolean(t) && unseen() };
+      changed();
     }
 
     function render() {
       // read-only dashboards get the transcript only
-      e.form.hidden = !shown({ enabled, alive });
-      if (!enabled) return;
-      e.form.dataset.off = String(Boolean(blocked));
-      e.block.textContent = blocked || `${shortcut('Enter')} sends`;
-      const key = recipients.map((r) => `${r.id}:${r.status}`).join(',');
-      if (key !== recipientsKey) {
-        recipientsKey = key;
-        const prev = e.to.value;
-        e.to.replaceChildren(...(recipients.length
-          ? recipients.map((r) => {
-            const o = el('option', '', `${r.name ?? r.id} (${r.status})`);
-            o.value = r.id;
-            return o;
-          })
-          : [el('option', '', 'no running instance')]));
-        if (recipients.some((r) => r.id === prev)) e.to.value = prev;
-        else if (prev && recipients.length && document.activeElement === e.to) status(`${called(prev)} is not running any more - pick another instance`, 'error');
+      if (enabled) {
+        // the picked recipient stays while it is running; one that stopped is said, not silently swapped
+        if (to && !recipients.some((r) => r.id === to)) {
+          const prev = to;
+          to = recipients[0]?.id ?? '';
+          if (recipients.length && document.activeElement?.closest?.(`#${ids?.to}`)) status(`${called(prev)} is not running any more - pick another instance`, 'error');
+        } else if (!to) to = recipients[0]?.id ?? '';
       }
-      e.to.disabled = !recipients.length || sending;
-      e.send.disabled = Boolean(blocked) || sending;
-      e.send.textContent = sending ? 'Sending...' : 'Send';
+      changed();
     }
 
-    function updateCount() {
-      e.count.textContent = `${e.text.value.length} / ${CHAT_MAX}`;
-    }
-
-    e.text.addEventListener('input', () => {
-      e.text.removeAttribute('aria-invalid');
-      updateCount();
-    });
-    e.to.addEventListener('change', () => e.to.removeAttribute('aria-invalid'));
-    e.text.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
-        ev.preventDefault();
-        e.form.requestSubmit();
-      }
-    });
-
-    e.form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
+    async function submit() {
       if (sending) return;
       const s = getState();
-      const snap = getControl();
-      const live = snap?.control?.run?.runId === s?.runId ? s.runId : null;
-      const built = buildChatRequest({ to: e.to.value, text: e.text.value }, { runId: live, recipients, name: called });
+      const snapCtl = getControl();
+      const live = snapCtl?.control?.run?.runId === s?.runId ? s.runId : null;
+      const built = buildChatRequest({ to, text }, { runId: live, recipients, name: called });
       if (built.error) {
-        status(built.error, 'error');
-        const field = built.field === 'to' ? e.to : built.field === 'text' ? e.text : null;
-        if (field) {
-          field.setAttribute('aria-invalid', 'true');
-          field.focus();
+        if (built.field === 'to' || built.field === 'text') {
+          invalid = { ...invalid, [built.field]: true };
+          want(built.field);
         }
+        status(built.error, 'error');
         return;
       }
       const at = gen;
@@ -141,10 +127,10 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
       if (at !== gen) return;
       sending = false;
       if (!r.ok) {
+        want('text');
         status(r.error, 'error');
         if (r.status === 409) refresh?.();
         onChange();
-        e.text.focus();
         return;
       }
       const id = typeof r.data?.id === 'string' && r.data.id ? r.data.id : null;
@@ -155,28 +141,57 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
         outbox.push({ id, runId: built.body.runId, from: 'human', to: built.body.to, text: built.body.text, truncated: false,
           milestoneId: null, delivery, reason: null, ts: new Date().toISOString(), sentAt: Date.now() });
       }
-      e.text.value = '';
-      updateCount();
+      text = '';
+      want('text');
       status(delivery === 'queued'
         ? `Queued for ${called(built.body.to)}. It shows as delivered once the orchestrator hands it over.`
         : `Message to ${called(built.body.to)} ${delivery}`, delivery === 'rejected' ? 'error' : '');
       onChange();
       onSent();
-      e.text.focus();
-    });
+    }
 
     // another chat: its draft, recipient and status line must not carry over (instance ids repeat)
     function reset() {
-      recipientsKey = '';
-      e.to.replaceChildren();
-      e.text.value = '';
-      for (const f of [e.to, e.text]) f.removeAttribute('aria-invalid');
-      status('');
-      updateCount();
+      to = '';
+      text = '';
+      invalid = { to: false, text: false };
+      line = { text: '', tone: '', unseen: false };
+      changed();
     }
 
-    updateCount();
-    const m = { render, status, reset };
+    snap = compute();
+    const m = {
+      snapshot: () => snap,
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      setText(v) {
+        text = v;
+        invalid = { ...invalid, text: false };
+        changed();
+      },
+      setTo(v) {
+        to = v;
+        invalid = { ...invalid, to: false };
+        changed();
+      },
+      submit,
+      // a lane's Message button: this recipient, the message field focused
+      compose(id) {
+        to = id;
+        invalid = { ...invalid, to: false };
+        want('text');
+        changed();
+      },
+      // the line was seen (its tab came on screen)
+      seen() {
+        if (!line.unseen) return;
+        line = { ...line, unseen: false };
+        changed();
+      },
+      render, status, reset,
+    };
     mounts.push(m);
     return m;
   }

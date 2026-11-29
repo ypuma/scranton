@@ -33,7 +33,24 @@ async function harness({ picker } = {}) {
   // refresh, not start: start also polls every 3 s, which would keep the test process alive
   await nav.refresh();
   nav.newProject();
-  return { $, nav, posts, browse: () => $('p-browse').fire('click') };
+  // the dialog as the island draws it (form-dialog-store.js); the island has its own tests
+  const d = {
+    get open() { return nav.dialog.snapshot().open; },
+    get f() { return nav.dialog.snapshot().fields; },
+    get note() { return nav.dialog.snapshot().note; },
+    get invalid() { return nav.dialog.snapshot().invalid; },
+    get error() { return nav.dialog.snapshot().error; },
+    get focus() { return nav.dialog.snapshot().focus.to; },
+    get browse() { return nav.dialog.snapshot().browse; },
+    // Create project waits for a submit or the picker on its way
+    get submitDisabled() { const x = nav.dialog.snapshot(); return x.busy || x.waiting; },
+    // the create option only means something for a folder
+    get createDisabled() { return !nav.dialog.snapshot().fields.folder.trim(); },
+    set: (name, value) => nav.dialog.setField(name, value),
+    submit: () => nav.dialog.submit(),
+    cancel: () => nav.dialog.close(),
+  };
+  return { $, nav, posts, d, browse: () => nav.browse() };
 }
 
 // an invoke whose answers the test hands out one by one
@@ -46,36 +63,36 @@ function heldPicker() {
 test('a chosen folder fills the field with the exact path and enables the create option; nothing is posted', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  assert.equal(h.$('p-browse-status').textContent, '', 'the desktop app needs no note');
-  h.$('p-name').value = 'App';
-  assert.equal(h.$('p-create').disabled, true, 'no folder yet');
+  assert.equal(h.d.note.text, '', 'the desktop app needs no note');
+  h.d.set('name', 'App');
+  assert.equal(h.d.createDisabled, true, 'no folder yet');
   const done = h.browse();
   assert.equal(p.calls.length, 1);
   assert.equal(p.calls[0].cmd, 'plugin:dialog|open');
   assert.deepEqual(p.calls[0].args, { options: { directory: true, multiple: false, title: 'Choose project folder' } });
   p.calls[0].resolve('D:\\code\\My App ');
   await done;
-  assert.equal(h.$('p-folder').value, 'D:\\code\\My App ', 'the path as the picker gave it');
-  assert.equal(h.$('p-create').disabled, false);
-  assert.equal(h.$('p-create-row').dataset.disabled, 'false');
-  assert.equal(h.$('p-submit').disabled, false);
-  assert.equal(h.$('p-browse-status').textContent, '');
-  assert.equal(globalThis.document.activeElement, h.$('p-folder'));
-  assert.equal(h.$('project-dialog').open, true, 'still open: the user creates it');
+  assert.equal(h.d.f.folder, 'D:\\code\\My App ', 'the path as the picker gave it');
+  assert.equal(h.d.createDisabled, false);
+  assert.equal(h.d.createDisabled, false);
+  assert.equal(h.d.submitDisabled, false);
+  assert.equal(h.d.note.text, '');
+  assert.equal(h.d.focus, 'folder');
+  assert.equal(h.d.open, true, 'still open: the user creates it');
   assert.deepEqual(h.posts, []);
-  await h.$('project-form').fire('submit');
+  await h.d.submit();
   assert.deepEqual(h.posts, [{ url: '/api/projects', body: { name: 'App', workspace: 'D:\\code\\My App', create: true } }]);
 });
 
 test('a typed absolute path is where the picker starts', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  h.$('p-folder').value = '  C:\\work\\old  ';
+  h.d.set('folder', '  C:\\work\\old  ');
   h.browse();
   assert.equal(p.calls[0].args.options.defaultPath, 'C:\\work\\old');
   p.calls[0].resolve(null);
   await tick();
-  h.$('p-folder').value = 'relative\\dir';
+  h.d.set('folder', 'relative\\dir');
   h.browse();
   assert.equal('defaultPath' in p.calls[1].args.options, false, 'a relative path is no starting point');
 });
@@ -83,19 +100,19 @@ test('a typed absolute path is where the picker starts', async () => {
 test('a cancelled picker leaves every field as it was', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  h.$('p-name').value = 'Kept';
-  h.$('p-folder').value = 'C:\\typed';
-  h.$('p-create').checked = false;
+  h.d.set('name', 'Kept');
+  h.d.set('folder', 'C:\\typed');
+  h.d.set('create', false);
   const done = h.browse();
   p.calls[0].resolve(null);
   await done;
-  assert.equal(h.$('p-name').value, 'Kept');
-  assert.equal(h.$('p-folder').value, 'C:\\typed');
-  assert.equal(h.$('p-create').checked, false);
-  assert.equal(h.$('p-browse-status').textContent, '');
-  assert.equal(h.$('p-submit').disabled, false);
-  assert.equal(h.$('p-browse').getAttribute('aria-disabled'), 'false');
-  assert.equal(globalThis.document.activeElement, h.$('p-browse'));
+  assert.equal(h.d.f.name, 'Kept');
+  assert.equal(h.d.f.folder, 'C:\\typed');
+  assert.equal(h.d.f.create, false);
+  assert.equal(h.d.note.text, '');
+  assert.equal(h.d.submitDisabled, false);
+  assert.equal(h.d.browse.enabled, true);
+  assert.equal(h.d.focus, 'browse');
 });
 
 test('a picker that fails says why inline, and the typed path still creates the project', async () => {
@@ -104,44 +121,44 @@ test('a picker that fails says why inline, and the typed path still creates the 
   const done = h.browse();
   p.calls[0].reject('dialog.open not allowed');
   await done;
-  assert.equal(h.$('p-browse-status').dataset.tone, 'error');
-  assert.match(h.$('p-browse-status').textContent, /did not open \(dialog\.open not allowed\)\. Type the absolute path instead\./);
-  assert.equal(h.$('p-folder').value, '');
-  assert.equal(h.$('p-submit').disabled, false);
-  h.$('p-name').value = 'Typed';
-  h.$('p-folder').value = 'C:\\typed\\app';
-  await h.$('project-form').fire('submit');
+  assert.equal(h.d.note.tone, 'error');
+  assert.match(h.d.note.text, /did not open \(dialog\.open not allowed\)\. Type the absolute path instead\./);
+  assert.equal(h.d.f.folder, '');
+  assert.equal(h.d.submitDisabled, false);
+  h.d.set('name', 'Typed');
+  h.d.set('folder', 'C:\\typed\\app');
+  await h.d.submit();
   assert.deepEqual(h.posts.map((x) => x.body), [{ name: 'Typed', workspace: 'C:\\typed\\app', create: true }]);
 });
 
 test('in a browser the button is unavailable, explains itself, and never invents a path', async () => {
   const h = await harness();
-  assert.equal(h.$('p-browse').getAttribute('aria-disabled'), 'true');
-  assert.match(h.$('p-browse').title, /desktop app/);
-  assert.equal(h.$('p-browse-status').textContent, 'Browse works in the Scranton desktop app. In a browser, type or paste the absolute path.', 'said in the dialog, not only in a tooltip');
+  assert.equal(h.d.browse.enabled, false);
+  assert.match(h.d.browse.title, /desktop app/);
+  assert.equal(h.d.note.text, 'Browse works in the Scranton desktop app. In a browser, type or paste the absolute path.', 'said in the dialog, not only in a tooltip');
   await h.browse();
-  assert.match(h.$('p-browse-status').textContent, /needs the Scranton desktop app\. Type the absolute path instead\./);
-  assert.equal(h.$('p-folder').value, '');
-  h.$('p-name').value = 'Default';
-  await h.$('project-form').fire('submit');
+  assert.match(h.d.note.text, /needs the Scranton desktop app\. Type the absolute path instead\./);
+  assert.equal(h.d.f.folder, '');
+  h.d.set('name', 'Default');
+  await h.d.submit();
   assert.deepEqual(h.posts.map((x) => x.body), [{ name: 'Default' }], 'an empty folder still means the default projects folder');
 });
 
 test('while the picker is up a second click opens nothing and Create project waits', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  h.$('p-name').value = 'App';
+  h.d.set('name', 'App');
   const done = h.browse();
-  assert.equal(h.$('p-submit').disabled, true);
-  assert.equal(h.$('p-browse').getAttribute('aria-disabled'), 'true');
-  assert.equal(h.$('p-browse-status').dataset.tone, 'busy');
+  assert.equal(h.d.submitDisabled, true);
+  assert.equal(h.d.browse.enabled, false);
+  assert.equal(h.d.note.tone, 'busy');
   await h.browse();
   assert.equal(p.calls.length, 1, 'one picker at a time');
-  await h.$('project-form').fire('submit');
+  await h.d.submit();
   assert.deepEqual(h.posts, [], 'no submit while picking');
   p.calls[0].resolve('C:\\picked');
   await done;
-  assert.equal(h.$('p-submit').disabled, false);
+  assert.equal(h.d.submitDisabled, false);
   const again = h.browse();
   assert.equal(p.calls.length, 2, 'the picker opens again once the first one answered');
   p.calls[1].resolve(null);
@@ -152,62 +169,62 @@ test('an answer that arrives after the dialog closed, or was opened again, is ig
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
   const first = h.browse();
-  h.$('p-cancel').fire('click');
-  assert.equal(h.$('project-dialog').open, false);
+  h.d.cancel();
+  assert.equal(h.d.open, false);
   h.nav.newProject();
-  h.$('p-name').value = 'Fresh';
-  h.$('p-folder').value = 'C:\\fresh';
-  assert.equal(h.$('p-submit').disabled, false, 'the reopened dialog is not stuck on the old picker');
-  assert.equal(h.$('p-browse').getAttribute('aria-disabled'), 'false');
+  h.d.set('name', 'Fresh');
+  h.d.set('folder', 'C:\\fresh');
+  assert.equal(h.d.submitDisabled, false, 'the reopened dialog is not stuck on the old picker');
+  assert.equal(h.d.browse.enabled, true);
   p.calls[0].resolve('C:\\stale');
   await first;
-  assert.equal(h.$('p-folder').value, 'C:\\fresh');
-  assert.equal(h.$('p-browse-status').textContent, '');
+  assert.equal(h.d.f.folder, 'C:\\fresh');
+  assert.equal(h.d.note.text, '');
   const second = h.browse();
   assert.equal(p.calls.length, 2);
   p.calls[1].resolve('C:\\current');
   await second;
-  assert.equal(h.$('p-folder').value, 'C:\\current');
+  assert.equal(h.d.f.folder, 'C:\\current');
 });
 
 test('a path longer than the field takes is refused, not cut to another folder', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  h.$('p-folder').value = 'C:\\typed';
+  h.d.set('folder', 'C:\\typed');
   const long = `C:\\${'a'.repeat(1030)}`;
   const done = h.browse();
   p.calls[0].resolve(long);
   await done;
-  assert.equal(h.$('p-folder').value, 'C:\\typed');
-  assert.equal(h.$('p-browse-status').dataset.tone, 'error');
-  assert.match(h.$('p-browse-status').textContent, /has 1033 characters; at most 1024 fit/);
+  assert.equal(h.d.f.folder, 'C:\\typed');
+  assert.equal(h.d.note.tone, 'error');
+  assert.match(h.d.note.text, /has 1033 characters; at most 1024 fit/);
   const exact = `C:\\${'b'.repeat(1021)}`;
   const ok = h.browse();
   p.calls[1].resolve(exact);
   await ok;
-  assert.equal(h.$('p-folder').value, exact, '1024 characters still fit');
+  assert.equal(h.d.f.folder, exact, '1024 characters still fit');
 });
 
 test('a chosen folder clears the folder error of the last submit', async () => {
   const p = heldPicker();
   const h = await harness({ picker: p.invoke });
-  h.$('p-name').value = 'App';
-  h.$('p-folder').value = 'relative';
-  await h.$('project-form').fire('submit');
-  assert.equal(h.$('p-folder').getAttribute('aria-invalid'), 'true');
-  assert.equal(h.$('p-error').hidden, false);
+  h.d.set('name', 'App');
+  h.d.set('folder', 'relative');
+  await h.d.submit();
+  assert.equal(h.d.invalid, 'folder');
+  assert.notEqual(h.d.error, '');
   const done = h.browse();
   p.calls[0].resolve('C:\\abs');
   await done;
-  assert.equal(h.$('p-folder').getAttribute('aria-invalid'), null);
-  assert.equal(h.$('p-error').hidden, true);
+  assert.equal(h.d.invalid, null);
+  assert.equal(h.d.error, '');
   assert.deepEqual(h.posts, []);
 });
 
 test('the Browse button sits beside the folder field and its feedback is announced', () => {
-  const html = readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
-  assert.match(html, /<div class="folder-row">\s*<input id="p-folder"[^>]*maxlength="1024"[^>]*aria-describedby="p-folder-hint p-browse-status">\s*<button type="button" class="btn" id="p-browse"/);
-  assert.match(html, /<span class="hint form-status" id="p-browse-status" role="status" aria-live="polite"><\/span>/);
+  const view = readFileSync(path.join(PUBLIC, '..', 'src', 'nav', 'form-dialog.jsx'), 'utf8');
+  assert.match(view, /<TextInput id="p-folder"[\s\S]*?aria-describedby="p-folder-hint p-browse-status"[^>]*\/>\s*<Button id="p-browse"/);
+  assert.match(view, /<StatusLine id="p-browse-status"/, 'its feedback is a polite status line');
   const js = readFileSync(path.join(PUBLIC, 'js', 'nav.js'), 'utf8');
   assert.doesNotMatch(js, /webkitdirectory/);
 });

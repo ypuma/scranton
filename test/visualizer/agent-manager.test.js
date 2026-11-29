@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createAgentsPanel } from '../../visualizer/public/js/agents-panel.js';
+import { agentsProbe } from './fixtures/agents-probe.js';
 import {
   parseAgents, roleView, idProblem, keywordProblem, defaultKeywords, buildNewAgent, buildAgentPatch, agentErrorField, CUSTOM_MAX, INSTRUCTION_MAX,
   RESERVED_IDS, THINKING_LEVELS,
@@ -12,7 +13,7 @@ import {
 import { modelKey } from '../../visualizer/public/js/accounts.js';
 import { parseControl } from '../../visualizer/public/js/control.js';
 import { validateAgentId } from '../../src/core/agents-config.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { installButton } from './fixtures/agents-button.js';
 
 const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 const PICK = { provider: 'openai', model: 'gpt-a' };
@@ -51,9 +52,6 @@ const DOC = {
 
 // The drawer with a fake server that applies what it is sent. fail: { method: { status, error } } refuses requests.
 function harness({ answer = DOC, fail = {}, on = { value: true }, control = null } = {}) {
-  const $ = installDom();
-  const close = new FakeEl();
-  $('agents-dialog').querySelectorAll = () => [close];
   const requests = [];
   const changes = [];
   const doc = structuredClone(answer);
@@ -88,32 +86,21 @@ function harness({ answer = DOC, fail = {}, on = { value: true }, control = null
   };
   globalThis.fetch = (url, opts = {}) => (hold[opts.method] ? new Promise((res) => { hold.release = () => res(server(url, opts)); }) : server(url, opts));
   const confirms = [];
+  installButton();
   const panel = createAgentsPanel({ getControl: () => ({ control, gates: { on: on.value } }), confirm: (c) => confirms.push(c), onChange: () => changes.push(1) });
+  const { $, row, rows, close, isFocused } = agentsProbe(panel.store);
   const tick = () => new Promise((r) => setTimeout(r, 10));
-  const rows = () => $('agents-list').childNodes;
-  const row = (i) => {
-    const [head, detail, actions] = rows()[i].childNodes;
-    return {
-      name: head.childNodes[0], title: head.childNodes[1], source: head.childNodes[2], kind: head.childNodes[3],
-      about: detail.childNodes[0], keywords: detail.childNodes[1], tools: detail.childNodes[2], model: detail.childNodes[3], edit: actions.childNodes[0], settings: actions.childNodes[1],
-    };
-  };
   const ready = async () => {
     panel.render();
     await tick();
     panel.open();
     await tick();
   };
-  const type = (id, value, form) => {
-    $(id).value = value;
-    return Promise.all([$(id).fire('input'), $(form).fire('input', { target: $(id) })]);
-  };
-  const check = (id, on, form) => {
-    $(id).checked = on;
-    return $(form).fire('change', { target: $(id) });
-  };
+  // typed or ticked: the store gets it as the form's input would hand it on
+  const type = async (id, value) => { $(id).value = value; };
+  const check = async (id, value) => { $(id).checked = value; };
   const mutations = () => requests.filter((r) => r.method !== 'GET');
-  return { $, panel, requests, mutations, confirms, changes, tick, rows, row, ready, type, check, close, on, doc, hold };
+  return { $, panel, requests, mutations, confirms, changes, tick, rows, row, ready, type, check, close, on, doc, hold, isFocused };
 }
 
 test('parseAgents: catalog order, custom agents after the built-ins, settings and warnings read safely', () => {
@@ -233,7 +220,7 @@ test('list: built-in and custom agents with kind, keywords, model and prompt sou
   h.panel.render();
   assert.equal(h.$('agents-warnings').childNodes.length, 1, 'once');
   assert.equal(h.$('create-row').hidden, false);
-  assert.equal(globalThis.document.activeElement, h.row(0).edit);
+  assert.ok(h.isFocused(h.row(0).edit));
 
   const clean = harness({ answer: { ...DOC, warnings: undefined } });
   await clean.ready();
@@ -247,7 +234,7 @@ test('new agent: live id check, keyword previews, a counter, tools required, the
   assert.equal(h.panel.creating(), true);
   assert.equal(h.$('create-panel').hidden, false);
   assert.equal(h.$('create-open').getAttribute('aria-expanded'), 'true');
-  assert.equal(globalThis.document.activeElement, h.$('create-id'));
+  assert.ok(h.isFocused(h.$('create-id')));
   assert.equal(h.$('create-pass').placeholder, '<ID>_PASSED');
 
   await h.type('create-id', 'human', 'create-panel');
@@ -267,7 +254,7 @@ test('new agent: live id check, keyword previews, a counter, tools required, the
   await h.$('create-panel').fire('submit');
   assert.deepEqual(h.mutations(), [], 'no tool, nothing sent');
   assert.equal(h.$('create-error').textContent, 'Give the agent at least one tool.');
-  assert.equal(globalThis.document.activeElement, h.$('create-tool-read'));
+  assert.ok(h.isFocused(h.$('create-tool-read')));
   await h.check('create-tool-read', true, 'create-panel');
   await h.check('create-tool-grep', true, 'create-panel');
   h.$('create-model').value = GPT;
@@ -282,7 +269,7 @@ test('new agent: live id check, keyword previews, a counter, tools required, the
   assert.equal(h.rows().length, 7, 'the new agent is listed');
   assert.equal(h.row(6).name.textContent, 'Doris');
   assert.equal(h.$('agents-status').textContent, 'Created Doris. Turn it on for a run under New run, Workflow.');
-  assert.equal(globalThis.document.activeElement, h.row(6).settings);
+  assert.ok(h.isFocused(h.row(6).settings));
   assert.equal(h.changes.length, 1, 'the New run drawer is told');
 });
 
@@ -294,7 +281,7 @@ test('new agent: a 409 for the id and a 400 naming a keyword go to their fields'
   await h.$('create-panel').fire('submit');
   assert.equal(h.$('create-error').textContent, 'Agent docs2 already exists');
   assert.equal(h.$('create-id').getAttribute('aria-invalid'), 'true');
-  assert.equal(globalThis.document.activeElement, h.$('create-id'));
+  assert.ok(h.isFocused(h.$('create-id')));
   assert.equal(h.panel.creating(), true, 'the form and what was typed stay');
   assert.equal(h.$('create-name').value, 'Doris');
 
@@ -304,7 +291,7 @@ test('new agent: a 409 for the id and a 400 naming a keyword go to their fields'
   for (const [id, v] of [['create-id', 'docs2'], ['create-name', 'Doris'], ['create-role-title', 'Docs'], ['create-instruction', 'Check.']]) await k.type(id, v, 'create-panel');
   await k.$('create-panel').fire('submit');
   assert.equal(k.$('create-fail').getAttribute('aria-invalid'), 'true');
-  assert.equal(globalThis.document.activeElement, k.$('create-fail'));
+  assert.ok(k.isFocused(k.$('create-fail')));
 
   const many = harness({ fail: { POST: { status: 409 } } });
   await many.ready();
@@ -329,7 +316,7 @@ test('settings of a built-in gate: model and thinking with PATCH, the instructio
   assert.equal(h.$('settings-model').value, '');
   assert.equal(h.$('settings-model').childNodes[0].textContent, 'Automatic');
   assert.equal(h.$('settings-model').disabled, false);
-  assert.equal(globalThis.document.activeElement, h.$('settings-model'));
+  assert.ok(h.isFocused(h.$('settings-model')));
   assert.equal(h.$('settings-save').disabled, true, 'nothing changed');
 
   h.$('settings-model').value = GPT;
@@ -346,7 +333,7 @@ test('settings of a built-in gate: model and thinking with PATCH, the instructio
   assert.equal(h.panel.settings(), null);
   assert.equal(h.row(2).model.textContent, 'openai/gpt-a (set here)');
   assert.equal(h.$('agents-status').textContent, "Saved the Code Reviewer's settings. Runs started from now on use them.");
-  assert.equal(globalThis.document.activeElement, h.row(2).settings);
+  assert.ok(h.isFocused(h.row(2).settings));
   assert.equal(h.changes.length, 1);
 });
 
@@ -376,7 +363,7 @@ test('pinned fields are read only with a note saying who sets them, and are neve
   await refused.$('settings-panel').fire('submit');
   assert.equal(refused.$('settings-error').textContent, 'model is set by SCRANTON_OSCAR_MODEL');
   assert.equal(refused.$('settings-model').getAttribute('aria-invalid'), 'true');
-  assert.equal(globalThis.document.activeElement, refused.$('settings-model'));
+  assert.ok(refused.isFocused(refused.$('settings-model')));
   assert.equal(refused.panel.settings(), 'oscar', 'the form stays with what was picked');
 });
 
@@ -389,7 +376,7 @@ test('settings of a custom agent: name, title, keywords and tools; Delete asks, 
     ['Seclint', 'Lint', 'SECLINT_PASSED', 'SECLINT_FAILED']);
   assert.deepEqual(TOOLS5.map((t) => h.$(`settings-tool-${t}`).checked), [true, true, false, false, false]);
   assert.equal(h.$('settings-instruction-reset').hidden, true, 'a custom instruction has no default');
-  assert.equal(globalThis.document.activeElement, h.$('settings-name'));
+  assert.ok(h.isFocused(h.$('settings-name')));
   await h.type('settings-role-title', 'Static checks', 'settings-panel');
   await h.type('settings-fail', 'TEST_FAILED', 'settings-panel');
   await h.check('settings-tool-bash', true, 'settings-panel');
@@ -415,7 +402,8 @@ test('settings of a custom agent: name, title, keywords and tools; Delete asks, 
   assert.equal(h.rows().length, 5);
   assert.equal(h.panel.settings(), null);
   assert.equal(h.$('agents-status').textContent, 'Deleted Seclint. Runs started from now on cannot use it.');
-  assert.equal(r.focus, h.$('create-open'));
+  r.focus.focus();
+  assert.ok(h.isFocused(h.$('create-open')), 'focus goes to New agent');
   assert.equal(h.changes.length, 2);
 });
 
@@ -530,9 +518,9 @@ test('up to 17 agents: all listed, New agent stops at 12 custom ones, and the li
   await h.$('create-open').fire('click');
   assert.equal(h.panel.creating(), false);
   const rule = (sel) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => m[1].trim() === sel)?.[2] ?? '';
-  assert.match(rule('.drawer-body'), /overflow:\s*auto/);
-  assert.match(rule('.drawer-body'), /min-height:\s*0/);
-  assert.match(rule('.gate-list'), /overflow:\s*auto/, 'the stage editor scrolls too');
+  // the drawers are Astryx Drawers (islands): their Layout content scrolls on its own
+  const run = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  assert.match(run, /id="f-gate-list"[^\n]*overflowY: 'auto'/, 'the stage editor scrolls too');
 });
 
 const DEVICES = ['con', 'prn', 'aux', 'nul', ...Array.from({ length: 10 }, (_, i) => `com${i}`), ...Array.from({ length: 10 }, (_, i) => `lpt${i}`)];
@@ -561,7 +549,7 @@ test('new agent: a device name is marked as typed and never posted', async () =>
   for (const [id, v] of [['create-name', 'Lp'], ['create-role-title', 'Printer'], ['create-instruction', 'Check.']]) await h.type(id, v, 'create-panel');
   await h.$('create-panel').fire('submit');
   assert.deepEqual(h.mutations(), []);
-  assert.equal(globalThis.document.activeElement, h.$('create-id'));
+  assert.ok(h.isFocused(h.$('create-id')));
 });
 
 // Windows without bash: the server reports the custom agent's bash as powershell (section 11.7)

@@ -1,0 +1,90 @@
+/* The cascade order of the whole page, the same statement as at the top of ../public/styles.css: Core's reset,
+   then the older UI (so an island drawn with its classes keeps their look), then Astryx's components and theme. */
+@layer reset, legacy, astryx-base, astryx-theme;
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+
+/* "Status colors" off in Settings (:root[data-color="off"], prefs.js): the four status tones fall back to the
+   theme's grays, as public/styles.css does for the older UI. A setting the reader switches at runtime, so it
+   rides on that attribute and is not a second theme. */
+@layer astryx-theme {
+  :root[data-color="off"] [data-astryx-theme], :root[data-color="off"][data-astryx-theme] {
+    --color-success: var(--color-text-primary);
+    --color-warning: var(--color-text-primary);
+    --color-error: var(--color-text-primary);
+    --color-info: var(--color-text-primary);
+    --color-text-success: var(--color-text-primary);
+    --color-text-warning: var(--color-text-primary);
+    --color-text-error: var(--color-text-primary);
+    --color-text-info: var(--color-text-primary);
+    --color-icon-success: var(--color-icon-primary);
+    --color-icon-warning: var(--color-icon-primary);
+    --color-icon-error: var(--color-icon-primary);
+    --color-icon-info: var(--color-icon-primary);
+    --color-border-success: var(--color-border-emphasized);
+    --color-border-warning: var(--color-border-emphasized);
+    --color-border-error: var(--color-border-emphasized);
+    --color-border-info: var(--color-border-emphasized);
+    --color-success-muted: var(--color-background-muted);
+    --color-warning-muted: var(--color-background-muted);
+    --color-error-muted: var(--color-background-muted);
+    --color-info-muted: var(--color-background-muted);
+    --color-on-success: var(--color-background-body);
+    --color-on-warning: var(--color-background-body);
+    --color-on-error: var(--color-background-body);
+    --color-on-info: var(--color-background-body);
+    --color-on-success-muted: var(--color-text-primary);
+    --color-on-warning-muted: var(--color-text-primary);
+    --color-on-error-muted: var(--color-text-primary);
+    --color-on-info-muted: var(--color-text-primary);
+  }
+}
+
+/* The desktop shell draws its window controls in the top bar (public/styles.css): an island's drawer opens below
+   the bar with its shadow kept off it, a dialog keeps as far from it as the shadow reaches, and the backdrop dims
+   the bar up to the controls only, as for the older dialogs. */
+@layer astryx-theme {
+  body[data-shell="desktop"] .astryx-drawer {
+    top: var(--topbar-h);
+    height: calc(100% - var(--topbar-h));
+    max-height: calc(100% - var(--topbar-h));
+    clip-path: inset(0 0 0 -6rem);
+  }
+  body[data-shell="desktop"] :is(.astryx-dialog, .astryx-alert-dialog) {
+    margin-top: calc(var(--topbar-h) + 2.5rem);
+    max-height: calc(100% - var(--topbar-h) - 5rem);
+  }
+  body[data-shell="desktop"] :is(.astryx-drawer, .astryx-dialog, .astryx-alert-dialog)::backdrop {
+    background:
+      linear-gradient(var(--scrim), var(--scrim)) 0 0 / calc(100% - 3 * var(--win-control-w)) var(--topbar-h) no-repeat,
+      linear-gradient(var(--scrim), var(--scrim)) 0 var(--topbar-h) / 100% 100% no-repeat;
+  }
+}
+
+/* The sidebar island is a column of the older page's shell (public/styles.css .sidebar): as tall as the window under
+   the top bar, as the older sidebar was, instead of Astryx's 100% of a shell without a fixed height; narrow, it is an
+   overlay that styles.css sizes. */
+@layer astryx-theme {
+  .astryx-side-nav.sidebar { height: calc(100vh - var(--topbar-h)); }
+  /* closed (a narrow window without the overlay, or put away): Astryx's display would keep it on screen */
+  body[data-nav="closed"] .astryx-side-nav.sidebar, .astryx-side-nav.sidebar[hidden] { display: none; }
+  @media (max-width: 899px) {
+    .astryx-side-nav.sidebar { height: auto; }
+  }
+}
+
+/* The view bar's buttons (visualizer/src/viewbar/): the name under the icon, as wide as the longest name needs; on a
+   phone the bar is a tab bar along the bottom edge, its buttons sharing the width (public/styles.css keeps the
+   names for screen readers there). */
+@layer astryx-theme {
+  .viewbar .bar-btn { position: relative; flex-direction: column; width: 4.75rem; height: auto; min-height: 3rem; gap: var(--spacing-1); padding: var(--spacing-2); }
+  @media (max-width: 600px) {
+    .viewbar .bar-btn { flex: 1 1 0; width: auto; min-width: 0; height: 100%; min-height: 2.5rem; padding: var(--spacing-1); }
+  }
+}
+
+  .rail-sec-head h3 { font-family: inherit; font-size: var(--fs); font-weight: 600; line-height: inherit; color: var(--text); }
+  .section-head h2, .lanes-head h3 { font-family: inherit; font-size: var(--fs-m); font-weight: 600; line-height: inherit; color: var(--text); }
+  .board-col-head h3 { font-family: inherit; font-size: var(--fs-s); font-weight: 600; line-height: inherit; color: var(--text-2); }
+}
+}

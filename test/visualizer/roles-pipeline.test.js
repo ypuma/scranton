@@ -3,9 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createPipeline, pipelineColumns } from '../../visualizer/public/js/pipeline.js';
+import { pipelineColumns } from '../../visualizer/public/js/pipeline.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
 
 const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
@@ -31,14 +32,11 @@ function shape(root) {
   });
 }
 
-function mount() {
-  installDom();
-  const root = new FakeEl();
-  return { root, pipeline: createPipeline(root) };
-}
+// the row is an island: rendered in happy-dom, read through the fixture's tree (fixtures/flow.js)
+const mount = flowMount;
 
-test('no run, and an older run: Human, Michael, Dwight and Angela as before', () => {
-  const { root, pipeline } = mount();
+test('no run, and an older run: Human, Michael, Dwight and Angela as before', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   const legacy = ['human', 'connector', 'michael', 'connector', 'dwight', 'connector', 'angela', 'svg'];
   assert.deepEqual(shape(root), legacy, 'the empty page');
   pipeline.render(run(null));
@@ -47,8 +45,8 @@ test('no run, and an older run: Human, Michael, Dwight and Angela as before', ()
   assert.equal(root.dataset.wide, 'false');
 });
 
-test('the default workflow: review and security stacked in one column, then the tests', () => {
-  const { root, pipeline } = mount();
+test('the default workflow: review and security stacked in one column, then the tests', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   pipeline.render(run([['oscar', 'hank'], ['angela']]));
   assert.deepEqual(shape(root), ['human', 'connector', 'michael', 'connector', 'dwight', 'connector', ['stack', 'oscar', 'hank'], 'connector', 'angela', 'svg']);
   assert.equal(root.dataset.stacked, 'true');
@@ -60,8 +58,8 @@ test('the default workflow: review and security stacked in one column, then the 
   assert.deepEqual(stack.childNodes.map((s) => s.className), ['stack-slot', 'stack-slot']);
 });
 
-test('stages run in workflow order, and a role the run does not use has no card', () => {
-  const { root, pipeline } = mount();
+test('stages run in workflow order, and a role the run does not use has no card', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   pipeline.render(run([['hank'], ['oscar']]));
   assert.deepEqual(shape(root), ['human', 'connector', 'michael', 'connector', 'dwight', 'connector', 'hank', 'connector', 'oscar', 'svg']);
   assert.equal(root.dataset.stacked, 'false');
@@ -70,17 +68,17 @@ test('stages run in workflow order, and a role the run does not use has no card'
   assert.deepEqual(pipelineColumns(run([['oscar']])), [['michael'], ['dwight'], ['oscar']]);
 });
 
-test('the same workflow keeps the same nodes, so an open card disclosure or focus survives a render', () => {
-  const { root, pipeline } = mount();
+test('the same workflow keeps the same nodes, so an open card disclosure or focus survives a render', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   pipeline.render(run([['oscar', 'hank'], ['angela']]));
   const before = [...root.childNodes];
   pipeline.render(run([['oscar', 'hank'], ['angela']], [['agent_status', { agent: 'oscar', status: 'thinking', activity: 'Reading' }]]));
-  assert.deepEqual(root.childNodes, before);
-  assert.ok(root.childNodes.every((n, i) => n === before[i]));
+  assert.equal(root.childNodes.length, before.length);
+  assert.ok(root.childNodes.every((n, i) => n === before[i]), 'the same nodes');
 });
 
-test('a gate card shows its result for the cycle once, quiet for a pass and firm for a fail', () => {
-  const { root, pipeline } = mount();
+test('a gate card shows its result for the cycle once, quiet for a pass and firm for a fail', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   pipeline.render(run([['oscar', 'hank'], ['angela']], [
     ['agent_finished', { agent: 'oscar', milestoneId: 'm1', cycle: 1, keyword: 'CHANGES_REQUESTED', exitCode: 0, durationMs: 5 }],
     ['gate_result', { milestoneId: 'm1', cycle: 1, stage: 0, agent: 'oscar', instanceId: 'oscar-m1', result: 'failed', keyword: 'CHANGES_REQUESTED' }],

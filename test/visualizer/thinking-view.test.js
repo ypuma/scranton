@@ -5,8 +5,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createThinkingView } from '../../visualizer/public/js/thinking-view.js';
+import { createViewbarStore } from '../../visualizer/public/js/viewbar-store.js';
 import { groupTools, columnText, entryText } from '../../visualizer/public/js/thoughts.js';
-import { installTree, all } from './fixtures/tree-dom.js';
+import { islandsSkip, loadIsland, host } from './fixtures/islands.js';
+import { tree, setActor } from './fixtures/flow.js';
+
+// every element under a node, the node first (the tree-dom helper, over the wrappers)
+// what has the focus, as the same wrapper the harness gives
+const active = () => tree(document.activeElement, 'node');
+const all = (n) => [n, ...n.children.flatMap(all)];
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 const EVIL = '<img src=x onerror=alert(1)> <script>alert(2)</script>';
@@ -15,15 +22,23 @@ const at = (s) => `2026-11-16T10:00:${String(s).padStart(2, '0')}Z`;
 const item = (id, kind, text, ts = at(1)) => ({ id, kind, ts, text, cut: false });
 const col = (over = {}) => ({ id: 'dwight-m1', name: 'dwight-m1', role: 'Developer · m1', status: 'working', live: true, line: 'Editing cli.js', items: [], open: null, ...over });
 
-// The view, opened. draw(columns): what main.js gives it about once a second.
-function harness() {
-  const $ = installTree();
+// The view, opened. draw(columns): what main.js gives it about once a second. The view is an island
+// (src/thinking/), rendered in happy-dom and read through fixtures/flow.js's tree (tree-dom shapes).
+async function harness() {
+  const lib = await loadIsland('thinking/index.jsx');
   const copied = [];
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (t) => { copied.push(t); } } } });
-  // as in the page: the note and the columns are the view's own children
-  $('think-view').append($('think-note'), $('think-cols'));
-  const view = createThinkingView();
-  const h = { $, view, copied };
+  globalThis.ResizeObserver = undefined;
+  // the Thinking button is the view bar's (an island): pressing it is pressing that part of its store
+  const viewbar = createViewbarStore();
+  const store = createThinkingView({ viewbar });
+  const el = host('think-island');
+  lib.act(() => { lib.mountThinking(el, { think: store }); });
+  setActor(lib.act);
+  const flushed = (fn) => (...args) => { let out; lib.act(() => { out = fn(...args); }); return out; };
+  const view = { ...store, render: flushed(store.render), reset: flushed(store.reset), open: flushed(store.open), close: flushed(store.close) };
+  const $ = (id) => tree(document.getElementById(id), 'node');
+  const h = { $, view, copied, viewbar, act: lib.act, settle: () => lib.act(async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setImmediate(done)); }) };
   h.draw = (columns, live = true) => view.render({ runId: 'r1', columns, off: false, live });
   h.cols = () => $('think-cols').children;
   h.column = (id) => h.cols().find((c) => c.querySelector('.think-name').textContent === id);
@@ -31,7 +46,7 @@ function harness() {
   h.strip = () => $('think-view').querySelector('.think-strip');
   h.chips = () => h.strip().querySelectorAll('.think-chip').filter((b) => !b.hidden);
   h.chip = (id) => h.chips().find((b) => b.querySelector('.think-chip-name')?.textContent === id);
-  $('bar-think').click();
+  lib.act(() => { viewbar.press('think'); });
   return h;
 }
 
@@ -54,8 +69,8 @@ test('the stream as it is laid out: a run of tool calls is one entry that grows,
   ].join('\n\n'));
 });
 
-test('a block: a label row with its time and a copy button, the text under it; tool calls of a run are one list', () => {
-  const h = harness();
+test('a block: a label row with its time and a copy button, the text under it; tool calls of a run are one list', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.draw([col({ items: [item('t1', 'reasoning', `Check ${EVIL}`), item('e7', 'tool', 'Reading cli.js', at(3)), item('e8', 'tool', 'Editing cli.js', at(5)), item('t2', 'answer', '## Result\n- one\n- two', at(6))] })]);
   const [reasoning, tools, answer] = h.blocks('dwight-m1');
   assert.deepEqual(h.blocks('dwight-m1').map((b) => [b.tagName, b.dataset.kind]), [['ARTICLE', 'reasoning'], ['SECTION', 'tools'], ['ARTICLE', 'answer']]);
@@ -82,8 +97,8 @@ test('a block: a label row with its time and a copy button, the text under it; t
   assert.equal(tools.getAttribute('aria-label'), '3 tool calls');
 });
 
-test('a payload is a code block: JSON as a whole, a fence inside prose, and the block being written from its first line', () => {
-  const h = harness();
+test('a payload is a code block: JSON as a whole, a fence inside prose, and the block being written from its first line', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const plan = { milestones: [{ id: 'm1', title: 'Storage', dependsOn: [] }] };
   const fence = '`'.repeat(3);
   h.draw([col({ id: 'michael', name: 'michael', live: false, status: 'done', items: [
@@ -112,8 +127,8 @@ test('a payload is a code block: JSON as a whole, a fence inside prose, and the 
   assert.match(css, /\.think-item\[data-payload="true"\] \.think-text \{ font: var\(--fs-s\)\/1\.55 var\(--mono\); \}/);
 });
 
-test('folding: a long block shows about twelve lines until it is opened, and what the reader opened stays open across redraws', async () => {
-  const h = harness();
+test('folding: a long block shows about twelve lines until it is opened, and what the reader opened stays open across redraws', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', LINES(30)), item('t2', 'answer', 'Short.', at(2)), item('t3', 'answer', LINES(40, 'Row'), at(3))];
   h.draw([col({ live: false, status: 'done', items })], false);
   const [long, short, last] = h.blocks('dwight-m1');
@@ -136,8 +151,8 @@ test('folding: a long block shows about twelve lines until it is opened, and wha
   assert.match(read('styles.css'), /\[data-clamp="closed"\] \{\s*max-height: var\(--clamp-h, 19\.2em\);\s*overflow: hidden;/);
 });
 
-test('folding: the block being written is never folded, nor the newest block of an agent at work', () => {
-  const h = harness();
+test('folding: the block being written is never folded, nor the newest block of an agent at work', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', LINES(30)), item('t2', 'answer', LINES(40, 'Row'), at(2))];
   h.draw([col({ items })]);
   const [first, newest] = h.blocks('dwight-m1');
@@ -157,8 +172,8 @@ test('folding: the block being written is never folded, nor the newest block of 
   assert.deepEqual([run.querySelector('.think-tools').dataset.clamp, run.querySelector('.clamp-more').textContent], ['closed', 'Show all (20 lines)']);
 });
 
-test('Expand all / Collapse all per column: every long block at once, new ones included, one closed by hand stays closed', async () => {
-  const h = harness();
+test('Expand all / Collapse all per column: every long block at once, new ones included, one closed by hand stays closed', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', LINES(30)), item('t2', 'answer', LINES(40, 'Row'), at(2))];
   const done = (list) => [col({ live: false, status: 'done', items: list }), col({ id: 'angela-m1', name: 'angela-m1', live: false, status: 'done', items: [item('a1', 'answer', LINES(25), at(1))] })];
   h.draw(done(items), false);
@@ -185,9 +200,9 @@ test('Expand all / Collapse all per column: every long block at once, new ones i
   assert.equal(h.column('dwight-m1').querySelector('.think-expand').hidden, true);
 });
 
-test('copy: every block copies its own text as it was written, and "Copy all" the whole column', async (t) => {
+test('copy: every block copies its own text as it was written, and "Copy all" the whole column', { skip: islandsSkip }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const h = harness();
+  const h = await harness();
   const json = '{"milestones":[{"id":"m1"}]}';
   const items = [item('t1', 'reasoning', '**Plan** it'), item('e7', 'tool', 'Reading cli.js', at(3)), item('e8', 'tool', 'Editing cli.js', at(4)), item('t2', 'answer', json, at(5))];
   const column = col({ items, open: { kind: 'answer', label: 'Answer', body: 'Writing', cut: false } });
@@ -198,6 +213,7 @@ test('copy: every block copies its own text as it was written, and "Copy all" th
   await answer.querySelector('.think-item-head').querySelector('.copy-btn').click();
   await answer.querySelector('pre').querySelector('.copy-btn').click();
   await open.querySelector('.copy-btn').click();
+  await h.settle();
   assert.deepEqual(h.copied, ['**Plan** it', 'Reading cli.js\nEditing cli.js', json, json, 'Writing'], 'the text of the model, not the laid out one');
   assert.equal(reasoning.querySelector('.copy-btn').dataset.state, 'copied');
   for (const b of h.blocks('dwight-m1')) assert.ok(b.className.split(' ').includes('copy-host'), 'the button shows on hover and focus of its block');
@@ -214,8 +230,8 @@ test('copy: every block copies its own text as it was written, and "Copy all" th
   assert.ok(h.copied.at(-1).endsWith(`Answer · ${at(9)}\nDone.`));
 });
 
-test('the agent strip: a chip per agent with its status, live ones marked, and a press brings the column into view', async () => {
-  const h = harness();
+test('the agent strip: a chip per agent with its status, live ones marked, and a press brings the column into view', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const three = [
     col({ id: 'michael', name: 'michael', role: 'Planner', status: 'done', live: false }),
     col(),
@@ -223,7 +239,7 @@ test('the agent strip: a chip per agent with its status, live ones marked, and a
   ];
   h.draw(three);
   assert.deepEqual([h.strip().hidden, h.strip().getAttribute('role'), h.strip().getAttribute('aria-label')], [false, 'group', 'Agents of this run']);
-  assert.deepEqual(h.$('think-view').children, [h.strip(), h.$('think-note'), h.$('think-cols')], 'built into the view, above the note and the columns');
+  assert.deepEqual(h.$('think-view').children.slice(1), [h.strip(), h.$('think-note'), h.$('think-cols')], 'built into the view, under its head, above the note and the columns');
   assert.deepEqual(h.chips().map((b) => [b.type, b.querySelector('.think-chip-name').textContent, b.dataset.status, b.dataset.live, b.getAttribute('aria-label'), b.getAttribute('aria-current')]), [
     ['button', 'michael', 'done', 'false', 'michael, Planner, done', null],
     ['button', 'dwight-m1', 'working', 'true', 'dwight-m1, Developer · m1, working', null],
@@ -231,7 +247,7 @@ test('the agent strip: a chip per agent with its status, live ones marked, and a
   ]);
   for (const b of h.chips()) assert.equal(b.querySelector('.think-chip-glyph').getAttribute('aria-hidden'), 'true');
   const seen = [];
-  for (const c of h.cols()) c.scrollIntoView = (o) => seen.push([c.querySelector('.think-name').textContent, o]);
+  for (const c of h.cols()) c.el.scrollIntoView = (o) => seen.push([c.querySelector('.think-name').textContent, o]);
   await h.chip('angela-m1').click();
   assert.deepEqual(seen, [['angela-m1', { inline: 'start', block: 'nearest' }]]);
   assert.equal(h.$('think-cols').dataset.mode, 'all', 'side by side: nobody is hidden by it');
@@ -246,8 +262,8 @@ test('the agent strip: a chip per agent with its status, live ones marked, and a
   assert.equal(h.strip().hidden, true);
 });
 
-test('one agent over the whole width: the column button picks it, the strip switches and leads back, and a redraw keeps it', async () => {
-  const h = harness();
+test('one agent over the whole width: the column button picks it, the strip switches and leads back, and a redraw keeps it', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const three = [col({ id: 'michael', name: 'michael', role: 'Planner', status: 'done', live: false }), col(), col({ id: 'angela-m1', name: 'angela-m1', role: 'QA · m1', status: 'waiting', live: false })];
   h.draw(three);
   const shown = () => h.cols().filter((c) => !c.hidden).map((c) => c.querySelector('.think-name').textContent);
@@ -257,7 +273,7 @@ test('one agent over the whole width: the column button picks it, the strip swit
 
   await only.click();
   assert.deepEqual([h.$('think-cols').dataset.mode, shown()], ['one', ['dwight-m1']]);
-  assert.deepEqual([only.getAttribute('aria-pressed'), only.title, document.activeElement], ['true', 'Show all agents side by side', only]);
+  assert.deepEqual([only.getAttribute('aria-pressed'), only.title, active()], ['true', 'Show all agents side by side', only]);
   assert.deepEqual(h.chips().map((b) => [b.textContent.replace(/^\W+/, ''), b.getAttribute('aria-current')]), [['All agents', null], ['michael', null], ['dwight-m1', 'true'], ['angela-m1', null]]);
   // remembered while the view is drawn again and again
   h.draw(three);
@@ -265,12 +281,12 @@ test('one agent over the whole width: the column button picks it, the strip swit
   assert.deepEqual([h.$('think-cols').dataset.mode, shown()], ['one', ['dwight-m1']]);
   // a chip is now the agent that is read
   const asked = [];
-  for (const c of h.cols()) c.scrollIntoView = () => asked.push(c);
+  for (const c of h.cols()) c.el.scrollIntoView = () => asked.push(c);
   await h.chip('michael').click();
   assert.deepEqual([shown(), h.chip('michael').getAttribute('aria-current'), h.chip('dwight-m1').getAttribute('aria-current'), asked.length], [['michael'], 'true', null, 0]);
   // and back
   await h.chips()[0].click();
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length, h.chips().length, document.activeElement], ['all', 3, 3, h.chip('michael')]);
+  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length, h.chips().length, active()], ['all', 3, 3, h.chip('michael')]);
   assert.equal(h.column('michael').querySelector('.think-only').getAttribute('aria-pressed'), 'false');
   // the same button leaves the mode it entered
   await only.click();
@@ -295,14 +311,24 @@ test('one agent over the whole width: the column button picks it, the strip swit
 });
 
 // a column whose scroll box has a size, as on screen
+// (the element itself: its metrics are values a test sets, as a browser would lay them out)
 function sized(h, id, { view = 100, height = 500 } = {}) {
-  const scroll = h.column(id).querySelector('.think-scroll');
-  Object.assign(scroll, { clientHeight: view, scrollHeight: height });
+  const scroll = h.column(id).querySelector('.think-scroll').el;
+  metrics(scroll, { clientHeight: view, scrollHeight: height, scrollTop: 0 });
+  scroll.fire = (type) => h.act(() => { scroll.dispatchEvent(new Event(type)); });
   return scroll;
 }
 
-test('"Jump to latest": a reader who scrolled up in a working agent\'s column keeps the place and gets the way back', async () => {
-  const h = harness();
+// layout values of an element, writable by the test (happy-dom lays nothing out)
+function metrics(el, values) {
+  for (const [k, v] of Object.entries(values)) {
+    let value = v;
+    Object.defineProperty(el, k, { configurable: true, get: () => value, set: (next) => { value = next; } });
+  }
+}
+
+test('"Jump to latest": a reader who scrolled up in a working agent\'s column keeps the place and gets the way back', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', 'One'), item('t2', 'answer', 'Two', at(2))];
   h.draw([col({ items })]);
   const scroll = sized(h, 'dwight-m1');
@@ -336,8 +362,8 @@ test('"Jump to latest": a reader who scrolled up in a working agent\'s column ke
   assert.match(read('styles.css'), /\.think-col > \.jump \{ right: var\(--s4\); bottom: var\(--s4\); \}/, 'the look of the chat\'s and the log\'s button, in the column');
 });
 
-test('following is a choice, not a measurement: a column without a box keeps it, and opening a block is reading it', async () => {
-  const h = harness();
+test('following is a choice, not a measurement: a column without a box keeps it, and opening a block is reading it', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', LINES(30)), item('t2', 'answer', 'Two', at(2)), item('t3', 'answer', 'Three', at(3))];
   h.draw([col({ items })]);
   const scroll = sized(h, 'dwight-m1');
@@ -362,18 +388,18 @@ test('following is a choice, not a measurement: a column without a box keeps it,
   assert.equal(scroll.scrollTop, 500, 'still reading the block that was opened');
 });
 
-test('the strip of columns says which side has more: the edge fades there', async () => {
-  const h = harness();
+test('the strip of columns says which side has more: the edge fades there', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const cols = h.$('think-cols');
   h.draw([col(), col({ id: 'a', name: 'a' }), col({ id: 'b', name: 'b' })]);
   assert.equal(cols.dataset.more, 'none', 'everything fits (or nothing is measured)');
-  Object.assign(cols, { clientWidth: 1000, scrollWidth: 1600, scrollLeft: 0 });
+  metrics(cols.el, { clientWidth: 1000, scrollWidth: 1600, scrollLeft: 0 });
   h.draw([col(), col({ id: 'a', name: 'a' }), col({ id: 'b', name: 'b' })]);
   assert.equal(cols.dataset.more, 'end');
-  cols.scrollLeft = 300;
+  cols.el.scrollLeft = 300;
   await cols.fire('scroll');
   assert.equal(cols.dataset.more, 'both');
-  cols.scrollLeft = 600;
+  cols.el.scrollLeft = 600;
   await cols.fire('scroll');
   assert.equal(cols.dataset.more, 'start');
   const css = read('styles.css');
@@ -381,8 +407,8 @@ test('the strip of columns says which side has more: the edge fades there', asyn
   assert.match(css, /\.think-col \{[^}]*scroll-snap-align: start; \}/);
 });
 
-test('the header of a column: name, role and status on one line, what it does on up to two, each said whole in its title', () => {
-  const h = harness();
+test('the header of a column: name, role and status on one line, what it does on up to two, each said whole in its title', { skip: islandsSkip }, async () => {
+  const h = await harness();
   h.draw([col({ line: 'Finished: REPORT_READY' })]);
   const c = h.column('dwight-m1');
   assert.deepEqual([c.querySelector('.think-line').textContent, c.querySelector('.think-line').title, c.querySelector('.think-name').title, c.querySelector('.act-role').title],
@@ -398,12 +424,13 @@ test('the header of a column: name, role and status on one line, what it does on
 // A scroll box with browser-like clamping and block heights derived from the fold state, not fixed test values.
 function readingBox(h, id, view = 600) {
   const column = h.column(id);
-  const scroll = column.querySelector('.think-scroll');
+  const scroll = column.querySelector('.think-scroll').el;
+  scroll.fire = (type) => h.act(() => { scroll.dispatchEvent(new Event(type)); });
   let top = 0;
   const blocks = () => h.blocks(id);
   const height = (b) => {
     const body = b.querySelector('.think-body') ?? b.querySelector('.think-tools');
-    return 40 + (body.dataset.clamp === 'closed' ? 252 : 756) + 32;
+    return 40 + (body.getAttribute('data-clamp') === 'closed' ? 252 : 756) + 32;
   };
   const content = () => 32 + blocks().reduce((n, b) => n + height(b) + 16, 0);
   const max = () => Math.max(0, content() - view);
@@ -414,28 +441,30 @@ function readingBox(h, id, view = 600) {
   });
   scroll.getBoundingClientRect = () => ({ top: 100, bottom: 100 + view, height: view });
   for (const b of blocks()) {
-    const body = b.querySelector('.think-body') ?? b.querySelector('.think-tools');
-    let clamp = body.dataset.clamp;
-    Object.defineProperty(body.dataset, 'clamp', {
-      configurable: true, get: () => clamp,
-      set: (next) => {
+    // the island sets data-clamp as an attribute; a browser can anchor to the focused fold button below the
+    // growing body, and does so as the body changes
+    const body = (b.querySelector('.think-body') ?? b.querySelector('.think-tools')).el;
+    for (const name of ['setAttribute', 'removeAttribute']) {
+      const own = body[name].bind(body);
+      body[name] = (k, ...v) => {
+        if (k !== 'data-clamp') return own(k, ...v);
         const before = content();
         const anchored = scroll.scrollTop === max();
-        clamp = next;
-        // A browser can anchor to the focused fold button below the growing body.
+        own(k, ...v);
         if (anchored && content() > before) scroll.scrollTop += content() - before;
-      },
-    });
-    b.getBoundingClientRect = () => {
-      const offset = 16 + blocks().slice(0, blocks().indexOf(b)).reduce((n, x) => n + height(x) + 16, 0);
+        return undefined;
+      };
+    }
+    b.el.getBoundingClientRect = () => {
+      const offset = 16 + blocks().findIndex((x) => x.el === b.el) * 0 + blocks().slice(0, blocks().findIndex((x) => x.el === b.el)).reduce((n, x) => n + height(x) + 16, 0);
       return { top: 100 + offset - scroll.scrollTop, bottom: 100 + offset + height(b) - scroll.scrollTop, height: height(b) };
     };
   }
   return { scroll, max, blocks, column };
 }
 
-test('manual planner JSON folding keeps its header visible instead of following the newly revealed end', async () => {
-  const h = harness();
+test('manual planner JSON folding keeps its header visible instead of following the newly revealed end', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const plan = JSON.stringify({ milestones: Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, title: 'Read the existing code', dependsOn: [] })) });
   const planner = col({ id: 'michael', name: 'michael', status: 'done', live: false, items: [item('plan', 'answer', plan)] });
   h.draw([planner], false);
@@ -451,8 +480,8 @@ test('manual planner JSON folding keeps its header visible instead of following 
   assert.ok(block.getBoundingClientRect().top >= box.scroll.getBoundingClientRect().top, 'the header is still visible');
 });
 
-test('manual collapse of a tall block reveals its header, holds reading across scroll events, and Jump explicitly resumes', async () => {
-  const h = harness();
+test('manual collapse of a tall block reveals its header, holds reading across scroll events, and Jump explicitly resumes', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'answer', LINES(42)), item('t2', 'answer', LINES(42)), item('t3', 'answer', 'Newest')];
   h.draw([col({ items })]);
   const box = readingBox(h, 'dwight-m1');
@@ -478,8 +507,8 @@ test('manual collapse of a tall block reveals its header, holds reading across s
   assert.equal(jump.hidden, true);
 });
 
-test('per-column Expand all and Collapse all preserve a reader at the start while live redraws keep the fold choice', async () => {
-  const h = harness();
+test('per-column Expand all and Collapse all preserve a reader at the start while live redraws keep the fold choice', { skip: islandsSkip }, async () => {
+  const h = await harness();
   const items = [item('t1', 'reasoning', LINES(42)), item('t2', 'answer', LINES(42))];
   const current = col({ live: false, status: 'done', items });
   h.draw([current], false);

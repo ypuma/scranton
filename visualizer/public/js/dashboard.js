@@ -1,11 +1,12 @@
-// Run line (status, elapsed, connection, key figures), alert bar and mailboxes. The milestones are the cards of
-// the board (board.js).
+// Run line (status, elapsed, connection, key figures), alert bar and mailboxes, as a store without the DOM: the
+// dashboard island (visualizer/src/dashboard/) draws its snapshot. The milestones are the cards of the board.
+// What still sits in the older page beside it (the No-run section, body[data-run] and the page announcer) is
+// written here by id until those parts move.
 import {
   PARTICIPANTS, displayName, theName, totals, humanNeeded, lanesOf, isBusy, workflowOf, workflowText, stepNames, customRoles,
   breakerTitle, checkView, stalledText, TRIP_WORD,
 } from './state.js';
 import { formatTokens, formatCost, formatDuration, formatWhen, runElapsed, plural } from './format.js';
-import { countUp } from './motion.js';
 import { statusTone, setTone } from './status-tone.js';
 
 const STATUS_PILL = {
@@ -18,13 +19,6 @@ const MODE_LABEL = { connecting: 'Connecting', live: 'Connected', reconnecting: 
 const QUIET_MODES = new Set(['live', 'demo']);
 
 const $ = (id) => document.getElementById(id);
-
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
 
 // The breaker tile. A run with the progress check shows the last check of the milestone that tripped or is current:
 // its cycle, verdict and reason, the cycles without progress against the limit and the tokens against the budget.
@@ -60,63 +54,24 @@ export function breakerTile(s) {
   return { label: 'Breaker', value: tripped ? 'Tripped' : 'Closed', sub: `${failed}/${max} failed`, reason: '', filled: failed, of: max, tripped, progress: false };
 }
 
-function segments(container, fills) {
-  container.replaceChildren(...fills.map((f) => {
-    const i = document.createElement('i');
-    i.dataset.fill = f;
-    return i;
-  }));
-}
-
 // hasRun(): whether the chat on screen has a run, for a chat whose runs the reducer state does not hold (a
 // pipeline chat); null: the state says.
 export function createDashboard({ hasRun = () => null } = {}) {
-  const e = {
-    runline: $('runline'), more: $('run-more'), moreToggle: $('run-more-toggle'), request: $('run-request'),
-    runId: $('run-id'), pill: $('run-status'), elapsed: $('elapsed'), conn: $('conn'), connLabel: $('conn-label'),
-    alert: $('alert'), alertTitle: $('alert-title'), alertDetail: $('alert-detail'), empty: $('empty'),
-    kMs: $('kpi-milestones'), kMsBar: $('kpi-milestone-bar'), kMsSub: $('kpi-milestones-sub'),
-    kCur: $('kpi-current'), kCurSub: $('kpi-current-sub'), kCurFig: $('kpi-current-fig'),
-    kBrTile: $('kpi-breaker-tile'), kBrLabel: $('kpi-breaker-label'), kBr: $('kpi-breaker'), kBrMeter: $('kpi-breaker-meter'),
-    kBrSub: $('kpi-breaker-sub'), kBrReason: $('kpi-breaker-reason'),
-    kTok: $('kpi-tokens'), kTokSub: $('kpi-tokens-sub'), kCost: $('kpi-cost'), kCostSub: $('kpi-cost-sub'),
-    kDur: $('kpi-duration'), kDurSub: $('kpi-duration-sub'), workflow: $('run-workflow'),
-    pipeAside: $('pipeline-aside'),
-    mail: $('mailboxes'), mailCount: $('inbox-count'), inboxes: $('inboxes'), announcer: $('announcer'),
-  };
-  e.moreToggle.addEventListener('click', () => {
-    const open = e.more.hidden;
-    e.more.hidden = !open;
-    e.moreToggle.setAttribute('aria-expanded', String(open));
-  });
+  const listeners = new Set();
+  let snap = null;
   let mode = 'connecting';
   let modeInfo = {};
   let state = null;
-  let mailKey = '';
+  let more = false;
   let announced = '';
+  let elapsed = '-';
   // where a human answers: 'terminal' | 'here' (control API answer panel) | 'exited' (the run process died)
   let humanWhere = 'terminal';
+  const notify = () => { for (const fn of listeners) fn(); };
 
-  function setMode(next, info = {}) {
-    mode = next;
-    modeInfo = info;
-    e.conn.dataset.mode = next;
-    e.connLabel.textContent = MODE_LABEL[next] ?? String(next);
-    e.conn.title = info.error ?? info.reason ?? (next === 'live' ? 'Connected: streaming GET /events' : MODE_LABEL[next] ?? '');
-    render(state);
-  }
-
-  function tick() {
-    if (!state) return;
-    const ms = runElapsed(state, { ticking: mode === 'live' && ['planning', 'running', 'paused'].includes(state.status) });
-    const text = ms === null ? '-' : formatDuration(ms);
-    e.elapsed.textContent = text;
-    e.kDur.textContent = text;
-  }
-
-  function renderAlert(s) {
-    let a = null;
+  function alertOf(s) {
     const where = humanWhere === 'here' ? '' : ' in the orchestrator terminal';
+    let a = null;
     if (humanNeeded(s) && humanWhere === 'exited') {
       a = { tone: 'critical', title: 'Run process exited while waiting for a human', detail: s.hitl?.reason ?? '' };
     } else if (humanNeeded(s) && breakerTitle(s)) {
@@ -142,98 +97,62 @@ export function createDashboard({ hasRun = () => null } = {}) {
     } else if (modeInfo.error) {
       a = { tone: 'info', title: mode === 'unavailable' ? 'Chat stream unavailable' : 'Demo unavailable', detail: modeInfo.error };
     }
-    e.alert.hidden = !a;
-    if (!a) return;
-    e.alert.dataset.tone = a.tone;
-    e.alert.dataset.kind = a.kind ?? 'attention';
-    e.alert.setAttribute('role', a.tone === 'critical' ? 'alert' : 'status');
-    e.alertTitle.textContent = a.title;
-    e.alertDetail.textContent = a.detail;
-    e.alertDetail.title = a.detail;
+    return a && { ...a, kind: a.kind ?? 'attention', role: a.tone === 'critical' ? 'alert' : 'status' };
   }
 
-  function renderKpis(s) {
+  function figsOf(s) {
     const ms = s?.milestones ?? [];
     const passed = ms.filter((m) => m.status === 'passed').length;
     const skipped = ms.filter((m) => m.status === 'skipped').length;
-    e.kMs.textContent = ms.length ? `${passed}/${ms.length}` : '-';
-    e.kMsSub.textContent = ms.length ? (skipped ? `passed · ${skipped} skipped` : 'passed') : (s?.runId ? 'planning' : 'no plan');
-    segments(e.kMsBar, ms.slice(0, 12).map((m) => (m.status === 'passed' ? 'full' : m.status === 'active' ? 'half' : ['skipped', 'blocked', 'interrupted'].includes(m.status) ? 'skip' : 'none')));
-
     const active = (s?.activeMilestoneIds ?? []).map((id) => ms.find((m) => m.id === id)).filter(Boolean);
     const cur = ms.find((m) => m.id === s?.currentMilestoneId);
-    if (active.length > 1) {
-      // parallel pipelines: one scalar "current" milestone would hide the others
-      e.kCur.textContent = `${active.length} in parallel`;
-      e.kCur.title = active.map((m) => `${m.id}: ${m.title}`).join('\n');
-      e.kCurSub.textContent = `${active.map((m) => m.id).join(', ')}${s.execution?.maxParallel ? ` · max ${s.execution.maxParallel}` : ''}`;
-    } else {
-      e.kCur.textContent = cur ? `${cur.id} · ${cur.title}` : '-';
-      e.kCur.title = cur ? cur.title : '';
-      e.kCurSub.textContent = cur ? `cycle ${s.cycle} · ${s.milestoneIndex + 1} of ${s.milestoneTotal || ms.length}` : '-';
-    }
-    // between milestones, or after the last one, there is nothing current to show
-    e.kCurFig.hidden = active.length <= 1 && !cur;
-
+    // parallel pipelines: one scalar "current" milestone would hide the others
+    const current = active.length > 1 ? {
+      value: `${active.length} in parallel`, title: active.map((m) => `${m.id}: ${m.title}`).join('\n'),
+      sub: `${active.map((m) => m.id).join(', ')}${s.execution?.maxParallel ? ` · max ${s.execution.maxParallel}` : ''}`,
+    } : {
+      value: cur ? `${cur.id} · ${cur.title}` : '-', title: cur ? cur.title : '',
+      sub: cur ? `cycle ${s.cycle} · ${s.milestoneIndex + 1} of ${s.milestoneTotal || ms.length}` : '-',
+    };
     const br = breakerTile(s);
-    e.kBrLabel.textContent = br.label;
-    e.kBr.textContent = br.value;
-    e.kBrTile.dataset.critical = String(br.tripped);
-    e.kBrTile.dataset.progress = String(br.progress);
-    segments(e.kBrMeter, Array.from({ length: Math.min(br.of, 10) }, (_, i) => (i < br.filled ? 'full' : 'none')));
-    e.kBrSub.textContent = br.sub;
-    e.kBrReason.textContent = br.reason;
-    e.kBrReason.title = br.reason;
-    e.kBrReason.hidden = !br.reason;
-
     const t = s ? totals(s) : { runs: 0, durationMs: 0 };
     // the usage counts every model call as it is reported; the agents' totals only move when a turn has ended
     const u = s?.usage ?? { tokens: 0, input: 0, output: 0, cost: 0, calls: 0 };
-    e.kTok.textContent = formatTokens(u.tokens);
-    countUp(e.kTok, u.tokens, formatTokens);
-    e.kTokSub.textContent = `in ${formatTokens(u.input)} · out ${formatTokens(u.output)}`;
-    e.kCost.textContent = formatCost(u.cost);
-    countUp(e.kCost, u.cost, formatCost);
-    e.kCostSub.textContent = `${plural(t.runs, 'agent run')} · ${plural(u.calls, 'model call')}`;
-    e.kDurSub.textContent = `agent time ${t.durationMs ? formatDuration(t.durationMs) : '-'}`;
-    // the gates the engine reported for the run (an older run: the tests alone)
-    e.workflow.textContent = s?.runId ? workflowText(workflowOf(s), stepNames(s)) : '-';
-    e.workflow.title = s?.runId ? `Gates after each developer turn${s.workflow ? '' : ' (not reported: an older run)'}` : '';
+    return {
+      milestones: {
+        value: ms.length ? `${passed}/${ms.length}` : '-',
+        sub: ms.length ? (skipped ? `passed · ${skipped} skipped` : 'passed') : (s?.runId ? 'planning' : 'no plan'),
+        bar: ms.slice(0, 12).map((m) => (m.status === 'passed' ? 'full' : m.status === 'active' ? 'half' : ['skipped', 'blocked', 'interrupted'].includes(m.status) ? 'skip' : 'none')),
+      },
+      // between milestones, or after the last one, there is nothing current to show
+      current: { ...current, shown: active.length > 1 || Boolean(cur) },
+      breaker: { label: br.label, value: br.value, critical: br.tripped, progress: br.progress, sub: br.sub, reason: br.reason,
+        meter: Array.from({ length: Math.min(br.of, 10) }, (_, i) => (i < br.filled ? 'full' : 'none')) },
+      tokens: { n: u.tokens, text: formatTokens(u.tokens), sub: `in ${formatTokens(u.input)} · out ${formatTokens(u.output)}` },
+      cost: { n: u.cost, text: formatCost(u.cost), sub: `${plural(t.runs, 'agent run')} · ${plural(u.calls, 'model call')}` },
+      durationSub: `agent time ${t.durationMs ? formatDuration(t.durationMs) : '-'}`,
+      // the gates the engine reported for the run (an older run: the tests alone)
+      workflow: s?.runId ? workflowText(workflowOf(s), stepNames(s)) : '-',
+      workflowTitle: s?.runId ? `Gates after each developer turn${s.workflow ? '' : ' (not reported: an older run)'}` : '',
+    };
   }
 
-  function renderMail(s) {
+  function mailOf(s) {
     const ids = [...PARTICIPANTS.slice(0, -1), ...customRoles(s).map((r) => r.id), 'human'];
     // an inbox nobody wrote to says nothing: only the ones that hold a message are listed
     const boxes = s?.runId ? ids.filter((id) => s.mailboxes?.[id]) : [];
-    const key = JSON.stringify([s?.runId, s?.mailboxes, boxes]);
-    if (key === mailKey) return;
-    mailKey = key;
-    e.mailCount.textContent = String(boxes.length);
-    e.inboxes.hidden = boxes.length === 0;
-    e.mail.replaceChildren(...boxes.map((id) => {
+    return boxes.map((id) => {
       const m = s.mailboxes[id];
-      const li = el('li', 'mailbox');
-      li.dataset.read = String(Boolean(m.read));
-      const head = el('div', 'mb-head');
-      const dot = el('span', 'mb-unread', m.read ? '' : '●');
-      dot.setAttribute('aria-label', m.read ? '' : 'unread');
-      const time = el('span', 'mb-time mono', formatWhen(m.ts));
-      time.title = m.ts ?? '';
-      // the file is the hive's business: it is the title of the name, not a column
-      const to = el('span', 'mb-to', displayName(id, s));
-      to.title = m.file || `${id}/inbox.md`;
-      head.append(dot, to, time);
-      const meta = el('div', 'mb-meta');
-      const kind = el('span', 'mb-kind', String(m.kind ?? 'note').replace('_', ' '));
-      kind.dataset.kind = m.kind;
       // "from the Planner to the Developer (m2)"
       const inst = m.instance && m.instance !== id ? ` to ${theName(m.instance, s)}` : '';
-      meta.append(kind, `from ${theName(m.from, s)}${inst}${m.read ? ' · read' : ' · unread'}`);
-      const sum = el('p', 'mb-summary', m.summary);
-      sum.title = m.summary;
-      li.append(head, meta, sum);
-      return li;
-    }));
+      return {
+        id, read: Boolean(m.read), time: formatWhen(m.ts), timeTitle: m.ts ?? '',
+        // the file is the hive's business: it is the title of the name, not a column
+        to: displayName(id, s), toTitle: m.file || `${id}/inbox.md`,
+        kind: m.kind, kindLabel: String(m.kind ?? 'note').replace('_', ' '),
+        meta: `from ${theName(m.from, s)}${inst}${m.read ? ' · read' : ' · unread'}`, summary: m.summary,
+      };
+    });
   }
 
   function announce(s) {
@@ -244,45 +163,86 @@ export function createDashboard({ hasRun = () => null } = {}) {
       s?.result && `result ${s.result}`,
     ].filter(Boolean);
     const text = parts.join(', ');
-    if (text !== announced) {
-      announced = text;
-      e.announcer.textContent = text;
-    }
+    if (text === announced) return;
+    announced = text;
+    const node = $('announcer');
+    if (node) node.textContent = text;
+  }
+
+  // the older page around the island (see the top of the file)
+  function shell(s) {
+    document.body.dataset.run = (hasRun() ?? Boolean(s?.runId)) ? 'yes' : 'none';
+    const empty = $('empty');
+    if (empty) empty.hidden = Boolean(s?.runId) || mode === 'demo';
+  }
+
+  // the gist beside the Agents heading; the folder the agents work in is the tooltip: the project in the chat
+  // header already names it
+  function agentsAside(s) {
+    const lanes = s?.runId ? lanesOf(s) : [];
+    const activeAgents = !s?.runId ? 0 : lanes.length ? lanes.filter(isBusy).length
+      : Object.values(s.agents).filter((a) => a.status === 'working' || a.status === 'thinking').length;
+    return { text: !s?.runId ? 'idle' : s.result || s.status === 'exited' ? '' : `${activeAgents} active`, title: s?.workspace ?? '' };
+  }
+
+  function draw() {
+    const s = state;
+    const [glyph, label] = STATUS_PILL[s?.status ?? 'idle'] ?? STATUS_PILL.idle;
+    const runTitle = s?.runId ? `Run ${s.runId}${s.workspace ? ` in ${s.workspace}` : ''}` : 'No run yet';
+    snap = {
+      hidden: !s?.runId && QUIET_MODES.has(mode), run: Boolean(s?.runId),
+      pill: { status: s?.status ?? 'idle', tone: statusTone(s?.status ?? 'idle'), glyph, label, title: runTitle },
+      elapsed,
+      conn: { mode, label: MODE_LABEL[mode] ?? String(mode), title: modeInfo.error ?? modeInfo.reason ?? (mode === 'live' ? 'Connected: streaming GET /events' : MODE_LABEL[mode] ?? '') },
+      figs: figsOf(s), more, request: s?.request || '-', runId: s?.runId ?? 'no run', runTitle,
+      alert: alertOf(s), mail: mailOf(s), agentsAside: agentsAside(s),
+    };
+    notify();
   }
 
   function render(s) {
     state = s;
-    const [glyph, label] = STATUS_PILL[s?.status ?? 'idle'] ?? STATUS_PILL.idle;
-    e.pill.dataset.status = s?.status ?? 'idle';
-    setTone(e.pill, statusTone(s?.status ?? 'idle'));
-    e.pill.querySelector('.pill-glyph').textContent = glyph;
-    e.pill.querySelector('.pill-text').textContent = label;
-    e.runId.textContent = s?.runId ?? 'no run';
-    e.runId.title = s?.runId ? `Run ${s.runId}${s.workspace ? ` in ${s.workspace}` : ''}` : 'No run yet';
-    e.pill.title = e.runId.title;
-    e.request.textContent = s?.request || '-';
-    e.runline.hidden = !s?.runId && QUIET_MODES.has(mode);
-    e.runline.dataset.run = String(Boolean(s?.runId));
-    document.body.dataset.run = (hasRun() ?? Boolean(s?.runId)) ? 'yes' : 'none';
-    e.empty.hidden = Boolean(s?.runId) || mode === 'demo';
-    const lanes = s?.runId ? lanesOf(s) : [];
-    const activeAgents = !s?.runId ? 0 : lanes.length ? lanes.filter(isBusy).length
-      : Object.values(s.agents).filter((a) => a.status === 'working' || a.status === 'thinking').length;
-    // the folder the agents work in is the tooltip: the project in the chat header already names it
-    e.pipeAside.textContent = !s?.runId ? 'idle' : s.result || s.status === 'exited' ? '' : `${activeAgents} active`;
-    e.pipeAside.title = s?.workspace ?? '';
-    renderAlert(s);
-    renderKpis(s);
-    renderMail(s);
+    shell(s);
     announce(s);
-    tick();
+    elapsed = elapsedText();
+    draw();
   }
 
-  function setHumanWhere(next) {
-    if (next === humanWhere) return;
-    humanWhere = next;
-    render(state);
+  function elapsedText() {
+    if (!state) return '-';
+    const ms = runElapsed(state, { ticking: mode === 'live' && ['planning', 'running', 'paused'].includes(state.status) });
+    return ms === null ? '-' : formatDuration(ms);
   }
 
-  return { render, setMode, tick, setHumanWhere };
+  return {
+    snapshot: () => snap,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    render,
+    setMode(next, info = {}) {
+      mode = next;
+      modeInfo = info;
+      render(state);
+    },
+    tick() {
+      if (!state) return;
+      const next = elapsedText();
+      if (next === elapsed) return;
+      elapsed = next;
+      snap = { ...snap, elapsed };
+      notify();
+    },
+    setHumanWhere(next) {
+      if (next === humanWhere) return;
+      humanWhere = next;
+      render(state);
+    },
+    toggleMore() {
+      more = !more;
+      snap = { ...snap, more };
+      notify();
+    },
+  };
 }

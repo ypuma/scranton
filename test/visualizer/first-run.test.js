@@ -12,14 +12,19 @@ import { parsePlanText } from '../../visualizer/public/js/plan.js';
 import { keywordWords } from '../../visualizer/public/js/chat-entries.js';
 import { teamChatAdapter } from '../../visualizer/public/js/chat-adapter-team.js';
 import { createChatView } from '../../visualizer/public/js/chat-view.js';
-import { renderPlanBrief } from '../../visualizer/public/js/plan-render.js';
 import { createRunRail } from '../../visualizer/public/js/run-rail.js';
 import { teamRunView } from '../../visualizer/public/js/activity-model.js';
 import { reduceAll, reduce } from '../../visualizer/public/js/state.js';
 import { createThread } from '../../visualizer/public/js/thread.js';
+import { chatHeadProbe } from './fixtures/chat-head-probe.js';
 import { createScope } from '../../visualizer/public/js/scope.js';
 import { accountsMissing } from '../../visualizer/public/js/accounts.js';
+import { railProbe } from './fixtures/rail-probe.js';
+import { chatViewMount } from './fixtures/chat-view.js';
+import { islandsSkip } from './fixtures/islands.js';
 
+// happy-dom (the island tests in this file) defines localStorage as a getter; a fake one is put in its place
+const setStorage = (storage) => Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 const fence = '`'.repeat(3);
 const PLAN = { milestones: [{ id: 'm1', title: 'Todo storage module', acceptanceCriteria: ['add works'] }, { id: 'm2', title: 'Command line interface', dependsOn: ['m1'] }] };
@@ -27,12 +32,13 @@ const PLAN = { milestones: [{ id: 'm1', title: 'Todo storage module', acceptance
 const PLANNER = `Here is the plan: two small milestones.\n\n${fence}json\n${JSON.stringify(PLAN, null, 2)}\n${fence}\n\n[PLAN_READY]`;
 
 test('no account and no key: the note sits beside Start, outside Options, and the run can still start', async (t) => {
-  const html = read('index.html');
-  const form = html.slice(html.indexOf('<form id="run-form"'), html.indexOf('<div class="pf" id="pipeline-fields"'));
-  const foldEnd = form.lastIndexOf('</details>');
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const form = view.slice(view.indexOf('function Team('), view.indexOf('// ------------------------------------------------------------ pipeline'));
+  const foldEnd = form.indexOf('</Collapsible>');
   const at = form.indexOf('id="models-signin"');
-  assert.ok(at > foldEnd && at < form.indexOf('id="f-trust-row"'), 'after the Options fold, before the acknowledgement');
-  assert.match(form, /<p class="models-signin team-only" id="models-signin" hidden><span>No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment\.<\/span> <button type="button" class="link-btn" id="models-accounts">Open Accounts<\/button><\/p>/);
+  assert.ok(at > foldEnd && at < form.indexOf('id="f-trusted"'), 'after the Options fold, before the acknowledgement');
+  assert.ok(form.includes('<Text>No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment.</Text>'));
+  assert.match(form, /<Button id="models-accounts" size="sm" variant="ghost" label="Open Accounts"/);
 
   const h = harness({ catalog: { providers: [{ id: 'openai', label: 'ChatGPT', signedIn: false, models: [] }] } });
   t.after(() => h.panel.setMode('demo'));
@@ -77,7 +83,7 @@ test('a missing acknowledgement opens Options, where the sandboxes it names are,
   assert.equal(h.posts.length, 0);
   assert.match(h.$('run-error').textContent, /or pick a sandbox\.$/);
   assert.equal(h.$('f-trusted').getAttribute('aria-invalid'), 'true');
-  assert.equal(document.activeElement, h.$('f-trusted'));
+  assert.ok(document.activeElement === h.$('f-trusted'), 'the trusted-host box has the focus');
   assert.equal(h.$('run-options').open, true);
 });
 
@@ -89,9 +95,9 @@ test('stop says nothing is undone; New run during a run says why it does nothing
   await h.tick();
   await h.panel.refresh();
   await h.$('stop-run').fire('click');
-  assert.equal(h.$('confirm-dialog').open, true);
-  assert.equal(h.$('confirm-detail').textContent, 'The orchestrator ends the active agent and finishes the run as aborted. Nothing is undone: what already reached the project folder stays there. If the process has not exited 15 s later, the server kills it.');
-  h.$('confirm-dialog').close();
+  assert.equal(h.confirm.open, true);
+  assert.equal(h.confirm.detail, 'The orchestrator ends the active agent and finishes the run as aborted. Nothing is undone: what already reached the project folder stays there. If the process has not exited 15 s later, the server kills it.');
+  h.confirm.cancel();
   assert.equal(h.$('new-run').getAttribute('aria-disabled'), 'true');
   assert.equal(h.$('new-run').title, 'A run is in progress in this chat');
   await h.$('new-run').fire('click');
@@ -121,10 +127,10 @@ test('keywords read as the run panel words them; a custom keyword stays as it is
   for (const odd of ['constructor', 'toString', '__proto__']) assert.equal(keywordWords(odd), odd, 'nothing from the prototype');
 });
 
-test('Chat: the planner\'s answer and report keywords as words, an unknown keyword as it is with its brackets in the title', () => {
-  installTree();
+test('Chat: the planner\'s answer and report keywords as words, an unknown keyword as it is with its brackets in the title', { skip: islandsSkip }, async () => {
   let entries = [];
-  const view = createChatView({ getEntries: () => entries, currentRunId: () => 'r1' });
+  // the transcript is an island (src/chat-view/), rendered in happy-dom
+  const { view, list } = await chatViewMount({ getEntries: () => entries, currentRunId: () => 'r1' });
   let seq = 0;
   const ev = (type, fields) => ({ v: 1, seq: ++seq, ts: `2026-11-21T10:00:0${seq}Z`, runId: 'r1', type, ...fields });
   const say = (agent, text) => ev('agent_message', { agent, instanceId: agent, milestoneId: null, cycle: null, text, final: true });
@@ -136,15 +142,14 @@ test('Chat: the planner\'s answer and report keywords as words, an unknown keywo
   ];
   entries = teamChatAdapter({ events, state: reduceAll(events) });
   view.render();
-  const chips = document.getElementById('chat-view-list').querySelectorAll('.chat-keyword');
+  const chips = list.querySelectorAll('.chat-keyword');
   assert.deepEqual(chips.map((c) => [c.textContent, c.title]), [['Answer ready', '[ANSWER_READY]'], ['Report ready', '[REPORT_READY]'], ['LINT_CLEAN', '[LINT_CLEAN]']]);
 });
 
-test('Chat: the plan as its milestones with the raw message one click away, the keyword as words, a gate verdict as words', async () => {
-  installTree();
+test('Chat: the plan as its milestones with the raw message one click away, the keyword as words, a gate verdict as words', { skip: islandsSkip }, async () => {
   let opened = 0;
   let entries = [];
-  const view = createChatView({ getEntries: () => entries, currentRunId: () => 'r1', plan: { brief: true, render: (items) => renderPlanBrief(items), open: () => { opened += 1; } } });
+  const { view, list } = await chatViewMount({ getEntries: () => entries, currentRunId: () => 'r1', plan: { brief: true, open: () => { opened += 1; } } });
   let seq = 0;
   const ev = (type, fields) => ({ v: 1, seq: ++seq, ts: `2026-11-21T10:00:0${seq}Z`, runId: 'r1', type, ...fields });
   const events = [
@@ -154,7 +159,6 @@ test('Chat: the plan as its milestones with the raw message one click away, the 
   ];
   entries = teamChatAdapter({ events, state: reduceAll(events) });
   view.render();
-  const list = document.getElementById('chat-view-list');
   const planner = list.querySelectorAll('.chat-entry').find((x) => x.dataset.kind === 'agent');
   assert.equal(planner.querySelector('.plan-brief-head').textContent, 'Plan · 2 milestones');
   assert.deepEqual(planner.querySelectorAll('.plan-brief-title').map((n) => n.textContent), ['Todo storage module', 'Command line interface']);
@@ -200,10 +204,13 @@ function railRun(runs = [], files = {}) {
 }
 
 test('the outcome says how many files changed, in which folder, with one control to the Changes panel', async () => {
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
+  const page$ = installTree();
+  let $ = page$;
+  setStorage(fakeStorage());
   let changes = 0;
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, folder: () => 'C:\\ws\\todo', openChanges: () => { changes += 1; } });
+  // the rail is an island: its ids are answered from its snapshot
+  $ = railProbe({ rail }, page$);
   rail.render(railRun());
   assert.equal($('rail-outcome').hidden, false);
   assert.equal($('rail-outcome-files').hidden, false);
@@ -212,8 +219,8 @@ test('the outcome says how many files changed, in which folder, with one control
   assert.equal($('rail-outcome-changes').hidden, false);
   await $('rail-outcome-changes').click();
   assert.equal(changes, 1);
-  const html = read('index.html');
-  assert.match(html, /<p class="outcome-files" id="rail-outcome-files" hidden><span id="rail-outcome-files-text"><\/span> <button type="button" class="link-btn" id="rail-outcome-changes" aria-controls="side-panel">Open changes<\/button><\/p>/);
+  // the island: the files line, then one control to the Changes panel beside the transcript
+  assert.match(readFileSync(new URL('../../visualizer/src/rail/rail.jsx', import.meta.url), 'utf8'), /<button type="button" className="link-btn" id="rail-outcome-changes" aria-controls="side-panel" onClick=\{\(\) => rail\.openChanges\(\)\}>Open changes<\/button>/);
   // the reply in the conversation says the same number in the same words
   const reply = teamChatAdapter({ events: railEvents(), state: reduceAll(railEvents()) }).find((x) => x.kind === 'reply');
   assert.match(reply.context, /^Success · 1\/1 milestones · 2 files written · /);
@@ -221,16 +228,19 @@ test('the outcome says how many files changed, in which folder, with one control
   // a pipeline run keeps its changes elsewhere until they are approved: no folder, no line
   const pipe = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, folder: () => null, openChanges() {} });
   pipe.render(railRun());
-  assert.equal($('rail-outcome-files').hidden, true);
+  assert.equal(railProbe({ rail: pipe }, page$)('rail-outcome-files').hidden, true);
 });
 
 test('ten files written, then eight read: the rail and the reply both count ten, and a restore point\'s count wins in the rail', () => {
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
+  const page$ = installTree();
+  let $ = page$;
+  setStorage(fakeStorage());
   const files = { writes: Array.from({ length: 10 }, (_, i) => `src/f${i}.js`), reads: Array.from({ length: 8 }, (_, i) => `lib/r${i}.js`) };
   let point = null;
   const undo = { render() {}, point: (runId) => (point?.runId === runId ? point : null) };
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, folder: () => 'C:\\ws\\todo', openChanges() {}, undo });
+  // the rail is an island: its ids are answered from its snapshot
+  $ = railProbe({ rail }, page$);
   rail.render(railRun([], files));
   assert.equal($('rail-outcome-files').hidden, false);
   assert.equal($('rail-outcome-files-text').textContent, '10 files written by the agents for C:\\ws\\todo');
@@ -247,10 +257,11 @@ test('ten files written, then eight read: the rail and the reply both count ten,
 });
 
 test('the chat header names the cost it shows: the last run, and the chat\'s total beside it', () => {
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
+  const page$ = installTree();
+  setStorage(fakeStorage());
   let earlier = false;
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, earlier: () => earlier });
+  const $ = chatHeadProbe(rail.head, page$);
   rail.render(railRun());
   assert.deepEqual([$('rail-toggle-label').textContent, $('rail-toggle-fig').textContent], ['Last run', '$0.010']);
   const runs = [{ runId: 'r0', usage: { tokens: 400, cost: 0.5 } }, { runId: 'r1', usage: null }];
@@ -259,11 +270,11 @@ test('the chat header names the cost it shows: the last run, and the chat\'s tot
   earlier = true;
   rail.render(railRun(runs));
   assert.deepEqual([$('rail-toggle-label').textContent, $('rail-toggle-fig').textContent], ['Run', '$0.010'], 'an earlier run on screen is not the last one');
-  assert.match(read('index.html'), /<span id="rail-toggle-label">Run<\/span> <span class="mono rail-toggle-fig" id="rail-toggle-fig"><\/span>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /label=\{rail\.fig \? `\$\{rail\.label\} \$\{rail\.fig\}` : rail\.label\}/, 'the toggle reads its label, then the cost');
 });
 
 test('the empty states of a fresh installation lead to Accounts while nobody is signed in', async () => {
-  const $ = installDom();
+  const page$ = installDom();
   globalThis.fetch = async () => { throw new Error('network'); };
   const state = { missing: true, opened: 0, projects: [] };
   const thread = createThread({
@@ -273,6 +284,7 @@ test('the empty states of a fresh installation lead to Accounts while nobody is 
     onReplay() {},
     accounts: { missing: () => state.missing, open: () => { state.opened += 1; } },
   });
+  const $ = chatHeadProbe(thread.head, page$);
   thread.activate();
   assert.equal($('thread-empty-title').textContent, 'No project yet.');
   assert.equal($('thread-empty-accounts').hidden, false);
@@ -281,7 +293,7 @@ test('the empty states of a fresh installation lead to Accounts while nobody is 
   state.missing = false;
   thread.render();
   assert.equal($('thread-empty-accounts').hidden, true, 'a signed-in installation is not told');
-  assert.match(read('index.html'), /<span class="thread-empty-accounts" id="thread-empty-accounts" hidden>No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment\. <button type="button" class="link-btn" id="thread-empty-accounts-open">Open Accounts<\/button><\/span>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /<span id="thread-empty-accounts"> No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment\.\{' '\}\s*<Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts"/);
 });
 
 test('the empty states ask for an account only when the Accounts panel can open and its list is known to be empty', () => {
@@ -295,15 +307,17 @@ test('the empty states ask for an account only when the Accounts panel can open 
 });
 
 test('newcomer words: roles before names, where the default folder is, and the Options line in plain words', () => {
-  const html = read('index.html');
-  assert.ok(html.includes('<span>Team <span class="hint">the Planner splits the request into milestones, the Developer builds each one, and the Code Reviewer, the Security Auditor and the QA Tester check every turn</span></span>'));
-  assert.ok(html.includes('fixed steps: a planner writes a plan you approve, implementers build it, the project checks and a reviewer verify it, and you approve the changes before they reach the folder'));
-  assert.ok(html.includes('Leave it empty to create a new folder for the project under Documents/Scranton/projects in your user folder.'));
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  assert.ok(view.includes('label="Team"\n                      description="the Planner splits the request into milestones, the Developer builds each one, and the Code Reviewer, the Security Auditor and the QA Tester check every turn"'));
+  assert.ok(read('js/pipeline-form-store.js').includes('fixed steps: a planner writes a plan you approve, implementers build it, the project checks and a reviewer verify it, and you approve the changes before they reach the folder'));
+  // the New project dialog says it through folderHint (undo.test.js covers it with and without projectsRoot)
+  assert.ok(read('js/nav.js').includes('folderHint(doc?.projectsRoot)'));
 });
 
 test('six thousand distinct writes: the count is exact, the paths kept are capped, and the reducer stays as fast', () => {
-  const $ = installTree();
-  globalThis.localStorage = fakeStorage();
+  const page$ = installTree();
+  let $ = page$;
+  setStorage(fakeStorage());
   const events = railEvents({ writes: [], reads: [] });
   const finish = events.splice(-2);
   let seq = events.at(-1).seq;
@@ -333,6 +347,8 @@ test('six thousand distinct writes: the count is exact, the paths kept are cappe
   assert.equal(view.written, 6000);
   let point = null;
   const rail = createRunRail({ viewMode: () => 'chat', openBoard() {}, media: { matches: true, addEventListener() {} }, folder: () => 'C:\\ws\\todo', openChanges() {}, undo: { render() {}, point: () => point } });
+  // the rail is an island: its ids are answered from its snapshot
+  $ = railProbe({ rail }, page$);
   rail.render(view);
   assert.equal($('rail-outcome-files-text').textContent, '6000 files written by the agents for C:\\ws\\todo');
   const reply = teamChatAdapter({ events, state: s }).find((x) => x.kind === 'reply');
@@ -355,9 +371,10 @@ test('the New run note and the empty state share one condition, the model list i
   assert.equal(h.$('models-signin').hidden, true);
   assert.equal(accountsMissing(panel(true, []), h.models.catalog()), false, 'the empty state reads the list the New run drawer has');
   const hedge = 'unless an API key is set in the environment.';
-  const html = read('index.html');
-  for (const id of ['thread-empty-accounts', 'models-signin']) {
-    const at = html.indexOf(`id="${id}"`);
-    assert.ok(html.slice(at, html.indexOf('<button', at)).includes(hedge), `${id} says ${hedge}`);
-  }
+  const head = readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8');
+  const at = head.indexOf('id="thread-empty-accounts"');
+  assert.ok(head.slice(at, head.indexOf('<Button', at)).includes(hedge), `thread-empty-accounts says ${hedge}`);
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const sign = view.indexOf('id="models-signin"');
+  assert.ok(view.slice(sign, view.indexOf('<Button', sign)).includes(hedge), `models-signin says ${hedge}`);
 });

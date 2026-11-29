@@ -3,7 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPipelineView } from '../../visualizer/public/js/pipeline-view.js';
-import { FakeEl, installDom } from './fixtures/fake-dom.js';
+import { readFileSync } from 'node:fs';
+import { createActivityStore } from '../../visualizer/public/js/activity-store.js';
+import { islandsSkip, loadIsland, host } from './fixtures/islands.js';
+import { tree, setActor } from './fixtures/flow.js';
 import { REAL_GROUNDING, REAL_EVIDENCE_DEMO, REAL_ABSENCE_REFUTED } from './fixtures/engine-grounding.js';
 
 const RUN = 'abc123def456';
@@ -36,27 +39,30 @@ function fakeTimers() {
   return t;
 }
 
+// the view is an island (src/pipeline/), read through fixtures/flow.js's tree: a text node is its string
 function walk(node, pred, out = []) {
   for (const c of node?.childNodes ?? []) {
-    if (!(c instanceof FakeEl)) continue;
+    if (typeof c === 'string') continue;
     if (pred(c)) out.push(c);
     walk(c, pred, out);
   }
   return out;
 }
-const texts = (node) => walk(node, () => true).map((n) => n.textContent).filter(Boolean);
+// what each element says itself (its own text, not its children's), as the older fake kept it
+const own = (n) => n.childNodes.filter((c) => typeof c === 'string').join('');
+const texts = (node) => walk(node, () => true).map(own).filter((t) => t.trim());
 // what the reader gets from a node built of strings and elements (the fake has no derived textContent)
-const lineText = (node) => (node.childNodes.length ? node.childNodes.map((c) => (c instanceof FakeEl ? lineText(c) : String(c))).join('') : node.textContent);
+const lineText = (node) => (node.childNodes.length ? node.childNodes.map((c) => (typeof c === 'string' ? c : lineText(c))).join('') : node.textContent);
 
 // doc: what GET runs/:id answers (a function of the call count); artifacts: name -> content
 const LIST = { active: RUN, runs: [{ runId: RUN, status: 'awaiting_approval', phase: 'approve_plan', task: 'Fix', createdAt: '2026-11-09T10:00:00Z', updatedAt: '2026-11-09T10:01:00Z' }] };
 
 // runStatusCode: the HTTP status of GET runs/:id (a function of the call count); artifactStatus: name -> HTTP status
-function harness({ doc, artifacts = {}, list = () => LIST, runStatusCode = () => 200, artifactStatus = {} }) {
-  const $ = installDom();
+async function harness({ doc, artifacts = {}, list = () => LIST, runStatusCode = () => 200, artifactStatus = {} }) {
+  const lib = await loadIsland('pipeline/index.jsx');
+  const $ = (id) => tree(document.getElementById(id));
+  // the island draws text only (React, and no dangerouslySetInnerHTML in it: checked once below); kept for the asserts
   const html = [];
-  // any markup assignment anywhere in the view is recorded
-  Object.defineProperty(FakeEl.prototype, 'innerHTML', { configurable: true, get() { return ''; }, set(v) { html.push(v); } });
   const requests = [];
   let runCalls = 0;
   globalThis.fetch = async (url, opts = {}) => {
@@ -78,18 +84,23 @@ function harness({ doc, artifacts = {}, list = () => LIST, runStatusCode = () =>
   const timers = fakeTimers();
   const confirms = [];
   const opened = [];
-  const view = createPipelineView({ timers, confirm: (o) => confirms.push(o), openRun: (target, onStarted) => opened.push({ target, onStarted }) });
-  return { $, view, requests, timers, html, confirms, opened, tick: () => new Promise((r) => setTimeout(r, 15)) };
+  const store = createPipelineView({ timers, confirm: (o) => confirms.push(o), openRun: (target, onStarted) => opened.push({ target, onStarted }) });
+  lib.act(() => { lib.mountPipeline(host('pipeline-island'), { view: store, boards: createActivityStore(), onStart: () => store.newRun() }); });
+  setActor(lib.act);
+  const flushed = (fn) => (...args) => { let out; lib.act(() => { out = fn(...args); }); return out; };
+  const view = { ...store, show: flushed(store.show), hide: flushed(store.hide), live: flushed(store.live), review: flushed(store.review), newRun: flushed(store.newRun) };
+  // the polls and the answers land outside act: a tick lets React draw what they changed
+  const tick = () => lib.act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+  return { $, view, requests, timers, html, confirms, opened, tick, act: lib.act };
 }
 
 const done = (t, h) => t.after(() => {
   h.view.hide();
-  delete FakeEl.prototype.innerHTML;
 });
 const buttons = (h) => walk(h.$('pv-sections'), (n) => n.dataset.decision);
 
-test('plan gate: Approve and Reject appear while it is pending, and the decision carries its digest and the comment', async (t) => {
-  const h = harness({ doc: () => ({ status: runStatus(), live: false, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' }) });
+test('plan gate: Approve and Reject appear while it is pending, and the decision carries its digest and the comment', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => ({ status: runStatus(), live: false, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' }, 'C:\\code\\my-app');
   await h.tick();
@@ -108,14 +119,14 @@ test('plan gate: Approve and Reject appear while it is pending, and the decision
   assert.ok(buttons(h).every((b) => b.disabled), 'no second decision while the first is on its way');
 });
 
-test('delivery gate: Apply names the project folder and approves with the delivery digest', async (t) => {
+test('delivery gate: Apply names the project folder and approves with the delivery digest', { skip: islandsSkip }, async (t) => {
   const delivery = runStatus({
     phase: 'deliver', node: 'package',
     pending: { gate: 'delivery', digest: 'diff-digest-9', files: [{ path: 'src/parse.py', action: 'M', added: 1, removed: 1 }], path: 'C:\\runs\\candidate.diff' },
     artifacts: { plan: 'p', diff: 'd', report_md: null, report_json: null },
   });
   const diff = 'diff --git a/src/parse.py b/src/parse.py\n--- a/src/parse.py\n+++ b/src/parse.py\n@@ -1 +1 @@\n-return x\n+return x or [] # <script>alert(1)</script>\n';
-  const h = harness({ doc: () => ({ status: delivery, live: false, events: [], lastSeq: 9, plan: PLAN, review: null, stderrTail: '' }), artifacts: { diff } });
+  const h = await harness({ doc: () => ({ status: delivery, live: false, events: [], lastSeq: 9, plan: PLAN, review: null, stderrTail: '' }), artifacts: { diff } });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -132,9 +143,9 @@ test('delivery gate: Apply names the project folder and approves with the delive
   assert.deepEqual(h.html, [], 'nothing was assigned as markup');
 });
 
-test('a decided gate leaves no buttons behind, and focus goes to the section heading', async (t) => {
+test('a decided gate leaves no buttons behind, and focus goes to the section heading', { skip: islandsSkip }, async (t) => {
   let decided = false;
-  const h = harness({
+  const h = await harness({
     doc: () => (decided
       ? { status: runStatus({ status: 'running', phase: 'implement', pending: null }), live: true, events: [], lastSeq: 5, plan: PLAN, review: null, stderrTail: '' }
       : { status: runStatus(), live: false, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' }),
@@ -148,11 +159,11 @@ test('a decided gate leaves no buttons behind, and focus goes to the section hea
   await approve.fire('click');
   await h.tick();
   assert.deepEqual(buttons(h), [], 'the gate is gone once the engine took the decision up');
-  assert.equal(document.activeElement.textContent, 'Plan', 'focus is on the Plan heading, not lost');
+  assert.equal(String(document.activeElement?.textContent), 'Plan', 'focus is on the Plan heading, not lost');
 });
 
-test('untrusted plan, event and stderr text is rendered through textContent only', async (t) => {
-  const h = harness({
+test('untrusted plan, event and stderr text is rendered through textContent only', { skip: islandsSkip }, async (t) => {
+  const h = await harness({
     doc: () => ({
       status: runStatus({ status: 'failed', phase: 'done', node: 'finalize', pending: null, failure: { failure_class: 'security', code: 'path_escape', message: EVIL, node: 'apply_edits' } }),
       live: false, lastSeq: 2, plan: PLAN, review: { verdict: 'request_changes', summary: EVIL, criteria: [], findings: [{ severity: 'blocking', category: 'security', path: EVIL, description: EVIL }] },
@@ -169,9 +180,9 @@ test('untrusted plan, event and stderr text is rendered through textContent only
   assert.deepEqual(h.html, []);
 });
 
-test('polling: 1 s while the run is live, 5 s once it waits, nothing after the chat is left', async (t) => {
+test('polling: 1 s while the run is live, 5 s once it waits, nothing after the chat is left', { skip: islandsSkip }, async (t) => {
   let n = 0;
-  const h = harness({
+  const h = await harness({
     doc: () => (n++ === 0
       ? { status: runStatus({ status: 'running', phase: 'plan', pending: null }), live: true, events: [], lastSeq: 1, plan: null, review: null, stderrTail: '' }
       : { status: runStatus(), live: false, events: [], lastSeq: 2, plan: PLAN, review: null, stderrTail: '' }),
@@ -191,8 +202,8 @@ test('polling: 1 s while the run is live, 5 s once it waits, nothing after the c
   assert.equal(h.$('pipeline-view').hidden, true);
 });
 
-test('New run opens no drawer while a run of the chat is still active, and says why', async (t) => {
-  const h = harness({ doc: () => ({ status: runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null }), live: false, events: [], lastSeq: 4, plan: null, review: null, stderrTail: '' }) });
+test('New run opens no drawer while a run of the chat is still active, and says why', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => ({ status: runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null }), live: false, events: [], lastSeq: 4, plan: null, review: null, stderrTail: '' }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' }, 'C:\\code\\my-app');
   await h.tick();
@@ -202,10 +213,10 @@ test('New run opens no drawer while a run of the chat is still active, and says 
   assert.match(h.$('pv-msg').textContent, /still going/);
 });
 
-test('a started run is waited for at 1 s, and the finished one is not shown meanwhile', async (t) => {
+test('a started run is waited for at 1 s, and the finished one is not shown meanwhile', { skip: islandsSkip }, async (t) => {
   const done1 = { active: null, runs: [{ ...LIST.runs[0], status: 'succeeded' }] };
   let listed = done1;
-  const h = harness({
+  const h = await harness({
     list: () => listed,
     doc: () => ({ status: runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null }), live: false, events: [], lastSeq: 4, plan: null, review: null, stderrTail: '' }),
   });
@@ -230,8 +241,8 @@ test('a started run is waited for at 1 s, and the finished one is not shown mean
   assert.match(h.requests.at(-1).url, /\/runs\/fedcba987654\?after=0$/);
 });
 
-test('Cancel asks first and posts an empty body; Resume is offered only for a suspended run', async (t) => {
-  const h = harness({ doc: () => ({ status: runStatus({ status: 'suspended', resumable: true, pending: null }), live: false, events: [], lastSeq: 1, plan: null, review: null, stderrTail: '' }) });
+test('Cancel asks first and posts an empty body; Resume is offered only for a suspended run', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => ({ status: runStatus({ status: 'suspended', resumable: true, pending: null }), live: false, events: [], lastSeq: 1, plan: null, review: null, stderrTail: '' }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -251,9 +262,9 @@ const fire = async (h) => {
 const runGets = (h) => h.requests.filter((r) => r.url.includes('?after='));
 
 // finding 2 (reverting `if (c.status !== 'passed' && c.outputTail.trim()) li.append(outputTail(c))` fails this)
-test('checks: a check that did not pass offers its output tail on demand, as text; a passed one offers nothing', async (t) => {
+test('checks: a check that did not pass offers its output tail on demand, as text; a passed one offers nothing', { skip: islandsSkip }, async (t) => {
   const tail = `AssertionError: expected [] ${EVIL}`;
-  const h = harness({
+  const h = await harness({
     doc: () => ({
       status: runStatus({ status: 'running', phase: 'implement', node: 'verify', pending: null, checks: [
         { id: 'unit', kind: 'test', status: 'failed', required: true, duration_s: 2.1, output_tail: tail },
@@ -268,17 +279,17 @@ test('checks: a check that did not pass offers its output tail on demand, as tex
   const tails = walk(h.$('pv-sections'), (n) => n.className === 'pv-tail');
   assert.equal(tails.length, 1, 'only the failed check has an output disclosure');
   assert.equal(tails[0].open, false, 'closed until asked for');
-  assert.equal(tails[0].childNodes[0].textContent, 'Output');
+  assert.equal(own(tails[0].childNodes[0]), 'Output');
   assert.equal(tails[0].childNodes[1].className, 'exit-tail');
   assert.equal(tails[0].childNodes[1].textContent, tail, 'the tail is preformatted text');
   assert.deepEqual(h.html, []);
 });
 
 // finding 3 (reverting the `failed ? [failed, 'critical']` branch of render() fails this)
-test('a run that could not start says so inverted, once, without a stepper, instead of "Starting the run..."', async (t) => {
+test('a run that could not start says so inverted, once, without a stepper, instead of "Starting the run..."', { skip: islandsSkip }, async (t) => {
   const NEW = 'fedcba987654';
   const listed = { active: null, runs: [{ runId: NEW, status: 'failed', phase: null, task: 'Fix', createdAt: '2026-11-09T10:00:00Z' }] };
-  const h = harness({ list: () => listed, doc: () => null });
+  const h = await harness({ list: () => listed, doc: () => null });
   done(t, h);
   globalThis.fetch = ((inner) => async (url, opts) => (url.startsWith(`${BASE}/runs/${NEW}?after=`)
     ? { ok: true, status: 200, json: async () => ({ status: null, live: false, events: [], lastSeq: 0, plan: null, review: null, stderrTail: '', launchError: { code: 2, message: 'invalid_input/bad_config' } }) }
@@ -292,16 +303,16 @@ test('a run that could not start says so inverted, once, without a stepper, inst
   assert.equal(h.$('pv-announce').textContent, 'The run could not start: invalid_input/bad_config');
   assert.equal(h.view.canStart(), true, 'the next run may be started');
   assert.equal(h.timers.delays.at(-1), 5000);
-  h.$('pv-announce').textContent = '';
+  h.$('pv-announce').el.textContent = '';
   await fire(h);
   assert.equal(h.$('pv-announce').textContent, '', 'announced once');
 });
 
 // finding 3 (reverting `else if (fresh && (!run.live || run.launchError)) deciding = null;` fails this)
-test('a decision whose engine call fails re-enables the gate and says why in the run line', async (t) => {
+test('a decision whose engine call fails re-enables the gate and says why in the run line', { skip: islandsSkip }, async (t) => {
   let n = 0;
   const waiting = { status: runStatus(), live: false, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' };
-  const h = harness({ doc: () => (n++ === 0 ? waiting : { ...waiting, launchError: { code: 2, message: 'stale_digest' } }) });
+  const h = await harness({ doc: () => (n++ === 0 ? waiting : { ...waiting, launchError: { code: 2, message: 'stale_digest' } }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -315,9 +326,9 @@ test('a decision whose engine call fails re-enables the gate and says why in the
 });
 
 // finding 3 (same line): no launchError, but the engine call is over and the gate is the same one
-test('"Decision sent" clears once the run is not live and the gate it answered still waits', async (t) => {
+test('"Decision sent" clears once the run is not live and the gate it answered still waits', { skip: islandsSkip }, async (t) => {
   let n = 0;
-  const h = harness({ doc: () => ({ status: runStatus(), live: n++ === 1, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' }) });
+  const h = await harness({ doc: () => ({ status: runStatus(), live: n++ === 1, events: [], lastSeq: 3, plan: PLAN, review: null, stderrTail: '' }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -329,8 +340,8 @@ test('"Decision sent" clears once the run is not live and the gate it answered s
 });
 
 // finding 3 (reverting `poller.stop()` in the 404 branch of load() fails this)
-test('a run the server does not know any more stops the polling and says it was not found', async (t) => {
-  const h = harness({ doc: () => ({ status: runStatus(), live: false, events: [], lastSeq: 1, plan: null, review: null, stderrTail: '' }), runStatusCode: () => 404 });
+test('a run the server does not know any more stops the polling and says it was not found', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => ({ status: runStatus(), live: false, events: [], lastSeq: 1, plan: null, review: null, stderrTail: '' }), runStatusCode: () => 404 });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -340,7 +351,7 @@ test('a run the server does not know any more stops the polling and says it was 
   assert.equal(runGets(h).length, 1);
 });
 
-test('long output: a diff and a report fold to their first lines instead of scrolling in a box, stay open across a rebuild, and copy as written', async (t) => {
+test('long output: a diff and a report fold to their first lines instead of scrolling in a box, stay open across a rebuild, and copy as written', { skip: islandsSkip }, async (t) => {
   let updated = '2026-11-09T10:01:00Z';
   const doc = () => ({
     status: runStatus({ status: 'failed', phase: 'done', node: 'finalize', pending: null, updated_at: updated, artifacts: { plan: 'p', diff: 'partial.diff', report_md: 'report.md', report_json: null },
@@ -350,7 +361,7 @@ test('long output: a diff and a report fold to their first lines instead of scro
   });
   const diff = ['diff --git a/a.js b/a.js', '--- a/a.js', '+++ b/a.js', '@@ -1 +1,60 @@', ...Array.from({ length: 60 }, (_, i) => `+line ${i}`)].join('\n');
   const report = Array.from({ length: 40 }, (_, i) => `Report line ${i}`).join('\n');
-  const short = harness({ doc, artifacts: { diff: 'diff --git a/a.js b/a.js\n+one', report: 'All good.' } });
+  const short = await harness({ doc, artifacts: { diff: 'diff --git a/a.js b/a.js\n+one', report: 'All good.' } });
   done(t, short);
   short.view.show({ project: 'core', chat: 'c1' });
   await short.tick();
@@ -362,7 +373,7 @@ test('long output: a diff and a report fold to their first lines instead of scro
 
   const copied = [];
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (s) => { copied.push(s); } } } });
-  const h = harness({ doc, artifacts: { diff, report } });
+  const h = await harness({ doc, artifacts: { diff, report } });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -373,7 +384,7 @@ test('long output: a diff and a report fold to their first lines instead of scro
 
   // each output is named by a line with its copy button; a check's output has one beside its disclosure
   const heads = walk(h.$('pv-sections'), (n) => n.className === 'out-head');
-  assert.deepEqual(heads.map((x) => x.childNodes.map((n) => [n.className, n.textContent || n.getAttribute('aria-label')])), [
+  assert.deepEqual(heads.map((x) => x.childNodes.map((n) => [n.className, n.className === 'copy-btn' ? n.getAttribute('aria-label') : n.textContent])), [
     [['pv-sub', 'Diff'], ['copy-btn', 'Copy the diff']], [['pv-sub', 'Report'], ['copy-btn', 'Copy the report']],
   ]);
   const tail = walk(h.$('pv-sections'), (n) => n.className === 'pv-tail')[0];
@@ -385,28 +396,28 @@ test('long output: a diff and a report fold to their first lines instead of scro
   t.mock.timers.reset();
   assert.deepEqual(copied, [diff, report, 'AssertionError: 1 !== 2']);
 
-  // opened by the reader; the run changes, the section is built again, and the report is still open
+  // opened by the reader; the run changes, the section is drawn again, and the report is still open
   const before = part(h, 'pv-report');
   await more(h, 'report').fire('click');
   assert.deepEqual([before.dataset.clamp, more(h, 'report').textContent, more(h, 'report').getAttribute('aria-expanded')], ['open', 'Show less', 'true']);
   updated = '2026-11-09T10:02:00Z';
   await fire(h);
   await h.tick();
-  assert.notEqual(part(h, 'pv-report'), before, 'the section was rebuilt');
+  assert.equal(part(h, 'pv-report'), before, 'the section is drawn again in place, with what the reader opened');
   assert.deepEqual([part(h, 'pv-report').dataset.clamp, more(h, 'report').textContent], ['open', 'Show less']);
   assert.equal(part(h, 'pv-diff').dataset.clamp, 'closed', 'what was not opened stays folded');
   assert.deepEqual(h.html, []);
 });
 
 // finding 4 (reverting the `have.failedAt === at` condition in fetchArtifacts fails this)
-test('a failed run shows its partial diff as changes up to the last passing step, and a failed artifact is not asked for again', async (t) => {
+test('a failed run shows its partial diff as changes up to the last passing step, and a failed artifact is not asked for again', { skip: islandsSkip }, async (t) => {
   const failed = (over = {}) => ({
     status: runStatus({ status: 'failed', phase: 'done', node: 'finalize', pending: null, artifacts: { plan: 'p', diff: 'partial.diff', report_md: null, report_json: null },
       failure: { failure_class: 'checks_failed', code: 'exhausted', message: 'unit failed', node: 'verify' }, ...over }),
     live: false, events: [], lastSeq: 9, plan: null, review: null, stderrTail: '',
   });
   const diff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-x\n+y\n';
-  const ok = harness({ doc: () => failed(), artifacts: { diff } });
+  const ok = await harness({ doc: () => failed(), artifacts: { diff } });
   done(t, ok);
   ok.view.show({ project: 'core', chat: 'c1' });
   await ok.tick();
@@ -416,7 +427,7 @@ test('a failed run shows its partial diff as changes up to the last passing step
   ok.view.hide();
 
   let updated = '2026-11-09T10:01:00Z';
-  const h = harness({ doc: () => failed({ updated_at: updated }), artifactStatus: { diff: 404 } });
+  const h = await harness({ doc: () => failed({ updated_at: updated }), artifactStatus: { diff: 404 } });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -437,8 +448,8 @@ test('a failed run shows its partial diff as changes up to the last passing step
 const doc = (status, over = {}) => ({ status, live: false, events: [], lastSeq: 1, plan: PLAN, review: null, stderrTail: '', ...over });
 
 // guards `revised ? \`Revised plan (revision ${gate.revision}) waits for your approval\` : ...` and the `Why:` line in planSection
-test('revised plan gate: titled with its revision, says why, lists the replan flag, same Approve / Reject', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({
+test('revised plan gate: titled with its revision, says why, lists the replan flag, same Approve / Reject', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({
     progress: { step_index: -1, step_count: 1, step_title: '', attempt: 0, review_round: 0, plan_revision: 1, replans_left: 0, steps_done: 1, lanes: [] },
     pending: { gate: 'plan', digest: 'plan-digest-r1', risk_flags: ['replan'], revision: 1, replan_reason: 'step_blocked: the module does not exist', path: 'C:\\runs\\plan.json' },
   })) });
@@ -457,18 +468,18 @@ test('revised plan gate: titled with its revision, says why, lists the replan fl
 });
 
 // the real engine sends the reason as a string (above); an older fake sent an object, anything else degrades to no line
-test('revised plan gate: an object reason reads like the string, an unreadable one leaves the Why line out', async (t) => {
+test('revised plan gate: an object reason reads like the string, an unreadable one leaves the Why line out', { skip: islandsSkip }, async (t) => {
   const gateWith = (reason) => harness({ doc: () => doc(runStatus({
     progress: { step_index: -1, step_count: 1, plan_revision: 1, replans_left: 0, steps_done: 0, lanes: [] },
     pending: { gate: 'plan', digest: 'd1', risk_flags: ['replan'], revision: 1, replan_reason: reason },
   })) });
-  const old = gateWith({ code: 'step_blocked', message: 'no API', scope: 's1' });
+  const old = await gateWith({ code: 'step_blocked', message: 'no API', scope: 's1' });
   done(t, old);
   old.view.show({ project: 'core', chat: 'c1' });
   await old.tick();
   assert.ok(texts(old.$('pv-sections')).includes('Why: step_blocked: no API'));
   for (const odd of [{ scope: 's1' }, ['a'], 7]) {
-    const h = gateWith(odd);
+    const h = await gateWith(odd);
     done(t, h);
     h.view.show({ project: 'core', chat: 'c1' });
     await h.tick();
@@ -479,8 +490,8 @@ test('revised plan gate: an object reason reads like the string, an unreadable o
   }
 });
 
-test('an original plan gate says nothing about revisions', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ progress: { step_index: -1, step_count: 2, plan_revision: 0, replans_left: 1, steps_done: 0, lanes: [] } })) });
+test('an original plan gate says nothing about revisions', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ progress: { step_index: -1, step_count: 2, plan_revision: 0, replans_left: 1, steps_done: 0, lanes: [] } })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -489,13 +500,13 @@ test('an original plan gate says nothing about revisions', async (t) => {
 });
 
 // guards `if (s.progress.lanes.length) main.push(['lanes', ...])` in renderSections
-test('parallel lanes: one hairline list of the lanes replaces the step figure while a wave runs', async (t) => {
+test('parallel lanes: one hairline list of the lanes replaces the step figure while a wave runs', { skip: islandsSkip }, async (t) => {
   const lanes = [
     { step_id: 's2', title: 'Parse empty input', state: 'running', attempt: 1 },
     { step_id: 's3', title: `Docs ${EVIL}`, state: 'failed', attempt: 2 },
     { step_id: 's4', title: 'Types', state: 'merged', attempt: 1 },
   ];
-  const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'run_lane', pending: null,
+  const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'run_lane', pending: null,
     progress: { step_index: 1, step_count: 4, step_title: 'Parse empty input', attempt: 1, review_round: 0, plan_revision: 0, replans_left: 1, steps_done: 1, lanes } }), { live: true }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
@@ -513,8 +524,8 @@ test('parallel lanes: one hairline list of the lanes replaces the step figure wh
   assert.deepEqual(h.html, []);
 });
 
-test('no lanes: no lanes section, and the run line keeps step i/n', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'verify', pending: null,
+test('no lanes: no lanes section, and the run line keeps step i/n', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'verify', pending: null,
     progress: { step_index: 1, step_count: 4, step_title: 'Parse', attempt: 1, steps_done: 1, lanes: [] } }), { live: true }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
@@ -524,7 +535,7 @@ test('no lanes: no lanes section, and the run line keeps step i/n', async (t) =>
 });
 
 // guards `if (ev.lane) text.append(el('span', 'mono pv-ev-lane', ev.lane), ...)` in activitySection
-test('activity: wave and re-planning events read as words, lane events carry the lane as a quiet prefix, unknown ones still render', async (t) => {
+test('activity: wave and re-planning events read as words, lane events carry the lane as a quiet prefix, unknown ones still render', { skip: islandsSkip }, async (t) => {
   const events = [
     { seq: 1, ts: '2026-11-10T10:00:00Z', type: 'wave_started', node: 'select_step', data: { wave: 1, steps: ['s2', 's3'] } },
     { seq: 2, ts: '2026-11-10T10:00:01Z', type: 'lane_started', node: 'run_lane', data: { lane: 's2' } },
@@ -534,7 +545,7 @@ test('activity: wave and re-planning events read as words, lane events carry the
     { seq: 6, ts: '2026-11-10T10:00:12Z', type: 'replanned', node: 'replan', data: { revision: 1 } },
     { seq: 7, ts: '2026-11-10T10:00:13Z', type: 'quantum_event', node: 'nowhere', data: { lane: 's9', anything: { deep: true } }, unknown_top: 1 },
   ];
-  const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'plan', node: 'replan', pending: null, future_field: [1, 2] }), { events, lastSeq: 7, live: true }) });
+  const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'plan', node: 'replan', pending: null, future_field: [1, 2] }), { events, lastSeq: 7, live: true }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -542,7 +553,7 @@ test('activity: wave and re-planning events read as words, lane events carry the
   assert.equal(rows.length, 7, 'every event has its row, unknown included');
   const said = (li) => {
     const cell = li.childNodes[2];
-    return cell.childNodes.length ? cell.childNodes.map((c) => c.textContent) : [cell.textContent];
+    return cell.childNodes.length ? cell.childNodes.map((c) => (typeof c === 'string' ? c : c.textContent)) : [cell.textContent];
   };
   assert.deepEqual(rows.map(said).reverse(), [
     ['select_step · wave 1: s2, s3'],
@@ -557,13 +568,13 @@ test('activity: wave and re-planning events read as words, lane events carry the
   assert.equal(rows.find((r) => r.childNodes[1].textContent === 'replan requested').dataset.loud, 'true');
 });
 
-test('sandbox fragment of the run line comes from status.sandbox', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ sandbox: { mode: 'host', isolated: false } })) });
+test('sandbox fragment of the run line comes from status.sandbox', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ sandbox: { mode: 'host', isolated: false } })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
   assert.match(lineText(h.$('pv-meta')), /host, no OS isolation$/);
-  const d = harness({ doc: () => doc(runStatus()) });
+  const d = await harness({ doc: () => doc(runStatus()) });
   done(t, d);
   d.view.show({ project: 'core', chat: 'c1' });
   await d.tick();
@@ -576,8 +587,8 @@ const DOCKER_SENTENCE = 'Docker container with read-only root and no network for
 const DOCKER_SANDBOX = { mode: 'docker', isolated: true, image: 'scranton-pipeline-sandbox:0.1.0', isolation: DOCKER_SENTENCE, setup_network: false };
 
 // guards `node.title = sb.full;` and `if (sb?.more) e.meta.append(el('span', 'hint pv-block', sb.full));` in renderMeta
-test('sandbox fragment: the first clause in the run line, the whole sentence as its title and once in a quiet line', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ sandbox: DOCKER_SANDBOX })) });
+test('sandbox fragment: the first clause in the run line, the whole sentence as its title and once in a quiet line', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ sandbox: DOCKER_SANDBOX })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -593,7 +604,7 @@ test('sandbox fragment: the first clause in the run line, the whole sentence as 
   assert.match(lineText(meta), /^Approval · 1 model call · .* · Docker container with read-only root and no network for checks/);
   assert.deepEqual(h.html, [], 'textContent only');
 
-  const host = harness({ doc: () => doc(runStatus({ sandbox: { mode: 'host', isolated: false, image: null, isolation: 'No OS isolation.', setup_network: false } })) });
+  const host = await harness({ doc: () => doc(runStatus({ sandbox: { mode: 'host', isolated: false, image: null, isolation: 'No OS isolation.', setup_network: false } })) });
   done(t, host);
   host.view.show({ project: 'core', chat: 'c1' });
   await host.tick();
@@ -603,22 +614,22 @@ test('sandbox fragment: the first clause in the run line, the whole sentence as 
 });
 
 // pipeline-native-sandbox-contract section 7: the details show what the engine reported, not the form's radio
-test('sandbox fragment: the Scranton sandbox shows the engine-reported backend and network; an older status keeps its words', async (t) => {
+test('sandbox fragment: the Scranton sandbox shows the engine-reported backend and network; an older status keeps its words', { skip: islandsSkip }, async (t) => {
   const strict = { mode: 'scranton', image: null, windows_mode: 'strict', backend: 'appcontainer', isolated: true, check_network: 'none', setup_network: false };
-  const h = harness({ doc: () => doc(runStatus({ sandbox: strict })) });
+  const h = await harness({ doc: () => doc(runStatus({ sandbox: strict })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
   assert.match(lineText(h.$('pv-meta')), /· Scranton sandbox · AppContainer · no network for checks$/);
   assert.equal(walk(h.$('pv-meta'), (n) => n.title).length, 0, 'no sentence, no title');
 
-  const low = harness({ doc: () => doc(runStatus({ sandbox: { ...strict, windows_mode: 'low', backend: 'low-integrity', check_network: 'allow', setup_network: true } })) });
+  const low = await harness({ doc: () => doc(runStatus({ sandbox: { ...strict, windows_mode: 'low', backend: 'low-integrity', check_network: 'allow', setup_network: true } })) });
   done(t, low);
   low.view.show({ project: 'core', chat: 'c1' });
   await low.tick();
   assert.match(lineText(low.$('pv-meta')), /· Scranton sandbox · Low integrity · network not blocked · setup had network access$/);
 
-  const bare = harness({ doc: () => doc(runStatus({ sandbox: { mode: 'scranton' } })) });
+  const bare = await harness({ doc: () => doc(runStatus({ sandbox: { mode: 'scranton' } })) });
   done(t, bare);
   bare.view.show({ project: 'core', chat: 'c1' });
   await bare.tick();
@@ -626,8 +637,8 @@ test('sandbox fragment: the Scranton sandbox shows the engine-reported backend a
 });
 
 // guards `if (e.meta.dataset.key === key) return;` in renderMeta
-test('sandbox fragment: a poll that changes nothing keeps the titled node, so its tooltip stays up', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ sandbox: DOCKER_SANDBOX })) });
+test('sandbox fragment: a poll that changes nothing keeps the titled node, so its tooltip stays up', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ sandbox: DOCKER_SANDBOX })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -638,8 +649,8 @@ test('sandbox fragment: a poll that changes nothing keeps the titled node, so it
 });
 
 // guards `if (s.sandbox.setupNetwork) parts.push('setup had network access');` in runLine
-test('sandbox fragment: setup with network access is said once in the run line', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ sandbox: { ...DOCKER_SANDBOX, setup_network: true } })) });
+test('sandbox fragment: setup with network access is said once in the run line', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ sandbox: { ...DOCKER_SANDBOX, setup_network: true } })) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -662,14 +673,14 @@ const REVIEWED = { verdict: 'approve', summary: 'Looks right', criteria: [{ id: 
 
 // guards `if (evidence) detail.push(evidenceBlock(evidence));` and `if (gate.riskFlags.length) detail.push(riskFlags(gate.riskFlags));`
 // in changesSection, the score lines of evidenceBlock and `if (r.criteria.length && !decided)` in reviewSection
-test('delivery gate: Evidence shows the decided criteria, the score and its parts, the violations and the new risk flags in words, once', async (t) => {
+test('delivery gate: Evidence shows the decided criteria, the score and its parts, the violations and the new risk flags in words, once', { skip: islandsSkip }, async (t) => {
   const delivery = runStatus({
     phase: 'deliver', node: 'package', grounding: G24,
     pending: { gate: 'delivery', digest: 'diff-digest-9', files: [{ path: 'src/parse.py', action: 'M', added: 1, removed: 1 }], path: 'C:\\runs\\candidate.diff',
       risk_flags: ['criteria_not_demonstrated', 'grounding_violations'], grounding: G24 },
     artifacts: { plan: 'p', diff: 'd', report_md: null, report_json: null },
   });
-  const h = harness({ doc: () => doc(delivery, { review: REVIEWED }) });
+  const h = await harness({ doc: () => doc(delivery, { review: REVIEWED }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -701,11 +712,11 @@ test('delivery gate: Evidence shows the decided criteria, the score and its part
 
 // guards `if (evidence) root.append(evidenceBlock(evidence));` in resultSection, the observe and probe lines of evidenceBlock,
 // and `if (!g || (!g.outputs && !g.criteria.length)) return null;` in evidenceView
-test('finished run: the result carries the evidence once; observe mode says nothing was rejected; an older engine shows no Evidence', async (t) => {
+test('finished run: the result carries the evidence once; observe mode says nothing was rejected; an older engine shows no Evidence', { skip: islandsSkip }, async (t) => {
   const g = { ...G24, mode: 'observe', violations: {}, tier: 'clean', violation_rate: 0, adjusted: 0.9375,
     criteria: [{ id: 'c1', verified_by: 'checks', state: 'demonstrated', by: 'probe', checks: ['unit'] }], probe: { status: 'demonstrated' } };
   const finished = (grounding) => runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null, ...(grounding ? { grounding } : {}) });
-  const h = harness({ doc: () => doc(finished(g), { review: REVIEWED }) });
+  const h = await harness({ doc: () => doc(finished(g), { review: REVIEWED }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -718,7 +729,7 @@ test('finished run: the result carries the evidence once; observe mode says noth
   assert.equal(texts(h.$('pv-sections')).filter((x) => x === 'Evidence').length, 1);
 
   // guards `in ${nodeLabel(s.failure.node)}` in resultSection
-  const f = harness({ doc: () => doc(runStatus({ status: 'failed', phase: 'done', node: 'finalize', pending: null, grounding: G24,
+  const f = await harness({ doc: () => doc(runStatus({ status: 'failed', phase: 'done', node: 'finalize', pending: null, grounding: G24,
     failure: { failure_class: 'limits', code: 'max_active_seconds', message: 'time is up', node: 'ground' } })) });
   done(t, f);
   f.view.show({ project: 'core', chat: 'c1' });
@@ -727,7 +738,7 @@ test('finished run: the result carries the evidence once; observe mode says noth
   assert.ok(texts(section(f, 'result')).includes('Evidence score 0.65 · major'), 'a failed run keeps what was evaluated');
 
   for (const [what, grounding] of [['an older engine', null], ['nothing evaluated yet', { ...G24, outputs: 0, criteria: [], violations: {} }]]) {
-    const o = harness({ doc: () => doc(finished(grounding), { review: REVIEWED }) });
+    const o = await harness({ doc: () => doc(finished(grounding), { review: REVIEWED }) });
     done(t, o);
     o.view.show({ project: 'core', chat: 'c1' });
     await o.tick();
@@ -738,9 +749,9 @@ test('finished run: the result carries the evidence once; observe mode says noth
 });
 
 // guards `el('p', 'hint pv-text', v.violationsLead)` in evidenceBlock
-test('observe mode with violations: the counts are introduced as accepted, and the risk flag says it was accepted', async (t) => {
+test('observe mode with violations: the counts are introduced as accepted, and the risk flag says it was accepted', { skip: islandsSkip }, async (t) => {
   const g = { ...G24, mode: 'observe' };
-  const h = harness({ doc: () => doc(runStatus({ phase: 'deliver', node: 'package', grounding: g,
+  const h = await harness({ doc: () => doc(runStatus({ phase: 'deliver', node: 'package', grounding: g,
     pending: { gate: 'delivery', digest: 'd', files: [], risk_flags: ['grounding_violations'], grounding: g } }), { review: REVIEWED }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
@@ -754,7 +765,7 @@ test('observe mode with violations: the counts are introduced as accepted, and t
 });
 
 // the engine's own status.grounding objects (fixtures/engine-grounding.js) in the result of a finished run
-test('finished run: the real engine objects render once, in words, without junk; a review criterion never says all required checks', async (t) => {
+test('finished run: the real engine objects render once, in words, without junk; a review criterion never says all required checks', { skip: islandsSkip }, async (t) => {
   const review = { verdict: 'approve', summary: 'Adds sum', criteria: [{ id: 'sum', status: 'unclear', evidence: 'no test covers negative numbers' }], findings: [] };
   const expected = [
     ['shown by checks', ' · failed before the change, passes now · checks: test', 'Evidence score 0.52 · major', 'answer 1.00 · trajectory 0.83 · 25% of outputs with a violation',
@@ -765,7 +776,7 @@ test('finished run: the real engine objects render once, in words, without junk;
       'criterion marked met without evidence'],
   ];
   for (const [i, grounding] of REAL_GROUNDING.entries()) {
-    const h = harness({ doc: () => doc(runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null, grounding }), { review }) });
+    const h = await harness({ doc: () => doc(runStatus({ status: 'succeeded', phase: 'done', node: 'finalize', pending: null, grounding }), { review }) });
     done(t, h);
     h.view.show({ project: 'core', chat: 'c1' });
     await h.tick();
@@ -780,9 +791,9 @@ test('finished run: the real engine objects render once, in words, without junk;
 });
 
 // guards `if (v.rating) root.append(...)` and `if (v.observeNote)` in evidenceBlock (F10)
-test('delivery gate of the real evidence demo: one quiet line under the score says what the tier rates; observe says it once', async (t) => {
+test('delivery gate of the real evidence demo: one quiet line under the score says what the tier rates; observe says it once', { skip: islandsSkip }, async (t) => {
   const gateOf = async (grounding) => {
-    const h = harness({ doc: () => doc(runStatus({ phase: 'deliver', node: 'package', grounding,
+    const h = await harness({ doc: () => doc(runStatus({ phase: 'deliver', node: 'package', grounding,
       pending: { gate: 'delivery', digest: 'd', files: [], grounding } }), { review: REVIEWED }) });
     done(t, h);
     h.view.show({ project: 'core', chat: 'c1' });
@@ -809,8 +820,8 @@ test('delivery gate of the real evidence demo: one quiet line under the score sa
 });
 
 // guards the absence_refuted entry of EVENT_TEXT through activitySection (F10)
-test('activity: the real absence_refuted event reads as a refutation with its place', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'implement', pending: null, grounding: REAL_EVIDENCE_DEMO }),
+test('activity: the real absence_refuted event reads as a refutation with its place', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'implement', pending: null, grounding: REAL_EVIDENCE_DEMO }),
     { events: [REAL_ABSENCE_REFUTED], lastSeq: 36, live: true }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
@@ -822,7 +833,7 @@ test('activity: the real absence_refuted event reads as a refutation with its pl
 });
 
 // guards `activityEvents(all)`, `eventLoud(ev, { observe })` and `nodeLabel(ev.node)` in activitySection
-test('activity: rejected outputs, verified absences, decided criteria and the probe in words; accepted outputs and procedure events get no row', async (t) => {
+test('activity: rejected outputs, verified absences, decided criteria and the probe in words; accepted outputs and procedure events get no row', { skip: islandsSkip }, async (t) => {
   const events = [
     { seq: 1, ts: '2026-11-10T10:00:00Z', type: 'grounding', node: 'plan', data: { role: 'planner', scope: 'plan', accepted: true, violations: [], cited: 0, shown: 4 } },
     { seq: 2, ts: '2026-11-10T10:00:01Z', type: 'grounding', node: 'implement', data: { role: 'implementer', scope: 'step:s2', accepted: false, violations: ['unseen_edit'], cited: 0, shown: 3, lane: 's2' } },
@@ -833,10 +844,10 @@ test('activity: rejected outputs, verified absences, decided criteria and the pr
   ];
   const said = (li) => {
     const cell = li.childNodes[2];
-    return cell.childNodes.length ? cell.childNodes.map((c) => c.textContent) : [cell.textContent];
+    return cell.childNodes.length ? cell.childNodes.map((c) => (typeof c === 'string' ? c : c.textContent)) : [cell.textContent];
   };
   for (const mode of ['enforce', 'observe']) {
-    const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'review', node: 'ground', pending: null, grounding: { ...G24, mode } }), { events, lastSeq: 6, live: true }) });
+    const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'review', node: 'ground', pending: null, grounding: { ...G24, mode } }), { events, lastSeq: 6, live: true }) });
     done(t, h);
     h.view.show({ project: 'core', chat: 'c1' });
     await h.tick();
@@ -853,15 +864,15 @@ test('activity: rejected outputs, verified absences, decided criteria and the pr
 });
 
 // guards `if (s.procedure.enabled && s.procedure.situation) parts.push(...)` in runLine, through the view
-test('run line: procedural guidance is one quiet fragment naming the situation', async (t) => {
-  const h = harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'implement', pending: null,
+test('run line: procedural guidance is one quiet fragment naming the situation', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus({ status: 'running', phase: 'implement', node: 'implement', pending: null,
     procedure: { enabled: true, name: 'default', digest: 'ab12', situation: 'implement.repair' } }), { live: true }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
   assert.equal(lineText(h.$('pv-meta')).split('guidance: implement.repair').length - 1, 1);
   // a situation without guidance enabled is not guidance
-  const off = harness({ doc: () => doc(runStatus({ procedure: { enabled: false, name: null, digest: null, situation: 'plan.start' } })) });
+  const off = await harness({ doc: () => doc(runStatus({ procedure: { enabled: false, name: null, digest: null, situation: 'plan.start' } })) });
   done(t, off);
   off.view.show({ project: 'core', chat: 'c1' });
   await off.tick();
@@ -869,8 +880,8 @@ test('run line: procedural guidance is one quiet fragment naming the situation',
 });
 
 // The shared transcript consumes the existing poller rather than adding a Chat-mode fetch loop.
-test('Pipeline Chat uses one poller across repeated shows, reads and Details approval focus', async (t) => {
-  const h = harness({ doc: () => doc(runStatus(), { events: [{ seq: 1, type: 'agent_message', data: { role: 'planner', text: 'Plan', final: true } }] }) });
+test('Pipeline Chat uses one poller across repeated shows, reads and Details approval focus', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: () => doc(runStatus(), { events: [{ seq: 1, type: 'agent_message', data: { role: 'planner', text: 'Plan', final: true } }] }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -884,15 +895,15 @@ test('Pipeline Chat uses one poller across repeated shows, reads and Details app
   assert.equal(h.timers.pending.size, 1);
   assert.equal(h.view.chat().run.events[0].data.text, 'Plan');
   h.view.review();
-  assert.equal(document.activeElement.dataset.focus, 'gate-title');
+  assert.equal(String(document.activeElement?.dataset.focus), 'gate-title');
   assert.equal(buttons(h).length, 2, 'only the existing Details approval controls');
   h.view.hide();
   assert.equal(h.timers.pending.size, 0);
 });
 
-test('Pipeline Chat history stays lazy, pages by lastSeq, caches once and forgets on chat switch', async (t) => {
+test('Pipeline Chat history stays lazy, pages by lastSeq, caches once and forgets on chat switch', { skip: islandsSkip }, async (t) => {
   const old = 'old123456789';
-  const h = harness({ list: () => ({ ...LIST, runs: [{ runId: old, status: 'succeeded', task: 'Earlier', reply: { kind: 'answer', text: 'Earlier answer' } }, ...LIST.runs] }), doc: () => doc(runStatus()) });
+  const h = await harness({ list: () => ({ ...LIST, runs: [{ runId: old, status: 'succeeded', task: 'Earlier', reply: { kind: 'answer', text: 'Earlier answer' } }, ...LIST.runs] }), doc: () => doc(runStatus()) });
   done(t, h);
   const baseFetch = globalThis.fetch;
   const pages = [];
@@ -916,8 +927,8 @@ test('Pipeline Chat history stays lazy, pages by lastSeq, caches once and forget
   assert.deepEqual(h.view.chat().details, []);
 });
 
-test('Pipeline Chat drains full current event pages immediately without a second timer', async (t) => {
-  const h = harness({ doc: (n) => doc(runStatus(), { events: n === 0 ? Array.from({ length: 500 }, (_, i) => ({ seq: i + 1, type: i === 2 ? 'agent_message' : 'node_started', data: { role: 'planner', text: 'First' } })) : [{ seq: 501, type: 'agent_message', data: { role: 'implementer', text: 'Next' } }], lastSeq: n === 0 ? 500 : 501 }) });
+test('Pipeline Chat drains full current event pages immediately without a second timer', { skip: islandsSkip }, async (t) => {
+  const h = await harness({ doc: (n) => doc(runStatus(), { events: n === 0 ? Array.from({ length: 500 }, (_, i) => ({ seq: i + 1, type: i === 2 ? 'agent_message' : 'node_started', data: { role: 'planner', text: 'First' } })) : [{ seq: 501, type: 'agent_message', data: { role: 'implementer', text: 'Next' } }], lastSeq: n === 0 ? 500 : 501 }) });
   done(t, h);
   h.view.show({ project: 'core', chat: 'c1' });
   await h.tick();
@@ -927,7 +938,7 @@ test('Pipeline Chat drains full current event pages immediately without a second
   assert.equal(h.timers.pending.size, 1);
 });
 
-test('activity combines retained conversation with lifecycle history without changing the transcript', async (t) => {
+test('activity combines retained conversation with lifecycle history without changing the transcript', { skip: islandsSkip }, async (t) => {
   const events = [
     { type: 'agent_message', data: { role: 'planner', text: 'The original plan.' } },
     { type: 'edits_applied', data: { files: ['src/parse.py'] } },
@@ -939,7 +950,7 @@ test('activity combines retained conversation with lifecycle history without cha
     { type: 'run_finished', data: { status: 'cancelled' } },
     { type: 'node_finished', node: 'finalize', data: { duration_s: 0.1 } },
   ].map((event, i) => ({ ...event, seq: i + 1, ts: '2026-11-12T06:08:00Z' }));
-  const h = harness({ doc: (n) => {
+  const h = await harness({ doc: (n) => {
     const page = events.slice(n * 500, (n + 1) * 500);
     return doc(runStatus({ status: 'cancelled', phase: 'done', node: 'finalize', pending: null }), { events: page, lastSeq: page.at(-1)?.seq });
   } });
@@ -955,7 +966,7 @@ test('activity combines retained conversation with lifecycle history without cha
   assert.equal(activity.filter((e) => e.type === 'node_finished').length, 995, 'the original lifecycle retention cap is unchanged');
 });
 
-test('pipeline status uses the shared badge tones without changing its engine status, word, glyph or loud flag', async (t) => {
+test('pipeline status uses the shared badge tones without changing its engine status, word, glyph or loud flag', { skip: islandsSkip }, async (t) => {
   for (const [status, tone, label, glyph, loud] of [
     ['running', 'run', 'Running', '●', false],
     ['awaiting_approval', 'warn', 'Waiting for you', '■', true],
@@ -965,7 +976,7 @@ test('pipeline status uses the shared badge tones without changing its engine st
     ['rejected', 'warn', 'Rejected', '–', false],
     ['cancelled', 'warn', 'Cancelled', '–', false],
   ]) {
-    const h = harness({ doc: () => doc(runStatus({ status, pending: null }), { live: status === 'running' }) });
+    const h = await harness({ doc: () => doc(runStatus({ status, pending: null }), { live: status === 'running' }) });
     done(t, h);
     h.view.show({ project: 'core', chat: 'c1' });
     await h.tick();
@@ -975,4 +986,9 @@ test('pipeline status uses the shared badge tones without changing its engine st
     assert.equal(badge.hidden, false);
     h.view.hide();
   }
+});
+
+test('the pipeline view draws text only: no markup is set anywhere in the island', () => {
+  const view = readFileSync(new URL('../../visualizer/src/pipeline/pipeline-view.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(view, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML/);
 });

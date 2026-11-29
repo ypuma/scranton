@@ -14,7 +14,11 @@ import { CHAT_MAX } from '../../visualizer/public/js/chat.js';
 import { CHAT_TEXT_MAX } from '../../visualizer/public/js/state.js';
 import { NOTES_MAX, previewText, parseProjectContext } from '../../visualizer/public/js/context.js';
 import { TASK_MAX_BYTES, PIPELINE_MODELS_KEY, storedPlannerPick, taskBytesError } from '../../visualizer/public/js/pipeline-model.js';
-import { createPipelineForm } from '../../visualizer/public/js/pipeline-form.js';
+import { createPipelineFormStore } from '../../visualizer/public/js/pipeline-form-store.js';
+import { createRunFormStore } from '../../visualizer/public/js/run-form-store.js';
+import { parseControl } from '../../visualizer/public/js/control.js';
+import { runProbe } from './fixtures/run-probe.js';
+import { followupProbe } from './fixtures/followup-probe.js';
 import { createContextPanel } from '../../visualizer/public/js/context-panel.js';
 import { teamChatAdapter } from '../../visualizer/public/js/chat-adapter-team.js';
 import { pipelineChatAdapter } from '../../visualizer/public/js/chat-adapter-pipeline.js';
@@ -34,15 +38,29 @@ test('the raised maxima: the constants, and the markup that pins them', () => {
   const max = (id) => Number(new RegExp(`<textarea id="${id}"[^>]*maxlength="(\\d+)"`).exec(html)?.[1]);
   const count = (id) => new RegExp(`id="${id}">([^<]*)<`).exec(html)?.[1];
   for (const [field, counter, limit] of [
-    ['followup-text', 'followup-count', REQUEST_MAX], ['f-request', 'f-request-count', REQUEST_MAX],
-    ['chat-view-input', 'chat-view-count', CHAT_MAX], ['chat-text', 'chat-count', CHAT_MAX], ['hitl-text', 'hitl-count', FEEDBACK_MAX],
   ]) {
     assert.equal(max(field), limit, `#${field} maxlength`);
     assert.equal(count(counter), `0 / ${limit}`, `#${counter}`);
   }
-  assert.equal(max('context-notes'), NOTES_MAX);
-  // the Pipeline form's own task field keeps its byte cap; its textarea stops at as many chars
-  assert.equal(max('pf-task'), TASK_MAX_BYTES);
+  // the composers are islands: the Follow up one takes REQUEST_MAX, the steering ones CHAT_MAX
+  const followupView = fs.readFileSync(new URL('../../visualizer/src/thread/followup.jsx', import.meta.url), 'utf8');
+  const steerView = fs.readFileSync(new URL('../../visualizer/src/chat/steer-composer.jsx', import.meta.url), 'utf8');
+  assert.match(followupView, /htmlMaxLength=\{s\.maxLength\}/);
+  assert.match(fs.readFileSync(path.join(PUBLIC, 'js', 'thread.js'), 'utf8'), /maxLength: REQUEST_MAX,/);
+  assert.equal(Number(/htmlMaxLength=\{(\d+)\}/.exec(steerView)?.[1]), CHAT_MAX);
+  assert.match(fs.readFileSync(path.join(PUBLIC, 'js', 'chat-steer.js'), 'utf8'), /count: `\$\{text\.length\} \/ \$\{CHAT_MAX\}`/);
+  // the project notes are in the Context island
+  const drawer = fs.readFileSync(new URL('../../visualizer/src/context/context-drawer.jsx', import.meta.url), 'utf8');
+  assert.equal(Number(/<TextArea id="context-notes"[^>]*htmlMaxLength=\{(\d+)\}/.exec(drawer)?.[1]), NOTES_MAX);
+  // the New run island: the request, and the Pipeline task with its byte cap (its textarea stops at as many chars)
+  const run = fs.readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const cap = (id) => Number(new RegExp(`<TextArea id="${id}"[\\s\\S]*?htmlMaxLength=\\{(\\d+)\\}`).exec(run)?.[1]);
+  assert.deepEqual([cap('f-request'), cap('pf-task')], [REQUEST_MAX, TASK_MAX_BYTES]);
+  // the answer panel's feedback, in its island, counted against FEEDBACK_MAX
+  const panels = fs.readFileSync(new URL('../../visualizer/src/control/panels.jsx', import.meta.url), 'utf8');
+  assert.equal(Number(/<TextArea id="hitl-text"[\s\S]*?htmlMaxLength=\{(\d+)\}/.exec(panels)?.[1]), FEEDBACK_MAX);
+  assert.match(fs.readFileSync(path.join(PUBLIC, 'js', 'control-panel.js'), 'utf8'), /count: `\$\{feedback\.text\.length\} \/ \$\{FEEDBACK_MAX\}`/);
+  assert.match(fs.readFileSync(path.join(PUBLIC, 'js', 'run-form-store.js'), 'utf8'), /requestCount: `\$\{f\.request\.length\} \/ \$\{REQUEST_MAX\}`/);
 });
 
 // the Follow up composer of a chat of either engine; the pipeline hooks record what they were asked to start
@@ -60,16 +78,18 @@ function composer(engine) {
     hasRun: () => true,
     pipeline: { gate: () => ({ loaded: true, active: null, runs: 1 }), note: () => null, start: async (task) => { started.push(task); return { ok: true }; }, options() {} },
   });
+  const page$ = $;
+  const probe = followupProbe(thread.composer, page$);
   thread.activate();
   const type = async (text) => {
-    $('followup-text').value = text;
-    await $('followup-text').fire('input');
+    probe('followup-text').value = text;
+    await probe('followup-text').fire('input');
   };
   const submit = async () => {
-    await $('followup').fire('submit');
+    await probe('followup').fire('submit');
     await new Promise((r) => setTimeout(r, 5));
   };
-  return { $, started, type, submit };
+  return { $: probe, started, type, submit };
 }
 
 test('a Pipeline chat counts the shared composer in bytes and refuses an over-long non-ASCII task before sending', async () => {
@@ -114,10 +134,10 @@ const value = (p, m) => JSON.stringify([p, m]);
 // The Pipeline form and the context panel wired as main.js wires them, on one fake DOM; the server answers
 // /api/pipeline with `providers` and every chat context read with a minimal v2 Pipeline document.
 function pickHarness({ stored, engine = 'pipeline' }) {
-  const $ = installDom();
+  const page$ = installDom();
   const kept = new Map([[PIPELINE_MODELS_KEY, JSON.stringify(stored)]]);
   globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, String(v)) };
-  const h = { $, kept, reads: [], providers: [] };
+  const h = { $: null, kept, reads: [], providers: [] };
   const json = (doc) => ({ ok: true, status: 200, json: async () => structuredClone(doc) });
   globalThis.fetch = async (url, opts = {}) => {
     if (url === '/api/pipeline') return json({ available: true, reason: null, version: '0.1.0', sandbox: {}, models: h.providers });
@@ -127,7 +147,9 @@ function pickHarness({ stored, engine = 'pipeline' }) {
   };
   const nav = { mode: 'registry', projects: [{ id: 'core', name: 'Core', workspace: '', chats: [{ id: 'a', title: 'A', status: 'idle', runs: 1, engine }] }] };
   let context = null;
-  const form = createPipelineForm({ onPlanner: () => context.plannerChanged() });
+  const form = createPipelineFormStore({ onPlanner: () => context.plannerChanged() });
+  const $ = runProbe({ form: createRunFormStore({ getControl: () => parseControl(null) }), pipe: form }, page$);
+  h.$ = $;
   context = createContextPanel({ getProjects: () => nav, plannerModel: () => form.plannerPick() });
   h.form = form;
   h.tick = () => new Promise((r) => setTimeout(r, 10));
@@ -171,8 +193,8 @@ test('a Pipeline chat reads its context for the planner pick the form will send,
 
   // the model comes back: the form restores the stored pick of the role, and the read follows
   h.providers = [provider('anthropic', 'claude'), provider('openai', 'gpt-5')];
-  h.kept.set(PIPELINE_MODELS_KEY, JSON.stringify({ planner: value('openai', 'gpt-5') }));
   h.$('pf-model-planner').value = '';
+  h.kept.set(PIPELINE_MODELS_KEY, JSON.stringify({ planner: value('openai', 'gpt-5') }));
   await h.form.open({ fixed: true, project: 'core' });
   await h.tick();
   assert.equal(h.$('pf-model-planner').value, value('openai', 'gpt-5'));
@@ -270,5 +292,6 @@ test('older Pipeline metadata does not claim a numeric engine allowance', () => 
   assert.match(previewText({ mode: 'percent', value: 10 }, { engine: 'pipeline', model: { id: null, window: 200000 } }, { pipeline: [4000, 18750] }), /can raise or lower it/);
 });
 test('the budget mode option leaves room for the select arrow', () => {
-  assert.match(html, /<option value="percent">Share of the context window \(%\)<\/option>/);
+  const drawer = fs.readFileSync(new URL('../../visualizer/src/context/context-drawer.jsx', import.meta.url), 'utf8');
+  assert.match(drawer, /\{ value: 'percent', label: 'Share of the context window \(%\)' \}/);
 });

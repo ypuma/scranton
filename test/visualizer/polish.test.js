@@ -4,17 +4,15 @@ import { readFileSync } from 'node:fs';
 import { createDashboard } from '../../visualizer/public/js/dashboard.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
 import { installTree } from './fixtures/tree-dom.js';
+import { dashboardProbe } from './fixtures/dashboard-probe.js';
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 
+// the run line, the alert and the inboxes are an island: their ids are answered from the dashboard's snapshot
 function dashboardHarness() {
-  const $ = installTree();
-  for (const className of ['pill-glyph', 'pill-text']) {
-    const span = document.createElement('span');
-    span.className = className;
-    $('run-status').append(span);
-  }
-  return { $, dashboard: createDashboard() };
+  const page$ = installTree();
+  const dashboard = createDashboard();
+  return { $: dashboardProbe(dashboard, page$), dashboard };
 }
 
 const paused = (breaker = true) => reduceAll([
@@ -38,8 +36,8 @@ test('only a pending human alert is eligible for consolidation; reason and termi
     dashboard.setHumanWhere('terminal');
   }
   const css = read('styles.css');
-  assert.match(css, /\.main:has\(> #hitl:not\(\[hidden\]\)\) > \.alert\[data-kind="human"\] \{ display: none; \}/);
-  assert.match(css, /body\[data-view="chat"\] \.hitl-reason \{ display: block; \}/, 'the decision reason is beside its actions even when reading history');
+  // the answer panel is an island that draws #hitl only while a decision is open
+  assert.match(css, /\.main:has\(#hitl\) > \.alert\[data-kind="human"\] \{ display: none; \}/);
 });
 
 test('the transcript establishes a containing block for absolute accessible labels without clipping focus or changing follow logic', () => {
@@ -52,13 +50,15 @@ test('the transcript establishes a containing block for absolute accessible labe
 });
 
 test('setup help is disclosed, not its settings or safety messages', () => {
-  const html = read('index.html');
-  const help = [...html.matchAll(/<details class="form-help">([\s\S]*?)<\/details>/g)].map((m) => m[1]);
-  assert.equal(help.length, 4);
-  assert.ok(help.some((s) => s.includes('Supported accounts and providers') && s.includes('Claude Pro/Max')));
+  // the New run drawer is an island: its help folds are closed Collapsibles holding text only (Supported accounts
+  // and providers folds in the Accounts island, round2-polish.test.js)
+  const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
+  const help = [...view.matchAll(/<Collapsible defaultIsOpen=\{false\} trigger=\{<Text weight="semibold">([^<]+)<\/Text>\}>([\s\S]*?)<\/Collapsible>/g)].map((m) => `${m[1]} ${m[2]}`);
+  assert.equal(help.length, 3);
   assert.ok(help.some((s) => s.includes('How stages run') && s.includes('stages run in ascending order')));
   assert.ok(help.some((s) => s.includes('Model selection help') && s.includes('id="models-note"')));
-  for (const s of help) assert.doesNotMatch(s, /<(?:input|select|textarea|button)\b|id="exec-note"|class="trust"/);
-  assert.match(html, /id="f-request"[^>]*rows="5"/);
-  assert.match(html, /no sandbox: agent commands run on this computer with your user rights/);
+  assert.ok(help.some((s) => s.includes('Execution details')));
+  for (const s of help) assert.doesNotMatch(s, /<(?:TextInput|Selector|TextArea|Button|CheckboxInput|RadioList)\b|id="exec-note"|id="f-trusted"/);
+  assert.match(view, /<TextArea id="f-request"[\s\S]*?rows=\{5\}/);
+  assert.match(view, /no sandbox: agent commands run on this computer with your user rights/);
 });

@@ -119,7 +119,7 @@ test('Block network: sent as none in the Scranton sandbox and Docker, dropped on
   t.after(() => h.panel.setMode('demo'));
   await h.open();
   assert.equal(h.$('f-network').checked, false);
-  assert.match(HTML, /<span class="hint" id="f-network-note">On Windows the default Scranton sandbox cannot block the network: a run that asks for it does not start there\. Docker can block it\.<\/span>/);
+  assert.match(readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8'), /<Hint id="f-network-note">On Windows the default Scranton sandbox cannot block the network: a run that asks for it does not start there\. Docker can block it\.<\/Hint>/);
   h.$('f-network').checked = true;
   await h.$('f-network').fire('change');
   assert.match(h.$('run-options-summary').textContent, /Scranton sandbox \u00b7 no network/);

@@ -4,7 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createControlPanel } from '../../visualizer/public/js/control-panel.js';
-import { createModelPicker } from '../../visualizer/public/js/accounts-panel.js';
+import { createModelPickerStore } from '../../visualizer/public/js/model-picker-store.js';
+import { runProbe } from './fixtures/run-probe.js';
+import { panelsProbe } from './fixtures/panels-probe.js';
+import { topbarProbe } from './fixtures/topbar-probe.js';
 import { createState } from '../../visualizer/public/js/state.js';
 import * as accounts from '../../visualizer/public/js/accounts.js';
 import { errorField, modelErrorRoles, parseControl, WORKFLOW_KEY } from '../../visualizer/public/js/control.js';
@@ -76,7 +79,7 @@ test('planNote: only for a signed-in subscription with models, and it names no m
 
 // The control panel with the real model picker; posts lists every POST. reject: the 400 message the server sends.
 function harness({ reject = null, control = CONTROL } = {}) {
-  const $ = installDom();
+  const page$ = installDom();
   const kept = new Map([[WORKFLOW_KEY, JSON.stringify({ stages: { angela: 1 } })]]);
   globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, String(v)) };
   const posts = [];
@@ -88,9 +91,10 @@ function harness({ reject = null, control = CONTROL } = {}) {
     if (url === '/api/models') return { ok: true, status: 200, json: async () => CATALOG };
     return { ok: true, status: 200, json: async () => control };
   };
-  const models = createModelPicker({ openAccounts() {}, canOpenAccounts: () => false });
+  const models = createModelPickerStore({ openAccounts() {}, canOpenAccounts: () => false });
   const stub = { setHumanWhere() {}, setRunMode() {} };
   const panel = createControlPanel({ dashboard: stub, pipeline: stub, lanes: stub, models, getState: () => createState(), url: (s) => `/api/projects/core/chats/a/${s}` });
+  const $ = runProbe({ form: panel.runForm, picker: models, submit: panel.submitRun }, panelsProbe(panel.panels, topbarProbe(panel.topbar, page$)));
   const pick = (values) => Promise.all(Object.entries(values).map(([role, v]) => {
     $(`f-model-${role}`).value = v;
     return $(`f-model-${role}`).fire('change');

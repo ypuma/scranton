@@ -2,6 +2,7 @@
 // conversation or the monitor. A pipeline chat calls its monitor Details (the pipeline view). The choice lasts
 // across chats and reloads.
 import { store } from './control-panel.js';
+import { createChatHeadStore } from './chat-head-store.js';
 
 export const VIEW_KEY = 'scranton.view_mode';
 export const VIEW_MODES = ['chat', 'dashboard'];
@@ -13,9 +14,10 @@ export function parseViewMode(v) {
 
 const $ = (id) => document.getElementById(id);
 
-// onChange(mode): the human picked the other view.
-export function createViewMode({ onChange } = {}) {
-  const e = { toggle: $('view-mode-toggle'), chat: $('view-mode-chat'), dash: $('view-mode-dash'), view: $('chat-view'), board: $('dash') };
+// onChange(mode): the human picked the other view. head: the chat header (chat-head-store.js), whose switch this
+// fills and answers; the view bar shows it.
+export function createViewMode({ onChange, head = createChatHeadStore() } = {}) {
+  const e = { view: $('chat-view'), board: $('dash') };
   let mode = parseViewMode(store.get(VIEW_KEY));
   // a chat whose engine has no Chat view keeps its own layout, without the switch
   let offered = true;
@@ -23,9 +25,7 @@ export function createViewMode({ onChange } = {}) {
 
   function apply() {
     const chat = get() === 'chat';
-    e.toggle.hidden = !offered;
-    e.chat.setAttribute('aria-pressed', String(mode === 'chat'));
-    e.dash.setAttribute('aria-pressed', String(mode === 'dashboard'));
+    head.set('viewMode', { offered, mode });
     e.view.hidden = !chat;
     e.board.hidden = chat;
     document.body.dataset.view = get();
@@ -41,11 +41,11 @@ export function createViewMode({ onChange } = {}) {
     onChange?.(get());
   }
 
-  e.chat.addEventListener('click', () => set('chat'));
-  e.dash.addEventListener('click', () => set('dashboard'));
+  head.on('viewMode', (next) => set(next));
   apply();
 
   return {
+    head,
     get,
     set,
     offer(on) {
@@ -55,23 +55,28 @@ export function createViewMode({ onChange } = {}) {
     },
     // what the second view is called for the chat on screen
     name(label) {
-      if (e.dash.textContent !== label) e.dash.textContent = label;
+      head.set('viewMode', { dash: label });
     },
   };
 }
 
 // Two composers share the place under the transcript: the one that starts runs and the one that messages a
-// running agent. composers: [{ form, field }]. fallback: what takes the focus when no composer is left.
+// running agent. composers: [{ form, field }] as element ids (both are islands, drawn when shown). fallback: what
+// takes the focus when no composer is left, or a function that finds it (an island draws it after this is made).
 export function createDock(composers, fallback = null) {
+  const el = (id) => document.getElementById(id);
+  const shown = (c) => Boolean(el(c.form)) && !el(c.form).hidden && !el(c.form).closest?.('[hidden]');
   return {
     // Before a render that may swap the composers. The returned function hands the focus on afterwards, so it
     // never falls back to the page because the form that held it was hidden.
     hold() {
-      const from = composers.find((c) => !c.form.hidden && c.form.contains(document.activeElement));
+      const from = composers.find((c) => shown(c) && el(c.form).contains(document.activeElement));
       return () => {
-        if (!from || !from.form.hidden) return;
-        const next = composers.find((c) => c !== from && !c.form.hidden && !c.field.disabled);
-        (next?.field ?? fallback)?.focus();
+        if (!from || shown(from)) return;
+        const next = composers.find((c) => c !== from && shown(c) && !el(c.field)?.disabled);
+        // the island draws on its next frame: the field is looked up then
+        const later = globalThis.requestAnimationFrame ?? ((fn) => fn());
+        later(() => ((next && el(next.field)) ?? (typeof fallback === 'function' ? fallback() : fallback))?.focus());
       };
     },
   };

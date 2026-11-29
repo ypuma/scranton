@@ -2,12 +2,15 @@
 // status, and Release chat end to end against a fake server. Imports only what the panel had before the release
 // path, so these tests also run (and fail) against the code without it.
 import { test } from 'node:test';
+import { confirmProbe } from './fixtures/confirm.js';
 import assert from 'node:assert/strict';
 import { createControlPanel } from '../../visualizer/public/js/control-panel.js';
 import { CONTROL_HEADERS } from '../../visualizer/public/js/control.js';
 import { formatClock } from '../../visualizer/public/js/format.js';
 import { createState } from '../../visualizer/public/js/state.js';
 import { installDom } from './fixtures/fake-dom.js';
+import { panelsProbe } from './fixtures/panels-probe.js';
+import { topbarProbe } from './fixtures/topbar-probe.js';
 
 // local times of today, so they read as a plain clock
 const at = (h, m, s) => {
@@ -34,7 +37,7 @@ const FREE = { ...BASE, recoveryRequired: false };
 // requests: every request the panel sent; server.control is what GET .../control answers next.
 // server.release(body) -> { status, body } or a promise of it. url: omitted = a server without projects.
 function harness({ control, scoped = false, release } = {}) {
-  const $ = installDom();
+  const page$ = installDom();
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   const requests = [];
   const server = {
@@ -61,6 +64,7 @@ function harness({ control, scoped = false, release } = {}) {
     getState: () => createState(),
     ...(scoped ? { url: (suffix) => `/api/projects/core/chats/${scope.chat}/${suffix}` } : {}),
   });
+  const $ = panelsProbe(panel.panels, topbarProbe(panel.topbar, page$));
   const switchTo = (chat) => {
     scope.chat = chat;
     panel.reset();
@@ -71,7 +75,7 @@ function harness({ control, scoped = false, release } = {}) {
     panel.setMode('live');
     await tick();
   };
-  return { $, panel, server, requests, posts, switchTo, tick, start };
+  return { confirm: confirmProbe(panel.confirmStore), $, panel, server, requests, posts, switchTo, tick, start };
 }
 
 const shown = (el) => !el.hidden;
@@ -127,10 +131,10 @@ test('a server without the owner fields has no release route: Request stop only,
   assert.equal(h.$('recovery-title').textContent, 'Recovery required');
   assert.doesNotMatch(h.$('recovery-detail').textContent, /release/i);
   await h.$('recovery-release').fire('click');
-  assert.equal(h.$('confirm-dialog').open, false, 'no release dialog');
+  assert.equal(h.confirm.open, false, 'no release dialog');
   assert.deepEqual(h.posts(), []);
   await h.$('recovery-stop').fire('click');
-  assert.doesNotMatch(h.$('confirm-detail').textContent, /release/i, 'the stop dialog does not point at a release');
+  assert.doesNotMatch(h.confirm.detail, /release/i, 'the stop dialog does not point at a release');
 });
 
 test('unknown owner with unverified cleanup: the recovery error is shown, with stop and release', async (t) => {
@@ -169,9 +173,9 @@ test('Release chat (no projects): confirm wording, then POST {runId} to /api/run
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  assert.equal(h.$('confirm-dialog').open, true);
-  assert.equal(h.$('confirm-ok').textContent, 'Release chat');
-  const detail = h.$('confirm-detail').textContent;
+  assert.equal(h.confirm.open, true);
+  assert.equal(h.confirm.ok, 'Release chat');
+  const detail = h.confirm.detail;
   assert.match(detail, /cannot tell whether run 2dda5818 is still running/);
   assert.match(detail, /only when you are sure it has stopped, for example after the app was closed or the computer restarted/);
   assert.match(detail, /Releasing a run that is still running lets two runs share this chat/);
@@ -179,14 +183,14 @@ test('Release chat (no projects): confirm wording, then POST {runId} to /api/run
   assert.deepEqual(h.posts(), [], 'nothing is sent before the human confirms');
 
   const before = h.requests.length;
-  await h.$('confirm-ok').fire('click');
+  await h.confirm.accept();
   const [post] = h.posts();
   assert.equal(post.url, '/api/runs/release');
   assert.deepEqual(post.body, { runId: '2dda5818' });
   assert.deepEqual(post.headers, CONTROL_HEADERS);
   assert.equal(post.headers['X-Scranton-Client'], '1');
   assert.ok(h.requests.slice(before).some((r) => r.method === 'GET' && r.url === '/api/control'), 'refreshed after the release');
-  assert.equal(h.$('confirm-dialog').open, false);
+  assert.equal(h.confirm.open, false);
   assert.equal(shown(h.$('recovery')), false, 'the chat is free');
   assert.equal(h.$('control-announcer').textContent, 'Chat released');
   assert.equal(globalThis.document.activeElement, h.$('new-run'), 'focus moves to the next thing to do');
@@ -198,8 +202,8 @@ test('Release chat (registry): the chat-scoped release route', async (t) => {
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  assert.match(h.$('confirm-detail').textContent, /The process of run 2dda5818 has ended/);
-  await h.$('confirm-ok').fire('click');
+  assert.match(h.confirm.detail, /The process of run 2dda5818 has ended/);
+  await h.confirm.accept();
   assert.deepEqual(h.posts().map((p) => [p.url, p.body]), [['/api/projects/core/chats/a/release', { runId: '2dda5818' }]]);
   assert.deepEqual(h.posts()[0].headers, CONTROL_HEADERS);
   assert.equal(shown(h.$('recovery')), false);
@@ -216,7 +220,7 @@ test('release warnings are shown once, quietly, and go with the next run', async
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  await h.$('confirm-ok').fire('click');
+  await h.confirm.accept();
   const note = 'Chat released. Docker is not reachable; containers of this run could not be checked';
   assert.equal(shown(h.$('release-note')), true);
   assert.equal(h.$('release-note').textContent, note);
@@ -239,11 +243,11 @@ test('a 409 shows the server error in the dialog and refreshes; the panel follow
   await h.start();
   await h.$('recovery-release').fire('click');
   const before = h.requests.length;
-  await h.$('confirm-ok').fire('click');
+  await h.confirm.accept();
   await h.tick();
-  assert.equal(h.$('confirm-dialog').open, true, 'the dialog stays with the error');
-  assert.equal(h.$('confirm-error').hidden, false);
-  assert.equal(h.$('confirm-error').textContent, 'The run is still running. Request a stop instead.');
+  assert.equal(h.confirm.open, true, 'the dialog stays with the error');
+  assert.equal((h.confirm.error === ''), false);
+  assert.equal(h.confirm.error, 'The run is still running. Request a stop instead.');
   assert.ok(h.requests.slice(before).some((r) => r.method === 'GET' && r.url === '/api/control'), 'refreshed after the 409');
   assert.equal(shown(h.$('recovery-release')), false, 'now alive: stop only');
   assert.equal(shown(h.$('recovery-stop')), true);
@@ -257,10 +261,10 @@ test('a 409 while a recovery is in progress is shown inline, never as the recove
   h.server.control = { ...GONE, orphan: { ...GONE.orphan, recoveryError: null } };
   await h.start();
   await h.$('recovery-release').fire('click');
-  await h.$('confirm-ok').fire('click');
+  await h.confirm.accept();
   await h.tick();
-  assert.equal(h.$('confirm-dialog').open, true);
-  assert.equal(h.$('confirm-error').textContent, busy);
+  assert.equal(h.confirm.open, true);
+  assert.equal(h.confirm.error, busy);
   assert.equal(shown(h.$('recovery-error')), false);
   assert.equal(h.$('recovery-release').disabled, false);
   assert.equal(h.$('recovery-release').textContent, 'Release chat');
@@ -276,8 +280,8 @@ test('a network error is shown inline and the button is usable again', async (t)
     return real(url, opts);
   };
   await h.$('recovery-release').fire('click');
-  await h.$('confirm-ok').fire('click');
-  assert.equal(h.$('confirm-error').textContent, 'The server did not answer. Is it still running?');
+  await h.confirm.accept();
+  assert.equal(h.confirm.error, 'The server did not answer. Is it still running?');
   assert.equal(h.$('recovery-release').disabled, false);
   assert.equal(h.$('recovery-release').textContent, 'Release chat');
 });
@@ -291,14 +295,14 @@ test('while the release is in flight both recovery buttons are disabled and a se
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  const done = h.$('confirm-ok').fire('click');
+  const done = h.confirm.accept();
   await h.tick();
   assert.equal(h.$('recovery-release').disabled, true);
   assert.equal(h.$('recovery-release').textContent, 'Releasing...');
   assert.equal(h.$('recovery-stop').disabled, true, 'no stop request while the chat is being released');
-  h.$('confirm-dialog').close();
+  h.confirm.cancel();
   await h.$('recovery-release').fire('click');
-  assert.equal(h.$('confirm-dialog').open, false, 'no second dialog');
+  assert.equal(h.confirm.open, false, 'no second dialog');
   assert.equal(h.posts().length, 1);
   h.server.control = FREE;
   answer({ status: 200, body: { ok: true, warnings: [] } });
@@ -311,11 +315,11 @@ test('stale scope: a release confirmed after a chat switch posts nothing', async
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  assert.equal(h.$('confirm-dialog').open, true);
+  assert.equal(h.confirm.open, true);
   h.switchTo('b');
   await h.tick();
-  assert.equal(h.$('confirm-dialog').open, false, 'the switch closes the question about chat a');
-  await h.$('confirm-ok').fire('click');
+  assert.equal(h.confirm.open, false, 'the switch closes the question about chat a');
+  await h.confirm.accept();
   assert.deepEqual(h.posts(), []);
 });
 
@@ -325,7 +329,7 @@ test('stale scope: an answer for chat a that lands after a switch does not touch
   t.after(() => h.panel.setMode('demo'));
   await h.start();
   await h.$('recovery-release').fire('click');
-  const done = h.$('confirm-ok').fire('click');
+  const done = h.confirm.accept();
   await h.tick();
   assert.equal(h.posts()[0].url, '/api/projects/core/chats/a/release');
   h.switchTo('b');
@@ -349,14 +353,14 @@ test('read-only and no-control views offer no release; an active run keeps its S
   ro.panel.setReadOnly(true);
   assert.equal(shown(ro.$('recovery')), false);
   await ro.$('recovery-release').fire('click');
-  assert.equal(ro.$('confirm-dialog').open, false);
+  assert.equal(ro.confirm.open, false);
 
   const off = harness({ control: { ...UNKNOWN, enabled: false } });
   t.after(() => off.panel.setMode('demo'));
   await off.start();
   assert.equal(shown(off.$('recovery')), false);
   await off.$('recovery-release').fire('click');
-  assert.equal(off.$('confirm-dialog').open, false);
+  assert.equal(off.confirm.open, false);
   assert.deepEqual(off.posts(), []);
 
   const live = harness({ control: { ...BASE, run: RUN, recoveryRequired: true, orphan: UNKNOWN.orphan } });

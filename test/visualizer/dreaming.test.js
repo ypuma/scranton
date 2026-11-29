@@ -9,7 +9,8 @@ import {
   stateBadge, stateText, SINGLE_NOTE, INTERVAL_MIN, INTERVAL_MAX,
 } from '../../visualizer/public/js/dreaming.js';
 import { createNav } from '../../visualizer/public/js/nav.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { dreamsProbe } from './fixtures/dreams-probe.js';
+import { installDom } from './fixtures/fake-dom.js';
 import { fakeStorage } from './fixtures/run-drawer.js';
 
 const SHA = 'a'.repeat(64);
@@ -122,9 +123,6 @@ test('state wording: a busy server is a busy project, only a sweep this window p
 
 // the drawer with a fake server; held: suffixes whose answer waits for release(suffix)
 function harness({ projects = PROJECTS, answers = {}, held = [] } = {}) {
-  const $ = installDom();
-  const close = new FakeEl();
-  $('dreams-dialog').querySelectorAll = () => [close];
   const requests = [];
   const waiting = new Map();
   const server = { core: status('core'), web: status('web', { memory: [], counts: { episodes: 0, candidates: 0, promoted: 0, worlds: 0 } }) };
@@ -150,6 +148,7 @@ function harness({ projects = PROJECTS, answers = {}, held = [] } = {}) {
   };
   const confirms = [];
   const panel = createDreamingPanel({ confirm: (c) => confirms.push(c), getProjects: () => projects });
+  const { $, close, isFocused } = dreamsProbe(panel.store);
   const tick = () => new Promise((r) => setTimeout(r, 10));
   const open = async (id = 'core') => {
     panel.open(id);
@@ -160,7 +159,7 @@ function harness({ projects = PROJECTS, answers = {}, held = [] } = {}) {
     await tick();
   };
   const texts = (node) => node.childNodes.map((c) => c.textContent);
-  return { $, panel, requests, confirms, tick, open, release, server, texts, close };
+  return { $, panel, requests, confirms, tick, open, release, server, texts, close, isFocused };
 }
 
 test('opening loads the project status with the client header and shows phases, memory, gates, replay and diary', async () => {
@@ -174,32 +173,33 @@ test('opening loads the project status with the client header and shows phases, 
   assert.equal(h.$('dreams-state').textContent, 'Idle');
   assert.equal(h.$('dreams-counts').textContent, '4 recorded chains · 2 candidates · 1 promoted · 3 replay worlds');
   assert.equal(h.$('dreams-schedule').textContent, 'Automatic sweeps are off.');
-  assert.deepEqual(h.$('dreams-phases').childNodes.map((li) => [li.dataset.phase, li.childNodes[0].childNodes[1].textContent, li.childNodes[1].textContent]),
+  // the lists as the drawer shows them (dreaming-store.js views; the island draws them as text)
+  assert.deepEqual(h.$('dreams-phases').childNodes.map((p) => [p.phase, p.count, p.status]),
     [['light', '4', 'deduplicated'], ['rem', '2', 'grouped'], ['deep', '1', 'weighted gates evaluated']]);
 
   const mem = h.$('dreams-memory').childNodes[0];
-  assert.equal(mem.childNodes[0].childNodes[1].textContent, 'score 0.81');
-  assert.equal(mem.childNodes[2].childNodes[0].textContent, 'projects/core/chats/a/run.json · aaaaaaaaaaaa', 'every memory names its sources');
+  assert.equal(mem.score, 'score 0.81');
+  assert.equal(mem.sources[0].text, 'projects/core/chats/a/run.json · aaaaaaaaaaaa', 'every memory names its sources');
 
   const [pass, held] = h.$('dreams-candidates').childNodes;
-  assert.equal(pass.childNodes[0].childNodes[1].textContent, 'Passes gates');
-  const signals = h.texts(pass.childNodes[1]);
+  assert.equal(pass.gate, 'Passes gates');
+  const signals = pass.signals.flat();
   assert.deepEqual(signals.slice(0, 4), ['Relevance', '1.00 × 0.30', 'Frequency', '1.00 × 0.24']);
   assert.ok(signals.includes('Distinct tasks') && signals.includes('Observations'), 'the counts behind the gates show too');
-  assert.equal(held.dataset.eligible, 'false');
-  assert.deepEqual(h.texts(held.childNodes[2]), ['score below 0.65', 'fewer than 2 original task digests'], 'the rejection reasons');
+  assert.equal(held.eligible, false);
+  assert.deepEqual(held.reasons, ['score below 0.65', 'fewer than 2 original task digests'], 'the rejection reasons');
 
   const rows = h.$('dreams-evals').childNodes;
-  assert.deepEqual(rows.map((tr) => [tr.dataset.incumbent, tr.dataset.recommended, tr.childNodes[1].textContent]),
+  assert.deepEqual(rows.map((v) => [String(v.incumbent), String(v.recommended), v.cohort]),
     [['true', 'false', 'cccccccc'], ['false', 'true', 'cccccccc'], ['false', 'false', 'cccccccc'], ['false', 'false', 'dddddddd']]);
-  assert.equal(rows[0].childNodes[1].title, `Evaluator recipe sha256 ${COHORT}`, 'the full cohort digest is there on request');
-  assert.equal(rows[2].childNodes[7].textContent, 'per-world quality regression');
+  assert.equal(rows[0].cohortTitle, `Evaluator recipe sha256 ${COHORT}`, 'the full cohort digest is there on request');
+  assert.equal(rows[2].result, 'per-world quality regression');
   assert.match(h.$('dreams-recs').childNodes[0].textContent, /retry limit 3 could be 2\. Not applied/);
   assert.match(h.$('dreams-replay-summary').textContent, /without running anything/);
   assert.deepEqual(h.texts(h.$('dreams-replay-limits')), ['Deterministic historical replay only; unseen continuations are unknown.']);
-  assert.deepEqual(h.$('dreams-diary').childNodes.map((li) => li.childNodes[1].textContent), ['Deterministic consolidation saved.', 'Dreaming settings saved.'], 'newest first');
+  assert.deepEqual(h.$('dreams-diary').childNodes.map((x) => x.text), ['Deterministic consolidation saved.', 'Dreaming settings saved.'], 'newest first');
   assert.deepEqual(h.texts(h.$('dreams-limits')), ['Excluded 1: human intervention.']);
-  assert.equal(globalThis.document.activeElement, h.$('dreams-run-preview'), 'the first action takes the focus once loaded');
+  assert.ok(h.isFocused(h.$('dreams-run-preview')), 'the first action takes the focus once loaded');
   assert.equal(h.$('dreams-enabled').checked, false, 'the schedule starts off');
   assert.equal(h.$('dreams-apply').checked, false);
   assert.equal(h.$('dreams-interval').value, '360');
@@ -209,7 +209,8 @@ test('server text is shown as text, never parsed', async () => {
   const h = harness();
   h.server.core.memory[0].text = '<img src=x onerror=alert(1)>';
   await h.open();
-  assert.equal(h.$('dreams-memory').childNodes[0].childNodes[0].childNodes[0].textContent, '<img src=x onerror=alert(1)>');
+  // the store hands it on as text; the island renders it as a text child (dreams-island.test.js)
+  assert.equal(h.$('dreams-memory').childNodes[0].text, '<img src=x onerror=alert(1)>');
 });
 
 test('Preview posts without saving, is marked as unsaved, and Show saved goes back', async () => {
@@ -235,7 +236,7 @@ test('Run sweep saves; a busy server is refused with a clear message and read ag
   await h.$('dreams-sweep').fire('click');
   assert.equal(h.requests.at(-1).url, '/api/projects/core/dreaming/sweep');
   assert.match(h.$('dreams-status').textContent, /^Sweep saved: 1 promoted from 4 recorded chains\.$/);
-  assert.equal(globalThis.document.activeElement, h.$('dreams-status'));
+  assert.ok(h.isFocused(h.$('dreams-status')));
 
   // the server's own answer decides the wording: same chains, no diary entry
   const same = harness({ answers: { 'core:sweep': [200, status('core', { lastSweepAt: '2026-11-15T11:00:00.000Z' })] } });
@@ -333,7 +334,7 @@ test('settings: schedule and policy opt-in are saved separately; a bad interval 
   await h.$('dreams-settings').fire('submit');
   assert.equal(h.requests.length, sent, 'an interval below 15 is never sent');
   assert.equal(h.$('dreams-interval').getAttribute('aria-invalid'), 'true');
-  assert.equal(globalThis.document.activeElement, h.$('dreams-interval'));
+  assert.ok(h.isFocused(h.$('dreams-interval')));
   h.$('dreams-interval').value = '720';
   await h.$('dreams-settings').fire('input', { target: h.$('dreams-interval') });
   await h.$('dreams-settings').fire('submit');
@@ -354,7 +355,8 @@ test('Roll back asks first, posts only after the confirm, and says when there is
   assert.equal(h.requests.some((r) => r.key === 'core:rollback'), false, 'nothing before the confirm');
   const r = await h.confirms[0].action();
   assert.equal(h.requests.at(-1).url, '/api/projects/core/dreaming/rollback');
-  assert.equal(r.focus, h.$('dreams-status'));
+  r.focus.focus();
+  assert.ok(h.isFocused(h.$('dreams-status')), 'focus goes to what happened');
   assert.equal(h.$('dreams-status').textContent, 'Rolled back to the state before the last saved change.');
   assert.equal(h.$('dreams-rollback').getAttribute('aria-disabled'), 'true');
   await h.$('dreams-rollback').fire('click');
@@ -439,11 +441,23 @@ async function navHarness(doc) {
   const moved = [];
   const nav = createNav({ getScope: () => ({ project: 'core', chat: 'c1' }), navigate: (s) => moved.push(s), openRun() {}, announce() {}, openDreams: (id) => opened.push(id) });
   await nav.refresh();
-  const actions = $('projects').childNodes[0].childNodes[1];
-  const dreams = actions.childNodes.find((b) => b.dataset.act === 'dreams');
-  dreams.closest = (sel) => (sel === '.nav-actions' ? actions : null);
-  const click = () => $('projects').fire('click', { target: { closest: (sel) => (sel === 'button[data-act]' ? dreams : null) } });
-  return { $, actions, dreams, click, opened, moved, fetched };
+  // the sidebar as its island draws it (visualizer/src/nav/sidebar.jsx): the project's "..." row and its Dreams button
+  const v = () => nav.view.snapshot();
+  const p = () => v().projects[0];
+  const dreams = {
+    textContent: 'Dreams',
+    getAttribute: (k) => ({ 'aria-label': `Dreams of ${p().name}`, 'aria-disabled': v().dreamsBlock ? 'true' : null })[k] ?? null,
+  };
+  const actions = {
+    get childNodes() {
+      const kids = v().single ? [] : [{ dataset: { act: 'rename' }, textContent: 'Rename' }, { dataset: { act: 'remove' }, textContent: 'Remove' }];
+      kids.push({ ...dreams, dataset: { act: 'dreams' } });
+      if (v().dreamsBlock) kids.push({ dataset: {}, textContent: v().dreamsBlock });
+      return kids;
+    },
+  };
+  const click = () => nav.view.act.row('dreams', 'project', { project: p().id, chat: null }, v().dreamsBlock);
+  return { $: (id) => (id === 'nav-status' ? { textContent: v().status.text } : $(id)), actions, dreams, click, opened, moved, fetched };
 }
 
 test('every project has a Dreams action that opens its drawer and leaves the chat on screen alone', async () => {

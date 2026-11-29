@@ -1,0 +1,22 @@
+{
+  "name": "scranton-visualizer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Build-time sources of the browser UI. The bundle in public/app/ is what Scranton serves; nothing here is a runtime dependency.",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "0.7.17",
+    "@astryxdesign/core": "0.7.17",
+    "@astryxdesign/theme-neutral": "0.7.17",
+    "@happy-dom/global-registrator": "21.0.4",
+    "@stylexjs/stylex": "0.19.2",
+    "esbuild": "0.28.2",
+    "happy-dom": "21.0.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

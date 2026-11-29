@@ -9,9 +9,11 @@ import {
   AGENT_IDS, reduceAll, parseJsonl, createState, roleOf, lanesOf, activeRoles, workflowText, workflowOf, stepNames, gateView, laneGate, describe,
   displayName, roleTitle, totals, customRoles,
 } from '../../visualizer/public/js/state.js';
-import { createPipeline, pipelineColumns } from '../../visualizer/public/js/pipeline.js';
-import { createLanes } from '../../visualizer/public/js/lanes.js';
+import { pipelineColumns } from '../../visualizer/public/js/pipeline.js';
 import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
+import { lanesMount } from './fixtures/flow.js';
 
 const SERIAL = parseJsonl(readFileSync(fileURLToPath(new URL('./fixtures/serial-events.jsonl', import.meta.url)), 'utf8'));
 const builtin = (id, name, title, kind, keywords) => ({ id, name, title, kind, builtin: true, keywords, definitionHash: 'a'.repeat(64) });
@@ -132,7 +134,7 @@ test('gate_result of a custom gate: per role, milestone and lane, its totals, an
   assert.equal(gateView(run([['gate_result', { milestoneId: 'm1', cycle: 1, stage: 0, agent: 'oscar', instanceId: 'oscar-m1', result: 'passed', keyword: 'REVIEW_APPROVED' }]]), 'oscar').label, 'Approved');
 });
 
-test('lanes: custom lanes after the built-in roles, shown with their name, where they work and the custom title', () => {
+test('lanes: custom lanes after the built-in roles, shown with their name, where they work and the custom title', { skip: islandsSkip }, async () => {
   const s = run([
     ...lint('passed', 'SECLINT_PASSED'),
     ['instance_started', { instanceId: 'docs2-m1', agent: 'docs2', milestoneId: 'm1' }],
@@ -140,9 +142,8 @@ test('lanes: custom lanes after the built-in roles, shown with their name, where
     ['instance_started', { instanceId: 'dwight-m1', agent: 'dwight', milestoneId: 'm1' }],
   ]);
   assert.deepEqual(lanesOf(s).map((i) => i.id), ['dwight-m1', 'angela-m1', 'seclint-m1', 'docs2-m1']);
-  installDom();
-  const list = new FakeEl();
-  createLanes({ block: new FakeEl(), list, exec: new FakeEl() }).render(s);
+  const { list, lanes } = await lanesMount();
+  lanes.render(s);
   const rows = Object.fromEntries(list.childNodes.map((li) => [li.dataset.lane, li]));
   const said = (id) => rows[id].childNodes[1].childNodes.map((n) => n.textContent);
   assert.deepEqual(said('seclint-m1'), ['Seclint \u00b7 m1', 'Lint'], 'the name the run gave it, never the raw id');
@@ -153,18 +154,13 @@ test('lanes: custom lanes after the built-in roles, shown with their name, where
   assert.deepEqual(said('angela-m1'), ['QA Tester \u00b7 m1', 'Tests the result'], 'a built-in says its name and what it does');
 });
 
-function mount() {
-  installDom();
-  const root = new FakeEl();
-  const pipeline = createPipeline(root);
-  const find = (nodes, id) => nodes.flatMap((n) => (n.dataset?.node === id ? [n] : find(n.childNodes ?? [], id)));
-  return { root, pipeline, card: (id) => find(root.childNodes, id)[0] };
-}
+// the row is an island: rendered in happy-dom, read through the fixture's tree (fixtures/flow.js)
+const mount = flowMount;
 const text = (node) => (typeof node === 'string' ? node : node.childNodes.length ? node.childNodes.map(text).join('') : node.textContent);
 
-test('pipeline: three gates side by side stack in one stage column, then Angela; custom cards carry name and title', () => {
+test('pipeline: three gates side by side stack in one stage column, then Angela; custom cards carry name and title', { skip: islandsSkip }, async () => {
   const s = run();
-  const { root, pipeline, card } = mount();
+  const { root, pipeline, card } = await mount();
   pipeline.render(s);
   assert.deepEqual(pipelineColumns(s), [['michael'], ['dwight'], ['oscar', 'seclint', 'docs2'], ['angela']]);
   const stack = root.childNodes[6];
@@ -182,17 +178,17 @@ test('pipeline: three gates side by side stack in one stage column, then Angela;
   assert.equal(card('hank'), undefined, 'a built-in the run does not use has no card');
 });
 
-test('pipeline: a custom gate\'s verdict reads Passed, Failed or Blocked on its card', () => {
+test('pipeline: a custom gate\'s verdict reads Passed, Failed or Blocked on its card', { skip: islandsSkip }, async () => {
   for (const [result, keyword, line] of [['passed', 'SECLINT_PASSED', '\u2713 Passed'], ['failed', 'SECLINT_FAILED', '\u2715 Failed'], ['blocked', 'BLOCKED', '\u25a0 Blocked']]) {
-    const { pipeline, card } = mount();
+    const { pipeline, card } = await mount();
     pipeline.render(run(lint(result, keyword)));
     assert.equal(card('seclint').dataset.gate, result, result);
     assert.equal(text(card('seclint').childNodes[2]), `${line} m1 \u00b7 cycle 1`, result);
   }
 });
 
-test('pipeline: a custom gate in a stage of its own is a card in its column, and six columns mark the row as many', () => {
-  const { root, pipeline } = mount();
+test('pipeline: a custom gate in a stage of its own is a card in its column, and six columns mark the row as many', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await mount();
   const s = run([], { gates: [['oscar'], ['seclint'], ['docs2'], ['angela']] });
   pipeline.render(s);
   assert.deepEqual(root.childNodes.filter((n) => n.dataset.node).map((n) => n.dataset.node), ['human', 'michael', 'dwight', 'oscar', 'seclint', 'docs2', 'angela']);
@@ -207,14 +203,14 @@ test('pipeline: a custom gate in a stage of its own is a card in its column, and
   assert.equal(root.dataset.columns, '4');
 });
 
-test('a custom gate with the id constructor gets its own card, name and verdict', () => {
+test('a custom gate with the id constructor gets its own card, name and verdict', { skip: islandsSkip }, async () => {
   const roles = [...ROLES.slice(0, 2), custom('constructor', 'Connie', 'Build check')];
   const s = run([['gate_result', { milestoneId: 'm1', cycle: 1, stage: 0, agent: 'constructor', instanceId: 'constructor-m1', result: 'passed', keyword: 'CONSTRUCTOR_PASSED' }]],
     { roles, gates: [['constructor']] });
   assert.equal(displayName('constructor', s), 'Connie');
   assert.equal(workflowText(workflowOf(s), stepNames(s)), 'Connie');
   assert.equal(gateView(s, 'constructor').label, 'Passed');
-  const { pipeline, card } = mount();
+  const { pipeline, card } = await mount();
   pipeline.render(s);
   assert.equal(card('constructor').childNodes[0].childNodes[0].textContent, 'Connie');
   assert.equal(text(card('constructor').childNodes[2]), '\u2713 Passed m1 \u00b7 cycle 1');

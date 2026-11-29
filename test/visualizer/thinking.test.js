@@ -100,21 +100,31 @@ test('what the view says about itself, and who the transcript shows as working',
 
 test('page: the live entries end the transcript, Thinking is the third view of the bar, and model text is never markup', () => {
   const html = read('index.html');
-  assert.match(html, /<div class="chatview-list" id="chat-view-list"><\/div>\s*<div class="chat-live" id="chat-live" role="group" aria-label="Agents working now" hidden><\/div>/);
-  assert.match(html, /<section class="think" id="think-view" aria-labelledby="think-title" hidden>/);
-  const bar = html.match(/<nav class="viewbar"[\s\S]*?<\/nav>/)[0];
-  assert.match(bar, /id="bar-dash"[\s\S]*?<\/button>\s*<button type="button" class="icon-btn bar-btn" id="bar-think" aria-pressed="false" aria-controls="think-view"[^>]*>[\s\S]*?<span class="bar-label">Thinking<\/span><\/button>\s*<\/div>/);
+  // the transcript is an island: the working agents end it, inside the same scroll box
+  const chat = readFileSync(new URL('../../visualizer/src/chat-view/chat-view.jsx', import.meta.url), 'utf8');
+  assert.match(chat, /<div className="chatview-list" id="chat-view-list" ref=\{list\}>[\s\S]*?<\/div>\s*<div className="chat-live" id="chat-live" role="group" aria-label="Agents working now" hidden=\{!l\.agents\.length\}>/);
+  // the Thinking view is an island in the main column, out of sight until it is opened
+  assert.match(html, /<div class="island-contents" id="think-island"><\/div>/);
+  const think = readFileSync(new URL('../../visualizer/src/thinking/thinking.jsx', import.meta.url), 'utf8');
+  assert.match(think, /<section className="think" id="think-view" aria-labelledby="think-title" hidden=\{!s\.open\}>/);
+  // the view bar is an island: Thinking is the third button of its View group, a toggle for the Thinking view
+  const bar = readFileSync(new URL('../../visualizer/src/viewbar/viewbar.jsx', import.meta.url), 'utf8');
+  assert.match(bar, /<Toggle part="dash" [^\n]*\/>\s*<Toggle part="think" p=\{s\.think\} store=\{store\} name=\{NAMES\.think\} title=\{TITLES\.think\} \/>\s*<\/div>/);
+  assert.match(bar, /const CONTROLS = \{ think: 'think-view',/);
+  assert.match(bar, /think: 'Thinking',/);
   const css = read('styles.css');
   assert.match(css, /body\[data-think="open"\] :is\(\.main, \.rail, \.side\) \{ display: none; \}/, 'it takes the place of the chat');
   assert.match(css, /\.think-cols \{[^}]*grid-auto-flow: column; grid-auto-columns: minmax\(min\(var\(--think-col\), 100%\), 1fr\);[^}]*overflow-x: auto;[^}]*scroll-snap-type: x proximity;/,
     'a column per agent, side by side, wide enough to read and never wider than the window');
   assert.match(css, /\.think \{ --think-col: 32rem;/);
   assert.match(css, /\.chat-live-body \{[^}]*max-height: 9\.6em; overflow: hidden;/);
-  for (const file of ['js/chat-live.js', 'js/thinking-view.js']) {
+  for (const file of ['js/chat-live.js', 'js/thinking-view.js', '../src/chat-view/chat-view.jsx', '../src/thinking/thinking.jsx']) {
     const js = read(file).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/.*$/gm, '$1');
-    assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, `${file}: text nodes only`);
-    assert.match(js, /aria-live', 'off'/,`${file}: a box that changes every second is no live region`);
+    assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|dangerouslySetInnerHTML/, `${file}: text nodes only`);
   }
+  // a box that changes every second is no live region (the working agents are drawn by the Chat view island)
+  assert.match(think, /<div className="think-scroll" tabIndex=\{0\} aria-live="off"/);
+  assert.match(read('../src/chat-view/chat-view.jsx'), /<p className="chat-live-body mono" aria-live="off"/);
   const main = read('js/main.js');
   assert.match(main, /thoughtLog\.want\(engine === 'team' \? rv\.runId : null, \{ live: rv\.live, open: thinking\.isOpen\(\) \}\);/);
   assert.match(main, /const chatLive = createChatLive\(\{ openThinking: \(\) => thinking\.open\(\) \}\);/);

@@ -6,7 +6,8 @@ import { createLog } from './log.js';
 import { createControlPanel } from './control-panel.js';
 import { createLanes } from './lanes.js';
 import { createChatPanel } from './chat-panel.js';
-import { createAccountsPanel, createModelPicker } from './accounts-panel.js';
+import { createAccountsPanel } from './accounts-panel.js';
+import { createModelPickerStore } from './model-picker-store.js';
 import { accountsMissing } from './accounts.js';
 import { createAgentsPanel } from './agents-panel.js';
 import { createDreamingPanel } from './dreaming-panel.js';
@@ -15,27 +16,32 @@ import { createUndo } from './undo-panel.js';
 import { createApprovals } from './approval-panel.js';
 import { CLIENT_HEADERS } from './control.js';
 import { createScope, parseHash, hashFor, pickScope, scopeGone, findProject, chatEngine, streamSuffix } from './scope.js';
-import { createPipelineForm } from './pipeline-form.js';
+import { createPipelineFormStore } from './pipeline-form-store.js';
 import { trustKey } from './trust.js';
 import { createPipelineView } from './pipeline-view.js';
 import { createNav } from './nav.js';
 import { createThread } from './thread.js';
 import { createTabs } from './tabs.js';
 import { createWindowControls } from './window-controls.js';
+import { createTopbarStore } from './topbar-store.js';
+import { createChatHeadStore } from './chat-head-store.js';
+import { createViewbarStore } from './viewbar-store.js';
 import { createViewMode, createDock } from './view-mode.js';
 import { createChatView } from './chat-view.js';
 import { teamChatAdapter, CHAT_EVENT_TYPES } from './chat-adapter-team.js';
 import { pipelineChatAdapter } from './chat-adapter-pipeline.js';
 import { teamRunView, pipelineRunView, boardSummary, liveTails, liveTargets } from './activity-model.js';
-import { createBoard } from './board.js';
 import { createFolds } from './folds.js';
 import { createSidePanel } from './side-panel.js';
-import { renderPlan, renderPlanBrief } from './plan-render.js';
 import { createViewBar } from './viewbar.js';
-import { createSettings } from './settings-panel.js';
+import { createSettingsStore } from './settings-store.js';
+import { createSettingsPage } from './settings-page.js';
+import { createUpdateStore } from './update-store.js';
+import { createVoiceSettingsStore } from './voice-settings-store.js';
+import { island } from './islands.js';
 import { createDictation } from './dictation.js';
-import { createUsage } from './usage-chart.js';
 import { createRunRail } from './run-rail.js';
+import { createActivityStore } from './activity-store.js';
 import { createLivePoll } from './live-poll.js';
 import { createAgentStreams, mergeLive } from './agent-stream.js';
 import { createThoughtLog, thoughtColumns } from './thoughts.js';
@@ -52,14 +58,20 @@ const CHAT_EVENTS_MAX = 5000;
 
 const $ = (id) => document.getElementById(id);
 // first: the desktop window has no other way to be moved or closed, whatever fails further down
-createWindowControls();
+// the top bar is an island; the modules that own its parts fill this store (topbar-store.js)
+const topbar = createTopbarStore();
+// the chat header is an island too: thread.js, view-mode.js and the run rail fill its parts (chat-head-store.js)
+const head = createChatHeadStore();
+// the view bar on the right edge too (viewbar-store.js)
+const viewbar = createViewbarStore();
+createWindowControls({ topbar });
 // a pipeline chat has a run once its run list has one; the team's reducer state knows nothing of it
 const dashboard = createDashboard({ hasRun: () => (engine === 'pipeline' ? Boolean(pipelineView.chat().list?.runs.length) : null) });
-const pipeline = createPipeline($('pipeline'));
-const log = createLog({
-  table: $('log'), body: $('log-body'), scroller: $('log-scroll'), empty: $('log-empty'), jump: $('log-jump'), filters: $('log-filters'),
-  total: $('tab-count-events'),
-});
+island('dashboard').then((mount) => mount({ runline: $('runline-island'), alert: $('alert-island') }, { store: dashboard }));
+// the Agents section's row of cards (pipeline.js is its store) is part of the Dashboard's work column island
+const pipeline = createPipeline();
+// the event log (log.js is its store) is part of the activity panel island, mounted with the Messages tab below
+const log = createLog();
 
 // null until /api/projects answered: a server without projects keeps the unscoped routes of a single hive
 const scope = createScope(null);
@@ -103,7 +115,7 @@ function urlFor(suffix) {
   return suffix === 'control' ? '/api/control' : null;
 }
 const readOnlyView = () => Boolean(replay) || (projectsMode && (!scope.get()?.chat || engine === 'pipeline'));
-const models = createModelPicker({
+const models = createModelPickerStore({
   openAccounts: (opts) => accounts?.open(opts), canOpenAccounts: () => Boolean(accounts?.available()),
 });
 const chat = createChatPanel({
@@ -115,11 +127,14 @@ const chat = createChatPanel({
   },
   refresh: () => control?.refresh(),
   url: urlFor,
+  // whether the Messages tab is on screen: news that comes in elsewhere stays marked until it is
+  shown: () => activity.current() === 'chat',
   onChange: () => chatView.render(),
 });
 // Chat | Dashboard (Details in a pipeline chat): the conversation is always the live chat, so an earlier run on
 // screen gives way to it
 const viewMode = createViewMode({
+  head,
   onChange: (next) => {
     if (next === 'chat') {
       thread?.live();
@@ -151,7 +166,7 @@ function chatEntries() {
 }
 const chatView = createChatView({
   // the message names the milestones; the Plan panel is where the plan is read
-  plan: { brief: true, render: (items) => renderPlanBrief(items), open: () => side.set('plan', { focus: true }) },
+  plan: { brief: true, open: () => side.set('plan', { focus: true }) },
   getEntries: chatEntries,
   currentRunId: () => (engine === 'pipeline' ? pipelineView.chat().current : live.runId),
   loadRun: (runId) => (engine === 'pipeline' ? pipelineView.loadRun(runId) : thread.loadRun(runId)),
@@ -171,28 +186,24 @@ const chatView = createChatView({
   }),
 });
 // the composer that messages a running agent: the Messages composer's session, mounted a second time
-chat.steering.mount({
-  form: $('chat-view-form'), to: $('chat-view-to'), text: $('chat-view-input'), count: $('chat-view-count'),
-  send: $('chat-view-send'), block: $('chat-view-block'), status: $('chat-view-status'),
-}, {
+const steering = chat.steering.mount({
+  ids: { form: 'chat-view-form', to: 'chat-view-to', text: 'chat-view-input', count: 'chat-view-count', send: 'chat-view-send', block: 'chat-view-block', status: 'chat-view-status' },
   shown: ({ enabled, alive }) => enabled && alive && viewMode.get() === 'chat',
   onSent: () => chatView.toBottom(),
 });
+// the composers are islands: their forms are found by id when the focus is handed on
 const dock = createDock([
-  { form: $('followup'), field: $('followup-text') },
-  { form: $('chat-view-form'), field: $('chat-view-input') },
-], $('chat-view-scroll'));
-const activity = createTabs($('activity-tabs'), {
+  { form: 'followup', field: 'followup-text' },
+  { form: 'chat-view-form', field: 'chat-view-input' },
+], () => $('chat-view-scroll'));
+// the tabs of the activity panel, and the panel itself: the event log, the Messages transcript with the inboxes and
+// the composer (an island)
+const activity = createTabs({
   onSelect: (name) => (name === 'events' ? log.reveal() : name === 'chat' ? chat.reveal() : null),
 });
+island('activity-panel').then((mount) => mount($('activity-island'), { stores: { tabs: activity, log, chat, dashboard } }));
 // a lane's Message button opens the Messages tab with the composer
-const lanes = createLanes({
-  block: $('lanes-block'), list: $('lanes'), exec: $('lanes-exec'),
-  onMessage: (id) => {
-    activity.select('chat');
-    chat.compose(id);
-  },
-});
+const lanes = createLanes();
 lanes.setMessageable((id) => chat.canMessage(id));
 // What the header, cards and lanes show: the reducer state, or the interrupted view of it once the run's
 // process is gone without a run_finished. The event log always shows the events as they are.
@@ -225,8 +236,11 @@ const thoughtLog = createThoughtLog({
   url: (runId) => (engine === 'team' && runId ? urlFor(`runs/${encodeURIComponent(runId)}/thoughts`) : null),
   onChange: () => schedule(),
 });
-const thinking = createThinkingView({ onToggle: () => renderActivity() });
+const thinking = createThinkingView({ onToggle: () => renderActivity(), viewbar });
+island('thinking').then((mount) => mount($('think-island'), { think: thinking }));
 const chatLive = createChatLive({ openThinking: () => thinking.open() });
+// the transcript of the Chat view, with the agents working now at its end, is an island
+island('chat-view').then((mount) => mount($('chat-view-island'), { store: chatView, live: chatLive }));
 function renderThinking(rv) {
   chatLive.render(rv);
   thoughtLog.want(engine === 'team' ? rv.runId : null, { live: rv.live, open: thinking.isOpen() });
@@ -243,21 +257,44 @@ function renderThinking(rv) {
   if (engine !== 'team') for (const c of columns) c.open = rv.agents.find((a) => a.id === c.id)?.text ?? null;
   thinking.render({ runId: rv.runId, columns, off: !saved, live: rv.live });
 }
-createFolds($('dash'));
-// the control panel comes later; without one a model is deleted without asking
-createSettings({ voice: createDictation(), confirm: (opts) => (control ? control.confirm(opts) : opts.action()) });
-createViewBar();
-const side = createSidePanel({ onChange: () => renderActivity() });
-const boards = {
-  dash: createBoard($('board'), { name: 'board' }),
-  details: createBoard($('pv-board'), { name: 'pv-board' }),
-  dialog: createBoard($('board-dialog-body'), { name: 'board-dialog' }),
-};
-const usages = { dash: createUsage({ table: true, height: 180, id: 'dash-usage' }), details: createUsage({ table: true, height: 180, id: 'pv-usage' }) };
-$('usage-panel').append(usages.dash.el);
-$('pv-usage').append(usages.details.el);
-const boardDialog = $('board-dialog');
-$('board-dialog-close').addEventListener('click', () => boardDialog.close());
+// Settings and the top bar (with its update line) are Astryx islands; the stores stay here.
+// The control panel comes later; without one a model is deleted without asking.
+{
+  const voice = createDictation();
+  const deps = {
+    settings: createSettingsStore(), page: createSettingsPage({ topbar }), updates: createUpdateStore(),
+    voice: voice ? createVoiceSettingsStore({ voice }) : null,
+    confirm: (opts) => (control ? control.confirm(opts) : opts.action()),
+    returnFocus: viewbar.target('settings'),
+  };
+  island('settings').then((mount) => {
+    const settings = mount($('settings-island'), deps);
+    viewbar.on('settings', settings.open);
+  });
+  island('topbar').then((mount) => mount($('topbar-island'), { store: topbar, updates: deps.updates }));
+}
+createViewBar({ topbar, head, viewbar });
+island('viewbar').then((mount) => mount($('viewbar-island'), { store: viewbar }));
+// the boards (dashboard, pipeline view, the sheet) and the usage tables are islands drawn from this store
+const boardsView = createActivityStore();
+const side = createSidePanel({ onChange: () => renderActivity(), onPlan: (has) => boardsView.setPlan(has), viewbar });
+island('side').then((mount) => mount($('side-island'), { side }));
+island('activity').then((mount) => mount({
+  sheet: $('board-sheet-island'),
+}, { store: boardsView }));
+// the Dashboard's work column: the Agents row, the lanes, the board and cost and usage, each a section that folds
+const folds = createFolds();
+island('dash').then((mount) => mount($('dash-main-island'), {
+  stores: { folds, flow: pipeline, lanes, boards: boardsView, dashboard },
+  actions: {
+    // a lane's Message button opens the Messages tab with the composer
+    message: (id) => {
+      activity.select('chat');
+      chat.compose(id);
+    },
+    openPlan: () => side.set('plan', { focus: true }),
+  },
+}));
 // tool calls of the live run that wait for a human: one card each under the answer panel
 const approvals = createApprovals({
   url: () => (engine === 'team' ? urlFor('approvals') : null),
@@ -266,6 +303,7 @@ const approvals = createApprovals({
   announce: (text) => { $('control-announcer').textContent = text; },
   onChange: () => schedule(),
 });
+island('approvals').then((mount) => mount($('approvals-island'), { store: approvals }));
 // a finished team run's restore point: "Undo these changes" under its outcome
 const undo = createUndo({
   getProjects: () => nav?.doc() ?? null,
@@ -281,6 +319,7 @@ const undo = createUndo({
   },
 });
 const rail = createRunRail({
+  head,
   undo,
   viewMode: () => viewMode.get(),
   liveOff: () => livePoll.off() && !streams.serving(),
@@ -289,37 +328,20 @@ const rail = createRunRail({
   openChanges: () => side.set('changes', { focus: true }),
   earlier: () => Boolean(replay),
   openBoard: () => {
-    if (boardDialog.open) return;
+    if (boardsView.sheetOpen()) return;
     renderActivity();
-    boardDialog.showModal();
-    $('board-dialog-close').focus();
+    boardsView.openSheet();
   },
 });
+island('rail').then((mount) => mount({ rail: $('rail-island'), line: $('live-line-island') }, { rail, undo }));
 
 // Everything that reads the run view, after the state or a poll changed.
-// the gist beside a section heading: one line, in full in its title
-function aside(id, text) {
-  const node = $(id);
-  if (node.textContent !== text) node.textContent = text;
-  node.title = text;
-}
-
 function renderActivity(v = view()) {
   const rv = runView();
   const summary = rv.board.total ? boardSummary(rv.board) : '';
-  if (engine === 'pipeline') {
-    $('pv-live').hidden = !rv.runId;
-    boards.details.render(rv.board);
-    aside('pv-board-aside', summary);
-    usages.details.render(rv.usage, { live: rv.live });
-  } else {
-    lanes.render(v, rv);
-    boards.dash.render(rv.board);
-    aside('board-aside', summary);
-    usages.dash.render(rv.usage, { live: rv.live });
-  }
-  boards.dialog.render(rv.board);
-  aside('board-dialog-aside', summary);
+  // a pipeline chat's live board and usage are part of its view (an island), drawn from boardsView
+  if (engine !== 'pipeline') lanes.render(v, rv);
+  boardsView.set(rv, summary, engine);
   rail.render(rv);
   renderThinking(rv);
   side.render(rv, engine === 'pipeline' ? pipelineView.changes() : teamChanges(rv, summary), engine === 'pipeline' ? '' : undo.note(rv.runId));
@@ -359,11 +381,13 @@ const pipelineView = createPipelineView({
     schedule();
   },
 });
+// a pipeline chat's main area is an island; its live board and usage come from boardsView
+island('pipeline').then((mount) => mount($('pipeline-island'), { view: pipelineView, boards: boardsView, onStart: () => pipelineView.newRun() }));
 
 // a new planner pick changes the recipient of a Pipeline chat's context
-const pipelineForm = createPipelineForm({ onPlanner: () => context.plannerChanged() });
+const pipelineForm = createPipelineFormStore({ onPlanner: () => context.plannerChanged() });
 control = createControlPanel({
-  dashboard, pipeline, lanes, models, getState: current, pipelineForm,
+  dashboard, pipeline, lanes, models, getState: current, pipelineForm, topbar,
   url: urlFor,
   chatKey: () => trustKey(scope.get(), { projects: projectsMode }),
   workspace: () => (projectsMode ? findProject(nav?.doc(), scope.get()?.project)?.workspace || null : null),
@@ -397,27 +421,34 @@ control = createControlPanel({
     settle();
   },
 });
+island('confirm').then((mount) => mount($('confirm-island'), { store: control.confirmStore }));
+island('run').then((mount) => mount($('run-island'), { form: control.runForm, picker: models, pipe: pipelineForm, onSubmit: control.submitRun }));
+island('run-panels').then((mount) => mount({ hitl: $('hitl-island'), exit: $('exit-island'), recovery: $('recovery-island'), empty: $('empty-island') }, { store: control.panels }));
 accounts = createAccountsPanel({
-  getControl: () => control.snapshot(), confirm: control.confirm,
+  getControl: () => control.snapshot(), confirm: control.confirm, topbar,
   onChange: (list) => {
     models.setAccounts(list);
     thread?.render();
   },
 });
+island('accounts').then((mount) => mount($('accounts-island'), { store: accounts.store }));
 // a created, changed or deleted agent changes the gates and agent defaults the New run drawer offers
-agents = createAgentsPanel({ getControl: () => control.snapshot(), confirm: control.confirm, onChange: () => control.refresh() });
+agents = createAgentsPanel({ getControl: () => control.snapshot(), confirm: control.confirm, onChange: () => control.refresh(), topbar });
+island('agents').then((mount) => mount($('agents-island'), { store: agents.store }));
 // a project's Dreams: opened from the sidebar, never moves the page to another chat
 const dreams = createDreamingPanel({
   confirm: control.confirm,
   getProjects: () => nav?.doc() ?? null,
   announce: (text) => { $('control-announcer').textContent = text; },
 });
+island('dreams').then((mount) => mount($('dreams-island'), { store: dreams.store }));
 // what the next turn of the chat on screen receives: the line in the follow-up composer and its drawer
 const context = createContextPanel({
   getProjects: () => nav?.doc() ?? null,
   confirm: control.confirm,
   plannerModel: () => pipelineForm.plannerPick(),
 });
+island('context').then((mount) => mount($('context-island'), { store: context.store }));
 
 function render() {
   frame = 0;
@@ -537,6 +568,7 @@ function onReplay(next) {
 }
 
 nav = createNav({
+  topbar,
   getScope: () => scope.get(),
   navigate,
   openRun: (opts) => control.openRun(opts),
@@ -565,7 +597,11 @@ nav = createNav({
   announce: (text) => { $('control-announcer').textContent = text; },
   openDreams: (projectId) => dreams.open(projectId),
 });
+island('nav-dialogs').then((mount) => mount($('nav-dialogs-island'), { nav }));
+island('sidebar').then((mount) => mount($('sidebar-island'), { nav }));
+island('chat-head').then((mount) => mount($('chat-head-island'), { store: head }));
 thread = createThread({
+  head,
   scope, nav, control, onReplay,
   view: () => viewMode.get(),
   hasRun: () => Boolean(current().runId),
@@ -592,6 +628,8 @@ thread = createThread({
     open: () => accounts?.open({ returnTo: $('thread-empty-action') }),
   },
 });
+island('composers').then((mount) => mount({ followup: $('followup-island'), steer: $('steer-island') },
+  { followup: thread.composer, context: context.store, steer: steering }));
 
 render();
 setInterval(() => dashboard.tick(), 1000);

@@ -5,54 +5,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createLog } from '../../visualizer/public/js/log.js';
 import { createChatPanel } from '../../visualizer/public/js/chat-panel.js';
 import { parseControl } from '../../visualizer/public/js/control.js';
+import { steerProbe } from './fixtures/steer-probe.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
-import { FakeEl, installDom } from './fixtures/fake-dom.js';
-import { VIEW_PX, Scroller, installObservers } from './fixtures/fake-scroll.js';
+import { islandsSkip, loadIsland, host } from './fixtures/islands.js';
+import { ROW_PX, VIEW_PX } from './fixtures/log.js';
+import { logHarness as logHarnessOf } from './fixtures/log.js';
 
-// rows of the log body; a fragment's children are moved in, as in the DOM
-class Rows extends FakeEl {
-  get children() { return this.childNodes; }
-  get firstElementChild() { return this.childNodes[0]; }
-  append(...nodes) {
-    for (const n of nodes) this.childNodes.push(...(n.fragment ? n.childNodes : [n]));
-  }
-}
 
-function installBrowser() {
-  const $ = installDom();
-  const { show, resize } = installObservers();
-  document.createElement = () => Object.assign(new FakeEl(), { classList: new Set() });
-  document.createDocumentFragment = () => Object.assign(new FakeEl(), { fragment: true });
-  return { $, show, resize };
-}
+// the event log is an island (src/log/), rendered in happy-dom with the scroll box of fixtures/log.js
+const logHarness = () => logHarnessOf({ observers: true });
 
-function logHarness() {
-  const { show, resize } = installBrowser();
-  const body = new Rows();
-  const scroller = new Scroller(() => body.children.length);
-  const jump = new FakeEl();
-  jump.hidden = true;
-  const log = createLog({ table: new FakeEl(), body, scroller, empty: new FakeEl(), jump, filters: new FakeEl() });
-  const entries = [];
-  const add = (n) => {
-    for (let i = 0; i < n; i++) {
-      const seq = entries.length + 1;
-      entries.push({ seq, ts: new Date(Date.UTC(2026, 10, 8, 12, 0, seq)).toISOString(), source: 'dwight', type: 'tool_call', category: 'tools', tone: '', text: `row ${seq}` });
-    }
-    log.render({ runId: 'r1', log: [...entries] });
-  };
-  const readBack = (top) => {
-    scroller.scrollTop = top;
-    scroller.fire('scroll');
-  };
-  return { log, scroller, jump, add, readBack, show: (on) => show(scroller, on), resize: (px) => resize(scroller, px) };
-}
-
-test('the first rows of a run that arrive while the dashboard is hidden end on the newest row once it shows', () => {
-  const h = logHarness();
+test('the first rows of a run that arrive while the dashboard is hidden end on the newest row once it shows', { skip: islandsSkip }, async () => {
+  const h = await logHarness();
   h.show(false);
   h.add(60);
   assert.equal(h.scroller.scrollTop, 0, 'a hidden box cannot scroll');
@@ -61,8 +27,8 @@ test('the first rows of a run that arrive while the dashboard is hidden end on t
   assert.equal(h.jump.hidden, true);
 });
 
-test('a reader in the event log keeps the place and the count of new rows across another tab', () => {
-  const h = logHarness();
+test('a reader in the event log keeps the place and the count of new rows across another tab', { skip: islandsSkip }, async () => {
+  const h = await logHarness();
   h.add(60);
   assert.equal(h.scroller.scrollTop, h.scroller.bottom());
   h.readBack(200);
@@ -77,8 +43,8 @@ test('a reader in the event log keeps the place and the count of new rows across
   assert.equal(h.jump.hidden, false);
 });
 
-test('a follower of the event log is on the newest row after another tab', () => {
-  const h = logHarness();
+test('a follower of the event log is on the newest row after another tab', { skip: islandsSkip }, async () => {
+  const h = await logHarness();
   h.add(60);
   h.show(false);
   h.add(5);
@@ -88,8 +54,8 @@ test('a follower of the event log is on the newest row after another tab', () =>
   assert.equal(h.jump.hidden, true);
 });
 
-test('a follower of the event log stays on the newest row when the box changes height; a reader keeps the place', () => {
-  const h = logHarness();
+test('a follower of the event log stays on the newest row when the box changes height; a reader keeps the place', { skip: islandsSkip }, async () => {
+  const h = await logHarness();
   h.add(60);
   h.resize(30);
   assert.equal(h.scroller.scrollTop, h.scroller.bottom(), 'on the newest row after the box shrank');
@@ -105,9 +71,10 @@ test('a follower of the event log stays on the newest row when the box changes h
   assert.equal(h.jump.textContent, '2 new · Jump to latest');
 });
 
-// the Messages panel with one running instance dwight-m1; later: [type, fields] that the stream adds
-function chatHarness(t) {
-  const { $, show, resize } = installBrowser();
+// the Messages panel with one running instance dwight-m1; later: [type, fields] that the stream adds. The transcript is
+// an island (src/activity-panel/), rendered in happy-dom; its scroll box is 2 rows of ROW_PX per message
+async function chatHarness(t) {
+  const lib = await loadIsland('activity-panel/index.jsx');
   const runId = 'run-a';
   const stream = [];
   const state = () => {
@@ -126,16 +93,37 @@ function chatHarness(t) {
   });
   let next = 0;
   globalThis.fetch = async () => ({ ok: true, status: 202, json: async () => ({ id: `msg-${++next}`, delivery: 'queued' }) });
-  const scroller = new Scroller(() => $('chat-list').childNodes.length * 2);
-  const byId = document.getElementById;
-  document.getElementById = (id) => (id === 'chat-scroll' ? scroller : byId(id));
-  const panel = createChatPanel({
+  // the Messages tab: on screen or not (the tabs are part of the same island; here only whether it shows)
+  let shown = true;
+  const watching = [];
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; watching.push(this); }
+    observe() { this.cb([]); }
+    disconnect() {}
+  };
+  const store = createChatPanel({
     getState: state,
     getControl: () => ({ control, mode: 'live', gates: { on: true, alive: true }, gone: false }),
     url: (suffix) => `/api/projects/core/chats/a/${suffix}`,
+    shown: () => shown,
   });
   // the stale timer of a queued message would keep the process alive
-  t.after(() => panel.reset());
+  t.after(() => store.reset());
+  const el = host('messages-island');
+  lib.act(() => { lib.mountMessages(el, { store }); });
+  const scroller = el.querySelector('#chat-scroll');
+  let top = 0;
+  let height = VIEW_PX;
+  const rows = () => el.querySelectorAll('#chat-list > li').length * 2;
+  Object.defineProperties(scroller, {
+    clientHeight: { get: () => height, configurable: true },
+    scrollHeight: { get: () => (height ? rows() * ROW_PX : 0), configurable: true },
+    scrollTop: { get: () => top, set: (v) => { top = Math.max(0, Math.min(v, scroller.scrollHeight - scroller.clientHeight)); }, configurable: true },
+  });
+  scroller.bottom = () => scroller.scrollHeight - scroller.clientHeight;
+  scroller.fire = (type) => lib.act(() => { scroller.dispatchEvent(new Event(type)); });
+  const observed = () => lib.act(() => { for (const o of watching) o.cb([]); });
+  const panel = { ...store, render: () => lib.act(() => { store.render(); }) };
   panel.render();
   const say = (n) => {
     for (let i = 0; i < n; i++) stream.push(['chat_message', { id: `m-${stream.length}`, from: 'dwight-m1', to: 'angela-m1', text: 'note', delivery: 'delivered' }]);
@@ -143,16 +131,28 @@ function chatHarness(t) {
   };
   // what the tabs do: the panel is hidden or shown, and a shown Messages tab is revealed
   const tab = (on) => {
-    $('chat-panel').hidden = !on;
-    show(scroller, on);
-    if (on) panel.reveal();
+    shown = on;
+    height = on ? VIEW_PX : 0;
+    if (!on) top = 0;
+    observed();
+    if (on) lib.act(() => { store.reveal(); });
   };
-  return { $, panel, stream, scroller, say, tab, resize: (px, notify) => resize(scroller, px, notify) };
+  // the box changes height while shown; a browser clamps the offset and says so with a scroll event first
+  const resize = (px, notify = true) => {
+    height = px;
+    const before = top;
+    scroller.scrollTop = before;
+    if (top !== before) scroller.fire('scroll');
+    if (notify) observed();
+  };
+  // the Messages composer is an island: its ids are answered from the composer's store
+  const probe = steerProbe([store.composer], (id) => document.getElementById(id));
+  return { $: probe, panel, stream, scroller, say, tab, resize };
 }
 
 // Focusing the composer makes it taller, so the transcript above it shrinks by more than the follow slack.
-test('a follower of the Messages transcript stays on the newest message while typing; a reader keeps the place', (t) => {
-  const h = chatHarness(t);
+test('a follower of the Messages transcript stays on the newest message while typing; a reader keeps the place', { skip: islandsSkip }, { skip: islandsSkip }, async (t) => {
+  const h = await chatHarness(t);
   h.say(30);
   assert.equal(h.scroller.scrollTop, h.scroller.bottom());
   h.$('chat-text').focus();
@@ -176,8 +176,8 @@ test('a follower of the Messages transcript stays on the newest message while ty
   assert.equal(h.scroller.scrollTop, 120);
 });
 
-test('a reader in the Messages transcript keeps the place across another tab; a follower gets the newest', (t) => {
-  const h = chatHarness(t);
+test('a reader in the Messages transcript keeps the place across another tab; a follower gets the newest', { skip: islandsSkip }, { skip: islandsSkip }, async (t) => {
+  const h = await chatHarness(t);
   h.say(30);
   assert.equal(h.scroller.scrollTop, h.scroller.bottom());
   h.scroller.scrollTop = 120;
@@ -195,8 +195,8 @@ test('a reader in the Messages transcript keeps the place across another tab; a 
   assert.equal(h.scroller.scrollTop, h.scroller.bottom(), 'the follower is on the newest message');
 });
 
-test('news about a sent message that comes in on another tab is marked unseen until Messages is opened', async (t) => {
-  const h = chatHarness(t);
+test('news about a sent message that comes in on another tab is marked unseen until Messages is opened', { skip: islandsSkip }, async (t) => {
+  const h = await chatHarness(t);
   h.$('chat-to').value = 'dwight-m1';
   h.$('chat-text').value = 'Use todos.json';
   await h.$('chat-form').fire('submit');
@@ -213,12 +213,18 @@ test('news about a sent message that comes in on another tab is marked unseen un
 });
 
 test('the message news line is a live region outside the tab panels', () => {
-  const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
-  const panel = html.match(/<div class="tabpanel chat-panel"[\s\S]*?<\/form>\s*<\/div>/)?.[0] ?? '';
-  assert.ok(panel, 'the Messages panel is found');
-  assert.doesNotMatch(panel, /id="chat-status"/, 'not inside the Messages panel, which is hidden on the other tabs');
-  const section = html.match(/<section class="activity-panel"[\s\S]*?<\/section>/)?.[0] ?? '';
-  assert.match(section, /id="chat-status" role="status" aria-live="polite"/, 'still part of the activity panel');
+  // the activity panel is an island: the news line comes after the Messages panel, not inside it
+  const view = readFileSync(new URL('../../visualizer/src/activity-panel/activity-panel.jsx', import.meta.url), 'utf8');
+  const panel = view.slice(view.indexOf('<div className="tabpanel chat-panel"'), view.indexOf('<SteerStatus'));
+  assert.ok(panel.includes('<SteerComposer store={stores.chat.composer}'), 'the Messages panel is found, with its composer');
+  assert.ok(panel.trimEnd().endsWith('</div>'), 'not inside the Messages panel, which is hidden on the other tabs');
+  assert.match(view, /<SteerStatus store=\{stores\.chat\.composer\} \/>\s*<\/>/, 'still part of the activity panel');
+  // on another tab it takes no room until it has news, and then it stands apart from the panel above it
+  const styles = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /#chat-panel\[hidden\] ~ \.activity-status:is\(:empty, :not\(\[data-unseen="true"\]\)\) \{\s*position: absolute;/);
+  assert.match(styles, /#chat-panel\[hidden\] ~ \.activity-status \{ padding-top: var\(--s2\); border-top: 1px solid var\(--line\); \}/);
+  // the island draws the line there, always: a live region that is not rendered announces nothing
+  assert.match(readFileSync(new URL('../../visualizer/src/chat/steer-composer.jsx', import.meta.url), 'utf8'), /export function SteerStatus\(\{ store \}\) \{\s*const s = useStore\(store\);\s*return \(/);
   const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
   assert.match(css, /\.activity-status:empty \{ display: block;/, 'an empty live region stays rendered');
 });

@@ -6,6 +6,8 @@ import { createChatPanel } from '../../visualizer/public/js/chat-panel.js';
 import { parseControl } from '../../visualizer/public/js/control.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
 import { installDom } from './fixtures/fake-dom.js';
+import { steerProbe } from './fixtures/steer-probe.js';
+import { messagesProbe } from './fixtures/messages-probe.js';
 
 // later: [type, fields] the stream adds after the run is up
 function liveState(runId, later = []) {
@@ -26,7 +28,7 @@ const controlFor = (runId) => parseControl({
 
 // Chats a and b each run an instance dwight-m1 (instance ids repeat across chats). POST /api/chat waits for answer().
 function harness() {
-  const $ = installDom();
+  const page$ = installDom();
   globalThis.CSS = { escape: (s) => s };
   const scope = { chat: 'a' };
   const stream = [];
@@ -42,6 +44,8 @@ function harness() {
     getControl: () => ({ control: controlFor(`run-${scope.chat}`), mode: 'live', gates: { on: true, alive: true }, gone: false }),
     url: (suffix) => `/api/projects/core/chats/${scope.chat}/${suffix}`,
   });
+  // the composer and the transcript are islands: their ids are answered from the stores
+  const $ = messagesProbe(panel, steerProbe([panel.composer], page$));
   panel.render();
   const draft = (text) => {
     $('chat-to').value = 'dwight-m1';

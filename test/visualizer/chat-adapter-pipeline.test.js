@@ -5,6 +5,8 @@ import { pipelineChatAdapter } from '../../visualizer/public/js/chat-adapter-pip
 import { parseRunDoc, parseRunList } from '../../visualizer/public/js/pipeline-model.js';
 import { createChatView } from '../../visualizer/public/js/chat-view.js';
 import { installTree } from './fixtures/tree-dom.js';
+import { chatViewMount } from './fixtures/chat-view.js';
+import { islandsSkip } from './fixtures/islands.js';
 
 // Payloads copied from the engine lane's CHANGES.md, so this test also runs in a clean checkout without .scratch.
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/pipeline-conversation.json', import.meta.url), 'utf8'));
@@ -66,17 +68,17 @@ test('legacy plan and review summaries are used only without native role message
   assert.equal(entries(old).some((x) => x.text === 'Old plan' || x.text === 'Old review'), false);
 });
 
-test('hostile and overlong role/reply text remains bounded literal DOM text, never executable markup', () => {
-  const $ = installTree();
+test('hostile and overlong role/reply text remains bounded literal DOM text, never executable markup', { skip: islandsSkip }, async () => {
   const hostile = '<img src=x onerror=alert(1)> [x](javascript:alert(1))\u202E\u0000';
   const r = run(fixture.basic, { events: [event(1, 'agent_message', { role: '__proto__', text: hostile, final: true }), event(2, 'agent_message', { role: 'planner', text: 'x'.repeat(16001) }), event(3, 'run_reply', { kind: 'answer', text: hostile })] });
   const got = entries(r);
   assert.equal(got[2].text.length, 16000);
   assert.equal(got[2].truncated, true);
   assert.doesNotMatch(got[1].text, /[\u202E\u0000]/);
-  const view = createChatView({ getEntries: () => got, currentRunId: () => r.runId });
+  // the transcript is an island (src/chat-view/), rendered in happy-dom
+  const { view, list } = await chatViewMount({ getEntries: () => got, currentRunId: () => r.runId });
   view.render();
-  assert.equal($('chat-view-list').querySelectorAll('img').length, 0);
-  assert.equal($('chat-view-list').querySelectorAll('a').length, 0);
-  assert.match($('chat-view-list').textContent, /<img src=x onerror=alert\(1\)>/);
+  assert.equal(list.querySelectorAll('img').length, 0);
+  assert.equal(list.querySelectorAll('a').length, 0);
+  assert.match(list.textContent, /<img src=x onerror=alert\(1\)>/);
 });

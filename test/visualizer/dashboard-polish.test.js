@@ -5,15 +5,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { statusTone } from '../../visualizer/public/js/status-tone.js';
-import { createPipeline } from '../../visualizer/public/js/pipeline.js';
-import { createBoard, cardTone } from '../../visualizer/public/js/board.js';
-import { createLanes } from '../../visualizer/public/js/lanes.js';
 import { createDashboard } from '../../visualizer/public/js/dashboard.js';
 import { createThread } from '../../visualizer/public/js/thread.js';
+import { chatHeadProbe } from './fixtures/chat-head-probe.js';
 import { createScope, parseProjects } from '../../visualizer/public/js/scope.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
 import { installDom } from './fixtures/fake-dom.js';
 import { installTree, TreeEl } from './fixtures/tree-dom.js';
+import { dashboardProbe } from './fixtures/dashboard-probe.js';
+import { islandsSkip } from './fixtures/islands.js';
+import { flowMount } from './fixtures/flow.js';
+import { lanesMount } from './fixtures/flow.js';
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
 const css = read('styles.css').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -54,10 +56,8 @@ test('status tones: one tone per status, as the brief of the pass names them', (
   }
 });
 
-test('agent cards: the status is a badge with the tone of its word, set on the node that is kept', () => {
-  installTree();
-  const root = new TreeEl('div');
-  const pipeline = createPipeline(root);
+test('agent cards: the status is a badge with the tone of its word, set on the node that is kept', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await flowMount({ text: 'node' });
   const card = (id) => root.querySelector(`[data-node="${id}"]`);
   const status = (id) => card(id).querySelector('.status');
   pipeline.render(null);
@@ -74,10 +74,8 @@ test('agent cards: the status is a badge with the tone of its word, set on the n
   assert.equal(status('dwight').dataset.tone, 'warn', 'blocked waits on someone');
 });
 
-test('agent cards: the meta line is labelled parts that wrap; closed it leaves the last tool to the opened list', () => {
-  installTree();
-  const root = new TreeEl('div');
-  const pipeline = createPipeline(root);
+test('agent cards: the meta line is labelled parts that wrap; closed it leaves the last tool to the opened list', { skip: islandsSkip }, async () => {
+  const { root, pipeline } = await flowMount({ text: 'node' });
   pipeline.render(run());
   const card = root.querySelector('[data-node="michael"]');
   const meta = card.querySelector('.agent-meta');
@@ -114,35 +112,21 @@ test('agent cards: the meta line is labelled parts that wrap; closed it leaves t
   assert.match(rule('.agent-more[open] .meta-value'), /flex: 1 1 7rem; min-width: 0;/);
 });
 
-test('lanes and board cards: the state is the same badge, toned by the status and by the column', () => {
-  installTree();
-  const list = new TreeEl('ul');
-  const block = new TreeEl('section');
-  const lanes = createLanes({ block, list, exec: new TreeEl('span') });
+test('lanes and board cards: the state is the same badge, toned by the status and by the column', { skip: islandsSkip }, async () => {
+  const { list, lanes } = await lanesMount({ text: 'node' });
   lanes.render(run());
   const states = list.querySelectorAll('.lane-state').map((n) => [n.className, n.textContent, n.dataset.tone]);
   assert.deepEqual(states, [['badge lane-state', 'idle', 'quiet'], ['badge lane-state', 'working', 'run']]);
 
-  const card = (column, state) => ({ id: `${column}-1`, title: 'T', column, state, loud: column === 'blocked', note: '', reason: '', check: null, agents: [], gates: [], attempt: 0, failed: 0, criteria: [], description: '' });
-  const cards = [card('todo', 'waiting'), card('in_progress', 'in progress'), card('in_review', 'in review'), card('blocked', 'needs you'), card('blocked', 'failed'), card('in_progress', 'lane failed'), card('done', 'done')];
-  assert.deepEqual(cards.map(cardTone), ['quiet', 'run', 'run', 'warn', 'bad', 'bad', 'ok']);
-  const root = new TreeEl('div');
-  createBoard(root).render({
-    kind: 'milestone', notice: null, note: '', empty: '',
-    columns: ['todo', 'in_progress', 'in_review', 'blocked', 'done'].map((id) => ({ id, cards: cards.filter((c) => c.column === id).slice(0, 1) })),
-  });
-  assert.deepEqual(root.querySelectorAll('.card-state').map((n) => [n.className, n.textContent, n.dataset.tone]), [
-    ['badge card-state', 'waiting', 'quiet'], ['badge card-state', 'in progress', 'run'], ['badge card-state', 'in review', 'run'],
-    ['badge card-state', 'needs you', 'warn'], ['badge card-state', 'done', 'ok'],
-  ]);
+  // the card badges and their tones: activity-island.test.js
   // no loose coloured text is left beside the badge
   assert.doesNotMatch(css, /\.card-state \{[^}]*color:|\.lane-state \{[^}]*color:|\.card\[data-loud="true"\] \.card-state/);
 });
 
 test('run line: the state pill is a status badge and follows the run', () => {
-  const $ = installTree();
-  for (const className of ['pill-glyph', 'pill-text']) $('run-status').append(Object.assign(document.createElement('span'), { className }));
+  const page$ = installTree();
   const dashboard = createDashboard();
+  const $ = dashboardProbe(dashboard, page$);
   const tone = (state) => {
     dashboard.render(state);
     return [$('run-status').dataset.status, $('run-status').dataset.tone];
@@ -152,11 +136,11 @@ test('run line: the state pill is a status badge and follows the run', () => {
   assert.deepEqual(tone(run([['hitl_request', { milestoneId: 'm1', reason: 'Why', options: ['retry'] }]])), ['paused', 'warn']);
   assert.deepEqual(tone(run([['run_finished', { status: 'success' }]])), ['finished', 'ok']);
   assert.deepEqual(tone(run([['run_finished', { status: 'aborted' }]])), ['aborted', 'bad']);
-  assert.match(read('index.html'), /<span class="pill badge" id="run-status" data-status="idle" data-tone="quiet">/);
+  assert.match(readFileSync(new URL('../../visualizer/src/dashboard/dashboard.jsx', import.meta.url), 'utf8'), /<span className="pill badge" id="run-status" data-status=\{s\.pill\.status\} data-tone=\{s\.pill\.tone\}/);
 });
 
 test('chat header: the title and the project carry their full text, and the title takes two lines before it is cut', () => {
-  const $ = installDom();
+  const page$ = installDom();
   globalThis.fetch = async () => { throw new Error('network'); };
   const long = 'Rework the onboarding flow so that a new user reaches a first passing run without reading the documentation';
   const doc = parseProjects({ mode: 'registry', projects: [{ id: 'core', name: 'A project with a long name', workspace: 'C:\\code\\core', chats: [{ id: 'a', title: long, status: 'done', runs: 1 }] }] });
@@ -166,19 +150,19 @@ test('chat header: the title and the project carry their full text, and the titl
     control: { snapshot: () => ({ control: { enabled: true }, mode: 'live', gates: { alive: false, recovery: false } }), openRun() {}, startFollowUp: async () => ({ ok: true }) },
     onReplay() {},
   });
+  const $ = chatHeadProbe(thread.head, page$);
   thread.activate();
   assert.deepEqual([$('thread-title').textContent, $('thread-title').title], [long, long]);
   assert.deepEqual([$('thread-project').textContent, $('thread-project').title], ['A project with a long name', 'A project with a long name\nC:\\code\\core']);
   // the sidebar's chat links say theirs as well
-  assert.match(read('js/nav.js'), /a\.title = `\$\{c\.title\} · \$\{c\.label\}/);
+  assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /title=\{`\$\{c\.title\} · \$\{c\.label\}/);
 
-  const title = rule('.thread-title');
-  assert.match(title, /flex: 0 1 auto;\s*min-width: 0;/, 'it gives way, and takes what is free');
-  assert.match(title, /display: -webkit-box;\s*-webkit-box-orient: vertical;\s*-webkit-line-clamp: 2;/);
-  assert.doesNotMatch(title, /nowrap/);
-  const project = rule('.thread-project');
-  assert.match(project, /flex: 0 0 auto; max-width: 50%;/, 'the project is not cut while the title can give way');
-  assert.match(rule('.thread-runs'), /flex: 0 1 auto; max-width: 22rem;/, 'the run picker takes what its longest run needs, not a fixed share');
+  // the chat header island: the title gives way and takes two lines at most, the project is not cut while the title
+  // can give way, the picker takes what it needs
+  const head = readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8');
+  assert.match(head, /const CLAMP = \{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden', overflowWrap: 'anywhere', minWidth: 0, flex: '0 1 auto' \};/);
+  assert.match(head, /id="thread-project" title=\{name\.projectTitle\} maxLines=\{1\} style=\{\{ flex: '0 0 auto', maxWidth: '50%' \}\}/);
+  assert.match(head, /<div id="thread-runs" title=\{picker\.title\} style=\{\{ flex: '0 1 20rem', minWidth: '12rem' \}\}>/);
 });
 
 test('scrollbars: the webkit parts without buttons, the standard properties only where the parts are unknown', () => {

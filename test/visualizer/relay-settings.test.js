@@ -4,13 +4,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { pairPage } from '../../src/server/relay-page.js';
 import { relayTarget, relayCommands, mayBeRelay, relayPaired } from '../../visualizer/public/js/phone-relay.js';
-import { createSettings } from '../../visualizer/public/js/settings-panel.js';
+import { createSettingsStore } from '../../visualizer/public/js/settings-store.js';
+import { createUpdateStore } from '../../visualizer/public/js/update-store.js';
+import { islandsSkip, loadIsland, host, view } from './fixtures/islands.js';
 
-const html = readFileSync(new URL('../../visualizer/public/index.html', import.meta.url), 'utf8');
 
 function render(status, headers = {}) {
   const res = {
@@ -142,39 +142,25 @@ test('paired: only a same-origin 200 with paired true is proof', async () => {
   }
 });
 
-// a page made of the ids Settings looks up; each starts hidden exactly when index.html says so
-function fakePage(href, { controls = true, fetch } = {}) {
-  const nodes = new Map();
-  const startsHidden = (id) => new RegExp(`<[a-z]+\\s[^>]*\\bid="${id}"[^>]*\\shidden(?=[\\s>])`).test(html);
-  const element = (id) => {
-    const listeners = {};
-    return {
-      id, hidden: id === 'run-actions' ? !controls : startsHidden(id), textContent: '', value: '', checked: false, disabled: false, open: false, dataset: {},
-      attrs: {}, listeners,
-      getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = String(v); }, removeAttribute(k) { delete this.attrs[k]; },
-      addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
-      querySelectorAll: () => [], querySelector: () => element('inner'), focus() {}, click() { for (const fn of listeners.click ?? []) fn({ target: this }); },
-      showModal() { this.open = true; }, close() { this.open = false; },
-    };
-  };
+// the Settings drawer of a page at href, opened; fetch answers the relay's session probe
+async function settingsPage(href, { controls = true, fetch } = {}) {
+  const { mountSettings, act } = await loadIsland('settings/index.jsx');
   const calls = [];
-  globalThis.location = new URL(href);
-  globalThis.document = {
-    documentElement: { dataset: {} }, activeElement: null,
-    getElementById: (id) => { if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id); },
-  };
-  globalThis.fetch = async (...args) => { calls.push(args); return fetch ? fetch(...args) : new Response('', { status: 404 }); };
-  createSettings();
-  const $ = (id) => document.getElementById(id);
-  return { $, calls, open: async () => { $('bar-settings').click(); await new Promise((r) => setTimeout(r, 0)); } };
+  const probe = async (...args) => { calls.push(args); return fetch ? fetch(...args) : new Response('', { status: 404 }); };
+  const snap = { notify: { available: false, on: false, hint: 'not available in this window' }, controls, accounts: controls, agents: controls };
+  const page = { snapshot: () => snap, subscribe: () => () => {}, toggleNotify() {}, openAccounts() {}, openAgents() {} };
+  const settings = createSettingsStore({ root: document.createElement('html'), loc: new URL(href), paired: () => relayPaired(probe) });
+  let drawer;
+  await act(async () => { drawer = mountSettings(host('settings'), { settings, page, updates: createUpdateStore({ tauri: null }) }); });
+  const open = () => act(async () => { drawer.open(); await new Promise((r) => setTimeout(r, 0)); });
+  return { $: view, calls, open };
 }
 
-test('Settings: the local dashboard gets the relay command for its own port, and never asks the relay', async (t) => {
-  const saved = [globalThis.location, globalThis.document, globalThis.fetch];
-  t.after(() => { [globalThis.location, globalThis.document, globalThis.fetch] = saved; });
+const island = { skip: islandsSkip };
 
+test('Settings: the local dashboard gets the relay command for its own port, and never asks the relay', island, async () => {
   for (const [href, port] of [['http://127.0.0.1:1725/', '1725'], ['http://localhost:49231/', '49231'], ['http://localhost/', '80']]) {
-    const page = fakePage(href);
+    const page = await settingsPage(href);
     await page.open();
     const { $ } = page;
     assert.deepEqual([$('prefs-relay').hidden, $('prefs-relay-local').hidden, $('prefs-relay-commands').hidden, $('prefs-relay-phone').hidden], [false, false, false, true], href);
@@ -185,27 +171,30 @@ test('Settings: the local dashboard gets the relay command for its own port, and
     assert.equal(page.calls.length, 0, `${href}: no probe on loopback HTTP`);
   }
 
-  const readOnly = fakePage('http://127.0.0.1:1725/', { controls: false });
+  const readOnly = await settingsPage('http://127.0.0.1:1725/', { controls: false });
   await readOnly.open();
   assert.equal(readOnly.$('prefs-relay-control').hidden, false, 'a read-only dashboard says the relay needs controls');
 
-  const v6 = fakePage('http://[::1]:1725/');
+  const v6 = await settingsPage('http://[::1]:1725/');
   await v6.open();
   assert.deepEqual([v6.$('prefs-relay').hidden, v6.$('prefs-relay-commands').hidden, v6.$('prefs-relay-loopback').hidden, v6.$('prefs-relay-control').hidden], [false, true, false, true],
     'no command that would miss the dashboard, the reason instead');
 });
 
-test('Settings: a paired phone gets the disconnect form; a demo, another host or a failed probe shows nothing', async (t) => {
-  const saved = [globalThis.location, globalThis.document, globalThis.fetch];
-  t.after(() => { [globalThis.location, globalThis.document, globalThis.fetch] = saved; });
-
-  const phone = fakePage('https://scranton.example.test/', { fetch: () => Response.json({ paired: true }) });
+test('Settings: a paired phone gets the disconnect form; a demo, another host or a failed probe shows nothing', island, async () => {
+  const phone = await settingsPage('https://scranton.example.test/', { fetch: () => Response.json({ paired: true }) });
   assert.equal(phone.calls.length, 0, 'nothing is asked before Settings opens');
   assert.equal(phone.$('prefs-relay').hidden, true);
   await phone.open();
   assert.equal(phone.calls.length, 1);
   assert.equal(phone.calls[0][0], '/_relay/session');
   assert.deepEqual([phone.$('prefs-relay').hidden, phone.$('prefs-relay-phone').hidden, phone.$('prefs-relay-local').hidden], [false, false, true]);
+  // the disconnect is a plain form the relay answers, without a script
+  const form = phone.$('prefs-relay-phone').el.querySelector('form');
+  assert.deepEqual([form.getAttribute('method'), form.getAttribute('action')], ['post', '/_relay/logout']);
+  const button = form.querySelector('button');
+  assert.deepEqual([button.getAttribute('type'), button.textContent, button.getAttribute('aria-describedby')], ['submit', 'Disconnect this phone', 'prefs-relay-logout-hint']);
+  assert.match(phone.$('prefs-relay-logout-hint').textContent, /pairing code/);
   await phone.open();
   assert.equal(phone.calls.length, 1, 'once proven, it is not asked again');
 
@@ -216,23 +205,9 @@ test('Settings: a paired phone gets the disconnect form; a demo, another host or
     ['http://192.168.1.20:1725/', () => Response.json({ paired: true })],
     ['file:///C:/scranton/visualizer/public/index.html', () => Response.json({ paired: true })],
   ]) {
-    const page = fakePage(href, { fetch });
+    const page = await settingsPage(href, { fetch });
     await page.open();
     assert.deepEqual([page.$('prefs-relay').hidden, page.$('prefs-relay-phone').hidden], [true, true], href);
     if (!href.startsWith('https:')) assert.equal(page.calls.length, 0, `${href}: never asked`);
   }
-});
-
-test('Settings markup: hidden until proven, and the disconnect is a plain form the relay answers', () => {
-  const box = html.match(/<fieldset class="exec" id="prefs-relay" hidden>[\s\S]*?<\/fieldset>/)?.[0];
-  assert.ok(box, 'the relay group starts hidden');
-  assert.match(box, /<legend>Phone relay<\/legend>/);
-  assert.match(box, /<div class="field" id="prefs-relay-local" hidden>/);
-  const phone = box.match(/<div class="field" id="prefs-relay-phone" hidden>[\s\S]*?<\/form>[\s\S]*?<\/div>/)?.[0];
-  assert.ok(phone, 'the phone part starts hidden');
-  assert.match(phone, /<form class="relay-logout" method="post" action="\/_relay\/logout">\s*<button type="submit" class="btn" aria-describedby="prefs-relay-logout-hint">Disconnect this phone<\/button>\s*<\/form>/);
-  assert.match(phone, /id="prefs-relay-logout-hint">[^<]+<\/span>/);
-  assert.match(box, /From a Scranton checkout/);
-  assert.match(box, /Windows desktop app, in PowerShell from its install folder/);
-  assert.match(readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8'), /\.relay-cmd \{[^}]*white-space: pre-wrap; overflow-wrap: anywhere;/);
 });

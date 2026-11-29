@@ -1,7 +1,7 @@
 // Voice dictation in the visualizer (.enma/voice-contract.md §1, §3, §5): the WAV the server takes, resampling in
 // the worklet and the offline fallback, the capture that lets go of the microphone, the mic control on every text
-// field (states, errors, Escape, the 5-minute stop, text at the cursor and never sent), the routes it calls, and
-// Settings -> Voice with a mocked API. A transcript is plain text from the server to the field.
+// field (states, errors, Escape, the 5-minute stop, text at the cursor and never sent) and the routes it calls
+// (Settings -> Voice is in voice-settings.test.js). A transcript is plain text from the server to the field.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,70 +12,17 @@ import {
 } from '../../visualizer/public/js/voice.js';
 import { startCapture, startLevelTest, resampleOffline, WORKLET_URL } from '../../visualizer/public/js/voice-audio.js';
 import { createDictation } from '../../visualizer/public/js/dictation.js';
-import { createVoiceSettings } from '../../visualizer/public/js/voice-panel.js';
-import { installDom, FakeEl } from './fixtures/fake-dom.js';
+import { installDom } from './fixtures/fake-dom.js';
+import { settle, FAST, PRECISE, FAST_HINT, PRECISE_HINT, status, missing, UNSUPPORTED, fakeTimers, fakeServer } from './fixtures/voice.js';
 
 const PUBLIC = new URL('../../visualizer/public/', import.meta.url);
 const html = readFileSync(new URL('index.html', PUBLIC), 'utf8');
 const MB = 1024 * 1024;
-const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r)); };
 const SCRIPT = '<script>alert(1)</script> & <img src=x onerror=alert(2)>';
-
-// the sizes pinned in voice-models.lock.json
-const FAST = { id: 'small-q5_1', label: 'Fast (small)', bytes: 190_085_487, installed: false };
-const PRECISE = { id: 'large-v3-turbo-q5_0', label: 'Precise (large-v3-turbo)', bytes: 574_041_195, installed: true };
-const FAST_HINT = 'Fast - default. About 4 s for 10 s of speech on the test machine.';
-const PRECISE_HINT = 'More precise, about 3x slower (about 11 s for 10 s of speech).';
-const status = (fields = {}) => ({ available: true, engine: { installed: true, version: '1.8.2' }, models: [FAST, PRECISE], model: PRECISE.id, language: 'auto', ...fields });
-const missing = (fields = {}) => status({ models: [FAST, { ...PRECISE, installed: false }], ...fields });
-const UNSUPPORTED = { available: false, reason: 'unsupported_platform', engine: { installed: false, version: null }, models: [], model: null, language: 'auto' };
 
 const u16 = (b, at) => b[at] | (b[at + 1] << 8);
 const u32 = (b, at) => (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
 const ascii = (b, at) => String.fromCharCode(...b.slice(at, at + 4));
-
-// Timers the test fires by hand: run(ms) calls every timer of that delay; now is the clock micView reads.
-function fakeTimers() {
-  let id = 0;
-  const all = new Map();
-  const clock = {
-    now: 1_000_000,
-    setTimeout: (fn, ms) => { all.set(++id, { fn, ms, repeat: false }); return id; },
-    setInterval: (fn, ms) => { all.set(++id, { fn, ms, repeat: true }); return id; },
-    clearTimeout: (i) => all.delete(i),
-    clearInterval: (i) => all.delete(i),
-    pending: (ms) => [...all.values()].filter((t) => t.ms === ms).length,
-    run(ms) {
-      for (const [k, t] of [...all]) {
-        if (t.ms !== ms) continue;
-        if (!t.repeat) all.delete(k);
-        t.fn();
-      }
-    },
-  };
-  return clock;
-}
-
-// The voice routes. answer(call) may return a Response for a call it wants to decide; status() is the document.
-function fakeServer(doc, answer = () => null) {
-  const calls = [];
-  const state = { doc };
-  const fetcher = async (url, init = {}) => {
-    const call = { url, method: init.method ?? 'GET', headers: init.headers, body: init.body, credentials: init.credentials, signal: init.signal };
-    calls.push(call);
-    const custom = await answer(call, state);
-    if (custom) return custom;
-    if (url === '/api/voice/status') return typeof state.doc === 'number' ? new Response('', { status: state.doc }) : Response.json(state.doc);
-    if (url === '/api/voice/settings') {
-      state.doc = { ...state.doc, ...JSON.parse(init.body) };
-      return Response.json(state.doc);
-    }
-    if (url.startsWith('/api/voice/models/')) return new Response(null, { status: call.method === 'DELETE' ? 204 : 202 });
-    if (url.startsWith('/api/voice/transcribe')) return Response.json({ text: 'login bug', language: 'en', durationMs: 1200, model: PRECISE.id });
-    return new Response('', { status: 404 });
-  };
-  return { fetcher, calls, state, voiceCalls: (path) => calls.filter((c) => c.url.startsWith(path)) };
-}
 
 // A capture as voice-audio.js hands it out; level() and end() play the microphone.
 function fakeAudio({ fail = null, stopFail = null, wav = encodeWav(new Int16Array(VOICE_RATE)) } = {}) {
@@ -481,7 +428,7 @@ test('mic: a transcript with <script> is the field\'s plain text value, nothing 
   assert.equal(ta.value, SCRIPT);
   assert.deepEqual(ta.childNodes, [], 'no element was made of it');
   assert.equal(m.note.textContent, 'Text inserted. Review it, then send.');
-  for (const f of ['dictation.js', 'voice.js', 'voice-panel.js', 'voice-audio.js']) {
+  for (const f of ['dictation.js', 'voice.js', 'voice-settings-store.js', 'voice-audio.js']) {
     assert.doesNotMatch(readFileSync(new URL(`js/${f}`, PUBLIC), 'utf8'), /innerHTML|insertAdjacentHTML|outerHTML|DOMParser/, f);
   }
 });
@@ -707,174 +654,30 @@ test('mic: hidden when status says unavailable, when the server has no voice rou
   assert.equal(r.parts('f-request').host.hidden, false, 'a lost answer is no reason to hide');
 });
 
-// ------------------------------------------------------------ Settings -> Voice
-async function settings({ doc = status(), audio, confirm } = {}) {
-  const p = await page({ doc, targets: ['f-request'] });
-  const segs = ['auto', 'de', 'en'].map((v) => {
-    const b = new FakeEl();
-    b.dataset.value = v;
-    b.classList.add('seg');
-    b.closest = () => b;
-    return b;
-  });
-  p.$('prefs-voice-language').querySelectorAll = () => segs;
-  const asked = [];
-  const panel = createVoiceSettings({ voice: p.voice, audio, timers: p.clock, confirm: confirm ?? ((opts) => { asked.push(opts); }) });
-  await settle();
-  const rows = () => p.$('prefs-voice-models').childNodes.map((li) => {
-    const [label, actions] = li.childNodes;
-    const [radio, text] = label.childNodes;
-    const [get, progress, stop, del] = actions.childNodes;
-    const [meter, pct] = progress.childNodes;
-    return { li, radio, name: text.childNodes[0], hint: text.childNodes[2], about: text.childNodes[3], get, progress, stop, del, bars: meter.childNodes, pct };
-  });
-  return { ...p, segs, asked, panel, rows };
-}
-
-test('settings: availability, the language, the models with their sizes; changes POST /api/voice/settings', async () => {
-  const s = await settings();
-  assert.equal(s.$('prefs-voice-state').textContent, 'Ready: dictation runs offline with Precise (large-v3-turbo).');
-  assert.equal(s.$('prefs-voice-app').hidden, false);
-  assert.deepEqual(s.segs.map((b) => b.getAttribute('aria-pressed')), ['true', 'false', 'false']);
-  const [fast, precise] = s.rows();
-  assert.deepEqual([fast.name.textContent, fast.hint.textContent, fast.radio.checked, fast.get.hidden, fast.get.textContent, fast.del.hidden],
-    ['Fast (small)', '190 MB · not downloaded', false, false, 'Download (190 MB)', true]);
-  assert.deepEqual([precise.hint.textContent, precise.radio.checked, precise.get.hidden, precise.del.hidden, precise.progress.hidden],
-    ['574 MB · installed', true, true, false, true]);
-  assert.deepEqual([fast.about.textContent, fast.about.hidden, fast.about.className], [FAST_HINT, false, 'hint']);
-  assert.deepEqual([precise.about.textContent, precise.about.hidden], [PRECISE_HINT, false]);
-  assert.equal(fast.radio.name, precise.radio.name);
-
-  await s.$('prefs-voice-language').fire('click', { target: s.segs[1] });
-  await settle();
-  const lang = s.server.voiceCalls('/api/voice/settings')[0];
-  assert.deepEqual([lang.method, lang.headers, JSON.parse(lang.body)], ['POST', { 'Content-Type': 'application/json', 'X-Scranton-Client': '1' }, { language: 'de' }]);
-  assert.deepEqual(s.segs.map((b) => b.getAttribute('aria-pressed')), ['false', 'true', 'false']);
-  assert.equal(s.voice.status().language, 'de', 'the mic buttons use it next');
-
-  fast.radio.checked = true;
-  await fast.radio.fire('change');
-  await settle();
-  assert.deepEqual(JSON.parse(s.server.voiceCalls('/api/voice/settings')[1].body), { model: 'small-q5_1' });
-  assert.equal(s.rows()[0].radio.checked, true);
-  assert.equal(s.$('prefs-voice-state').textContent, 'Download a speech model to dictate. Fast (small) is selected.');
-});
-
-test('settings: download with progress, polled every second, and cancel', async () => {
-  const s = await settings();
-  const total = FAST.bytes;
-  s.server.state.doc = status({ models: [{ ...FAST, download: { received: Math.ceil(total / 4), total } }, PRECISE] });
-  await s.rows()[0].get.fire('click');
-  await settle();
-  assert.deepEqual(s.server.voiceCalls('/api/voice/models/').map((c) => [c.url, c.method]), [['/api/voice/models/small-q5_1/download', 'POST']]);
-  let fast = s.rows()[0];
-  assert.deepEqual([fast.get.hidden, fast.progress.hidden, fast.stop.hidden, fast.pct.textContent, fast.progress.getAttribute('aria-valuenow'), fast.progress.getAttribute('role')],
-    [true, false, false, '25%', '25', 'progressbar']);
-  assert.equal(fast.bars.filter((b) => b.dataset.fill === 'full').length, 5);
-  assert.equal(s.$('prefs-voice-state').textContent, 'Downloading speech model: 25% (Fast (small))');
-  assert.equal(s.$('prefs-voice-state').dataset.tone, 'busy');
-
-  s.server.state.doc = status({ models: [{ ...FAST, download: { received: Math.ceil(total * 0.6), total } }, PRECISE] });
-  s.clock.run(1000);
-  await settle();
-  assert.equal(s.rows()[0].pct.textContent, '60%');
-
-  s.server.state.doc = status();
-  await s.rows()[0].stop.fire('click');
-  await settle();
-  assert.deepEqual(s.server.voiceCalls('/api/voice/models/').at(-1).method, 'DELETE');
-  assert.equal(s.$('prefs-voice-action').textContent, 'Download cancelled.');
-  fast = s.rows()[0];
-  assert.deepEqual([fast.get.hidden, fast.progress.hidden], [false, true]);
-
-  // a download that ends installed says so
-  s.server.state.doc = status({ models: [{ ...FAST, download: { received: 1, total } }, PRECISE] });
-  await s.rows()[0].get.fire('click');
-  await settle();
-  s.server.state.doc = status({ models: [{ ...FAST, installed: true }, PRECISE] });
-  s.clock.run(1000);
-  await settle();
-  assert.equal(s.$('prefs-voice-action').textContent, 'Fast (small) is ready. Dictation works offline now.');
-  assert.equal(s.clock.pending(1000), 0);
-});
-
-test('settings: delete asks first, then DELETE; a refusal is said', async () => {
-  const s = await settings();
-  await s.rows()[1].del.fire('click');
-  assert.equal(s.server.voiceCalls('/api/voice/models/').length, 0, 'nothing before the confirmation');
-  assert.deepEqual([s.asked[0].title, s.asked[0].ok], ['Delete Precise (large-v3-turbo)?', 'Delete model']);
-  assert.match(s.asked[0].detail, /574 MB/);
-  s.server.state.doc = missing();
-  const r = await s.asked[0].action();
-  await settle();
-  assert.deepEqual(s.server.voiceCalls('/api/voice/models/').map((c) => [c.url, c.method]), [['/api/voice/models/large-v3-turbo-q5_0/download', 'DELETE']]);
-  assert.equal(r.error, undefined);
-  assert.equal(s.rows()[1].get.hidden, false);
-
-  const fail = await page({ doc: status(), targets: [], answer: (call) => (call.method === 'DELETE' ? Response.json({ error: 'model in use' }, { status: 409 }) : null) });
-  const out = await fail.voice.remove(PRECISE.id);
-  assert.deepEqual(out, { ok: false, error: 'The model was not deleted: model in use' });
-});
-
-test('settings: the microphone test shows the level only and sends nothing', async () => {
-  let level = null;
-  let stops = 0;
-  const audio = { startLevelTest: async ({ onLevel }) => { level = onLevel; return { stop: () => { stops += 1; } }; } };
-  const s = await settings({ audio });
-  const before = s.server.calls.length;
-  const meter = s.$('prefs-voice-test-meter').childNodes;
-  assert.equal(meter.length, 20);
-  await s.$('prefs-voice-test').fire('click');
-  await settle();
-  assert.deepEqual([s.$('prefs-voice-test').textContent, s.$('prefs-voice-test').getAttribute('aria-pressed')], ['Stop test', 'true']);
-  level(1);
-  assert.equal(meter.filter((b) => b.dataset.fill === 'full').length, 20);
-  level(0.25);
-  assert.equal(meter.filter((b) => b.dataset.fill === 'full').length, 5);
-  await s.$('prefs-voice-test').fire('click');
-  assert.equal(stops, 1);
-  assert.equal(meter.filter((b) => b.dataset.fill === 'full').length, 0);
-  assert.equal(s.$('prefs-voice-test').textContent, 'Test microphone');
-  assert.equal(s.server.calls.length, before, 'no request at all');
-
-  // it lets go by itself, and when Settings closes
-  await s.$('prefs-voice-test').fire('click');
-  await settle();
-  s.clock.run(60_000);
-  assert.equal(stops, 2);
-  await s.$('prefs-voice-test').fire('click');
-  await settle();
-  s.panel.stop();
-  assert.equal(stops, 3);
-
-  const denied = await settings({ audio: { startLevelTest: async () => { throw Object.assign(new Error('x'), { name: 'NotAllowedError' }); } } });
-  await denied.$('prefs-voice-test').fire('click');
-  await settle();
-  assert.deepEqual([denied.$('prefs-voice-test-note').textContent, denied.$('prefs-voice-test-note').dataset.tone], [ERRORS.denied, 'error']);
-});
-
-test('settings: an unsupported platform says why and offers nothing', async () => {
-  const s = await settings({ doc: UNSUPPORTED });
-  assert.equal(s.$('prefs-voice-state').textContent, reasonText('unsupported_platform'));
-  assert.equal(s.$('prefs-voice-app').hidden, true);
-  assert.equal(s.$('prefs-voice-test').disabled, true);
-  assert.equal(s.parts('f-request').host.hidden, true);
-});
-
 // ------------------------------------------------------------ the page
 test('markup: every free-text field of the page has a mic host, hidden until status is known', () => {
   const areas = [...html.matchAll(/<textarea id="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(areas.sort(), ['chat-text', 'chat-view-input', 'context-notes', 'create-instruction', 'f-request', 'followup-text', 'hitl-text', 'pf-task', 'prompt-text', 'settings-instruction'].sort());
   for (const id of areas) assert.match(html, new RegExp(`<span class="dictate" data-dictate="${id}" hidden></span>`), id);
   assert.equal([...html.matchAll(/data-dictate="/g)].length, areas.length, 'one host each');
-  // the Pipeline plan comment is made by its view
-  const view = readFileSync(new URL('js/pipeline-view.js', PUBLIC), 'utf8');
-  assert.match(view, /const mic = el\('span', 'dictate'\);\s+mic\.dataset\.dictate = text\.id;\s+mic\.hidden = true;\s+field\.append\(label, text, mic\);/);
-  const group = html.match(/<fieldset class="exec" id="prefs-voice" hidden>[\s\S]*?<\/fieldset>/)?.[0];
-  assert.ok(group, 'Settings has a Voice group');
-  assert.match(group, /<legend>Voice<\/legend>/);
-  for (const [v, label] of [['auto', 'Auto'], ['de', 'Deutsch'], ['en', 'English']]) assert.match(group, new RegExp(`data-value="${v}"[^>]*>${label}</button>`));
-  assert.match(group, /id="prefs-voice-state" role="status" aria-live="polite"/);
-  assert.match(group, /Nothing is recorded or sent\./);
-  assert.match(readFileSync(new URL('js/main.js', PUBLIC), 'utf8'), /createSettings\(\{ voice: createDictation\(\)/);
+  // the islands render their own hosts; dictation.js finds them as they appear (MutationObserver)
+  const src = new URL('../src/', PUBLIC);
+  const islands = Object.fromEntries(['agents/agents-drawer.jsx', 'context/context-drawer.jsx', 'run/run-drawer.jsx', 'control/panels.jsx', 'thread/followup.jsx', 'chat/steer-composer.jsx'].map((f) => [f, readFileSync(new URL(f, src), 'utf8')]));
+  const inIslands = [];
+  for (const [file, text] of Object.entries(islands)) {
+    for (const [, id] of text.matchAll(/<TextArea id="([^"]+)"/g)) {
+      inIslands.push(id);
+      assert.match(text, new RegExp(`<span className="dictate" data-dictate="${id}" hidden />`), `${file}: ${id}`);
+    }
+  }
+  // the steering composer is one view for two mounts: its field and its mic host take the mount's text id
+  const steer = islands['chat/steer-composer.jsx'];
+  assert.match(steer, /<TextArea id=\{ids\.text\} /);
+  assert.match(steer, /<span className="dictate" data-dictate=\{ids\.text\} hidden \/>/);
+  assert.match(readFileSync(new URL('js/chat-panel.js', PUBLIC), 'utf8'), /text: 'chat-text'/);
+  assert.match(readFileSync(new URL('js/main.js', PUBLIC), 'utf8'), /text: 'chat-view-input'/);
+  inIslands.push('chat-text', 'chat-view-input');
+  assert.deepEqual([...areas, ...inIslands].sort(), ['chat-text', 'chat-view-input', 'context-notes', 'create-instruction', 'f-request', 'followup-text', 'hitl-text', 'pf-task', 'prompt-text', 'settings-instruction'].sort());
+  // the Pipeline plan comment is made by its view (an island), its mic host right after it
+  const view = readFileSync(new URL('pipeline/pipeline-view.jsx', src), 'utf8');
+  assert.match(view, /<textarea className="pv-comment" id="pv-plan-comment"[^]*?\/>\s*\{\/\*[^*]*\*\/\}\s*<span className="dictate" data-dictate="pv-plan-comment" hidden \/>/);
 });
