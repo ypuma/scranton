@@ -11,6 +11,7 @@ import { createModelPickerStore } from './model-picker-store.js';
 import { accountsMissing } from './accounts.js';
 import { createAgentsPanel } from './agents-panel.js';
 import { createDreamingPanel } from './dreaming-panel.js';
+import { createSkillsStore } from './skills-store.js';
 import { createContextPanel } from './context-panel.js';
 import { createUndo } from './undo-panel.js';
 import { createApprovals } from './approval-panel.js';
@@ -442,6 +443,13 @@ const dreams = createDreamingPanel({
   announce: (text) => { $('control-announcer').textContent = text; },
 });
 island('dreams').then((mount) => mount($('dreams-island'), { store: dreams.store }));
+// a project's Pipeline skills: opened from the sidebar next to Dreams, Registry only
+const skills = createSkillsStore({
+  confirm: control.confirm,
+  getProjects: () => nav?.doc() ?? null,
+  announce: (text) => { $('control-announcer').textContent = text; },
+});
+island('skills').then((mount) => mount($('skills-island'), { store: skills }));
 // what the next turn of the chat on screen receives: the line in the follow-up composer and its drawer
 const context = createContextPanel({
   getProjects: () => nav?.doc() ?? null,
@@ -575,6 +583,7 @@ nav = createNav({
   // a chat removed elsewhere (or the one on screen) moves the page to another one
   onProjects: (doc) => {
     dreams.projects(doc);
+    skills.projects(doc);
     // a run of the chat on screen that finished shows here first, for either engine
     context.projects(doc);
     undo.projects(doc);
@@ -596,6 +605,7 @@ nav = createNav({
   },
   announce: (text) => { $('control-announcer').textContent = text; },
   openDreams: (projectId) => dreams.open(projectId),
+  openSkills: (projectId) => skills.open(projectId),
 });
 island('nav-dialogs').then((mount) => mount($('nav-dialogs-island'), { nav }));
 island('sidebar').then((mount) => mount($('sidebar-island'), { nav }));

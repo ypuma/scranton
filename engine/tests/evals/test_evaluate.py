@@ -270,5 +270,8 @@ def test_baseline_fulfils_project_wide_context(evaluated):
     assert {(r["kind"], r["path"]) for r in turn["context_requests"]} >= {("search", ""), ("list", "")}
     registry = _rows(directory / "evidence.jsonl")
     assert {r["query"] for r in registry if r["kind"] == "context" and r["path"] == "" and r["ok"]} >= {"", "add"}
-    assert any(r["type"] == "context" and r["data"] == {"requests": 3, "fulfilled": 3} for r in _rows(directory / "events.jsonl"))
+    # asked (what was fulfilled) is an additive field of the context event.
+    assert any(r["type"] == "context" and r["data"] == {"requests": 3, "fulfilled": 3, "asked": [
+        {"kind": "search", "path": "", "query": "add"}, {"kind": "list", "path": ""}, {"kind": "read", "path": "calculator.py"}]}
+        for r in _rows(directory / "events.jsonl"))
     assert any(r.get("role") == "planner" and r["accepted"] and not r["violations"] for r in _rows(directory / "grounding.jsonl"))

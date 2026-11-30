@@ -42,15 +42,18 @@ def base_config(pack: Pack, path: Path | None, models: str, real_calls: bool, *,
         cfg = load_config(path)
     else:
         cfg = EngineConfig.model_validate({"models": {r: {"provider": "scripted", "model": "eval", "script_path": "unused"} for r in ("planner", "implementer", "reviewer")}, "allow_no_checks": True})
-    roles = ["planner", "implementer", "reviewer", *(["refiner"] if refiner else [])]
     if models == "config":
-        for role in roles:
-            model = getattr(cfg.models, role, None)
-            if model is None:
-                raise invalid(f"--models config requires models.{role}")
-            if model.provider != "scripted" and not real_calls:
-                raise invalid("Non-scripted models require explicit --real-calls")
+        check_models(cfg, ["planner", "implementer", "reviewer", *(["refiner"] if refiner else [])], real_calls)
     return cfg
+
+
+def check_models(cfg: EngineConfig, roles: list[str], real_calls: bool) -> None:
+    for role in roles:
+        model = getattr(cfg.models, role, None)
+        if model is None:
+            raise invalid(f"--models config requires models.{role}")
+        if model.provider != "scripted" and not real_calls:
+            raise invalid("Non-scripted models require explicit --real-calls")
 
 
 def python_command(mode: str) -> list[str]:
@@ -61,7 +64,8 @@ def expand_python(argv: list[str], mode: str) -> list[str]:
     return [part for arg in argv for part in (python_command(mode) if arg == "{python}" else [arg])]
 
 
-def task_config(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, models: str, graph: Graph | None) -> EngineConfig:
+def task_config(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, models: str, graph: Graph | None,
+                skills: Path | None = None) -> EngineConfig:
     updates: dict[str, Any] = {"checks": [c.model_copy(update={"argv": expand_python(c.argv, cfg.sandbox.mode)}) for c in task.checks], "allow_no_checks": False,
         "approvals": cfg.approvals.model_copy(update={"plan": "always"})}
     if models == "scripted":
@@ -79,6 +83,12 @@ def task_config(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, mode
         updates["procedure"] = cfg.procedure.model_copy(update={"enabled": True, "graph": str(path)})
     else:
         updates["procedure"] = cfg.procedure.model_copy(update={"enabled": False})
+    if skills is not None:
+        # Forced: every trial and active skill is shown and the rollout records no experience.
+        updates["skills"] = cfg.skills.model_copy(update={"enabled": True, "library": str(Path(skills).absolute()), "force": True})
+    else:
+        # Evaluation never writes learning evidence: an operator config's library is neither pinned nor fed.
+        updates["skills"] = cfg.skills.model_copy(update={"enabled": False})
     return cfg.model_copy(update=updates)
 
 
@@ -123,12 +133,13 @@ def expectation(task: Task, result: dict[str, Any]) -> bool:
         and (expect.min_adjusted is None or result["adjusted"] >= expect.min_adjusted))
 
 
-def evaluate_task(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, *, models: str, graph: Graph | None, trust_host: bool, deadline: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def evaluate_task(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, *, models: str, graph: Graph | None, trust_host: bool,
+                  deadline: float | None = None, skills: Path | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     directory.mkdir()
     source = directory / "source"
     copy_workspace(local(pack.root, task.fixture), source, None, exclude_state=False)
     WorkspaceRepo.init(source).commit_all("Evaluation fixture")
-    visible = task_config(pack, task, cfg, directory, models, graph)
+    visible = task_config(pack, task, cfg, directory, models, graph, skills)
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -154,7 +165,8 @@ def evaluate_task(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, *,
 
 
 def evaluate(pack: Pack, out: Path, *, cfg: EngineConfig, graph: Graph | None = None, tasks: str | None = None,
-             split: str = "all", models: str = "scripted", trust_host: bool = False, deadline: float | None = None) -> dict[str, Any]:
+             split: str = "all", models: str = "scripted", trust_host: bool = False, deadline: float | None = None,
+             skills: Path | None = None) -> dict[str, Any]:
     selected = select(pack, tasks, split)
     validate_trust(cfg, trust_host)
     out = output_dir(out, pack)
@@ -164,7 +176,7 @@ def evaluate(pack: Pack, out: Path, *, cfg: EngineConfig, graph: Graph | None = 
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Evolution deadline between tasks")
         result, meta = evaluate_task(pack, task, cfg, out / task.id, models=models, graph=graph,
-                                     trust_host=trust_host, deadline=deadline)
+                                     trust_host=trust_host, deadline=deadline, skills=skills)
         results.append(result)
         metadata.append(meta)
     scored = {"schema": 1, "pack": pack.manifest.name, "graph_digest": digest(graph) if graph else None,

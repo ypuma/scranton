@@ -1,4 +1,5 @@
 """Fixed graph with visible bounded loops, read-only fan-out and one terminal node."""
+import json
 import time
 from collections.abc import Callable
 from typing import Any, TypedDict, cast
@@ -16,8 +17,16 @@ from scranton_pipeline.nodes.planner import plan
 from scranton_pipeline.observability import write_status
 from scranton_pipeline.report import finalize_out_of_band, make_status
 from scranton_pipeline.state import PipelineState, merge_counters
+from scranton_pipeline.tools.secrets import Redactor
 
 Node = Callable[[PipelineState, Dependencies], dict[str, Any]]
+
+
+def feedback_summary(feedback: dict[str, Any], redactor: Redactor) -> str:
+    """Bounded digest of failure feedback for skill learning; redacted before clipping so no secret is cut in half."""
+    details = [d if isinstance(d, str) else json.dumps(d, sort_keys=True, ensure_ascii=False) for d in feedback.get("details") or []]
+    parts = [redactor.redact(str(feedback.get("message", "")))[:300], *(redactor.redact(d)[:200] for d in details[:3])]
+    return " | ".join(p for p in parts if p)[:800]
 
 
 def instrument(name: str, fn: Node, deps: Dependencies) -> Callable[[PipelineState], dict[str, Any]]:
@@ -57,6 +66,9 @@ def instrument(name: str, fn: Node, deps: Dependencies) -> Callable[[PipelineSta
         if name == "lane_finish":
             update["lanes"][state["lane"]["step_id"]]["active_seconds"] = elapsed + duration
         update["history"] = [{"node": name, "duration_s": duration}]
+        if isinstance(update.get("feedback"), dict) and update["feedback"]:
+            deps.events.emit("feedback", node=name, kind=str(update["feedback"].get("kind", "")),
+                             summary=feedback_summary(update["feedback"], deps.redactor))
         deps.events.emit("node_finished", node=name, duration_s=duration)
         if name != "finalize" and not state.get("lane"):
             visible = cast(PipelineState, {**state, **update,

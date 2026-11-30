@@ -580,6 +580,7 @@ src/scranton_pipeline/
   guidance.py                    Situationslokalisierung und gepinnte Guidance
   procedure/                     Graphschema, Validierung, Rendering, default.json
   evals/                         Packvalidierung, Hidden Checks, Offline-Evolution, packs/core
+  skills/                        Skill-Bibliothek: Arme je Lauf, Erfahrung, Entscheidungen, Lernzyklus (docs/SKILLS.md)
   waves.py                       reine Dependency-/Waveberechnung
   routing.py                     reine konditionale Entscheidungen
   limits.py                      berechnete Rekursionsreserve

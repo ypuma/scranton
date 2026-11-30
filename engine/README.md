@@ -286,6 +286,7 @@ Bei aktivierter Guidance muss der Graph das [Graphschema und die Validierungsreg
 | `sandbox check [--image NAME]` | JSON `{docker:{available,version,reason},image:{name,present},default_image}`; auch fehlendes Docker/Image ist ein beantworteter Probe, Exit 0 |
 | `sandbox check --mode scranton [--windows-mode low\|strict]` | JSON `{native:{platform,low:<probe>,strict:<probe>}}`; ohne `--windows-mode` beide Windows-Modi prüfen |
 | `sandbox build [--image NAME]` | Paketierten Dockerfile bauen; nur `scranton-pipeline-sandbox:<tag>`; Buildlogs stderr, eine JSON-Zeile `{built,image,reason}` stdout; Exit 0 oder 5 |
+| `skills status\|learn\|journal\|rollback\|approve\|reject\|disable\|lock\|unlock\|configure --library DIR ...` | Skill-Bibliothek: aus abgeschlossenen Läufen lernen, Entscheidungen nachvollziehen und zurücknehmen; eine JSON-Zeile. Regeln, Optionen und Grenzen: [docs/SKILLS.md](../docs/SKILLS.md) |
 | `version` | Engine-/Python-/LangGraph-Version als JSON |
 
 `--parent-guard` bei run/demo/resume/cancel ist für Supervisoren: stdin bleibt offen; EOF oder `stop` fordert Suspend an. Interaktives `resume` nicht unnötig damit starten. stdout liefert pro erfolgreicher Statusoperation genau eine JSON-Zeile; `graph` liefert Text, argparse-Hilfe ist ebenfalls keine Statuszeile. Diagnosen gehen nach stderr.

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from scranton_pipeline.agents.gateway import json_system
 from scranton_pipeline.config import EngineConfig
 from scranton_pipeline.grounding import diff_hunks
+from scranton_pipeline.guidance import situation
 from scranton_pipeline.guidance import text as guidance_text
 from scranton_pipeline.history import conversation_context_block, history_block
 from scranton_pipeline.models import (
@@ -21,6 +22,7 @@ from scranton_pipeline.models import (
 )
 from scranton_pipeline.nodes.common import planning_key, scope_id
 from scranton_pipeline.procedure import Graph
+from scranton_pipeline.skills import runtime as skills_runtime
 from scranton_pipeline.state import PipelineState, initial_planning
 from scranton_pipeline.tools.context import eviction_index, unique_evidence
 
@@ -48,6 +50,8 @@ class Prompt:
     unverifiable: list[str] = field(default_factory=list)
     guidance_bytes: int = 0
     instructions_bytes: int = 0
+    skills: list[str] = field(default_factory=list)
+    skills_bytes: int = 0
 
     @property
     def shown(self) -> list[str]:
@@ -86,7 +90,13 @@ def fresh_evidence(state: PipelineState, cfg: EngineConfig, key: str) -> list[di
     return result
 
 
-def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg: EngineConfig, *, guidance: str = "", answers: bool = False, reserved_bytes: int = 0, instructions: str = "") -> Prompt:
+def skills_text(pinned: skills_runtime.Pinned | None, role: str, state: PipelineState, cfg: EngineConfig) -> tuple[str, list[str]]:
+    if pinned is None or not cfg.skills.enabled:
+        return "", []
+    return skills_runtime.text(pinned, situation(role, state), cfg.skills.max_bytes)
+
+
+def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg: EngineConfig, *, guidance: str = "", answers: bool = False, reserved_bytes: int = 0, instructions: str = "", skills: tuple[str, list[str]] = ("", [])) -> Prompt:
     system = f"{PROMPT_VERSION}: {role}\n{RULES}"
     schemas: dict[str, type[BaseModel]] = {"planner": PlannerTurn, "implementer": ImplementerTurn, "reviewer": Review}
     schema = schemas[role.split(":")[0]]
@@ -105,6 +115,14 @@ def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg
             lines.pop()
         if len(lines) >= 2:
             advice = "\n" + block("guidance", {"guidance": "\n".join(lines)})
+    # Learned skills have their own allowance on top of max_prompt_bytes; one skill per line, cut whole.
+    learned, learned_ids = "", list[str]()
+    if skills[0] and cfg.skills.enabled:
+        lines = skills[0].split("\n")
+        while len(lines) >= 2 and len(("\n" + block("skills", {"skills": "\n".join(lines)})).encode()) > cfg.skills.max_bytes:
+            lines.pop()
+        if len(lines) >= 2:
+            learned, learned_ids = "\n" + block("skills", {"skills": "\n".join(lines)}), skills[1][:len(lines) - 1]
     # Controls precede bulk task/repository/check data even at the final byte cut.
     data = {**{k: data[k] for k in ("feedback", "validation_feedback", "guidance", "context_rounds_left", "replan_reason", "criteria") if k in data}, **data}
     data = dict(data)
@@ -118,7 +136,8 @@ def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg
         candidates = [*entries, *[r for k in ("baseline", "checks", "replan_checks", "hunks") for r in (data.get(k) or []) if "evidence_id" in r]]
         kept = [r for r in candidates if r.get("evidence_id") and json.dumps(r, ensure_ascii=True) in user]
         unavailable = [i["request"]["path"] for i in evidence if i.get("python_read") and (i not in kept or not i.get("ok") or i.get("truncated"))]
-        return Prompt(system, user + advice, kept, sorted(set(unavailable)), len(advice.encode()), len(instructions_block.encode()))
+        return Prompt(system, user + advice + learned, kept, sorted(set(unavailable)), len(advice.encode()), len(instructions_block.encode()),
+                      learned_ids, len(learned.encode()))
     while True:
         user = marker + block("request", data) + "\n" + "\n".join(block(str(i.get("request", {})), i) for i in entries)
         if len(user.encode()) <= cap:
@@ -132,7 +151,7 @@ def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg
             return finish((encoded[:max(0, cap - len(tail))] + tail).decode("utf-8", errors="ignore"))
 
 
-def build_planner_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None) -> Prompt:
+def build_planner_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None, skills: skills_runtime.Pinned | None = None) -> Prompt:
     repo = state.get("repo") or {}
     overview = {k: repo.get(k) for k in ("tree", "languages", "manifests", "readme_excerpt", "suggested_checks", "truncated")}
     overview["file_count"] = len(repo.get("files", []))
@@ -164,17 +183,17 @@ def build_planner_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Grap
         "task": state["task"], "baseline": state.get("baseline"), "replan_checks": brief.get("checks", []),
         "repo": overview, "previous_plan": state.get("previous_plan"),
         "feedback": state.get("feedback"), "context_rounds_left": max(0, cfg.limits.max_plan_context_rounds - state.get("counters", {}).get(planning_key(state, "context"), 0)),
-    }, fresh_evidence(state, cfg, "plan_evidence"), cfg, instructions=state.get("instructions", {}).get("block", ""), reserved_bytes=reserved, answers=initial_planning(state), guidance=guidance_text(graph, "planner", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "")
+    }, fresh_evidence(state, cfg, "plan_evidence"), cfg, instructions=state.get("instructions", {}).get("block", ""), reserved_bytes=reserved, answers=initial_planning(state), guidance=guidance_text(graph, "planner", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "", skills=skills_text(skills, "planner", state, cfg))
     if history:
-        # Guidance has a separate allowance; history never borrows it.
-        room = cfg.limits.max_prompt_bytes - len((prompt.system + prompt.user).encode()) + prompt.guidance_bytes + prompt.instructions_bytes
+        # Guidance and skills have separate allowances; history never borrows them.
+        room = cfg.limits.max_prompt_bytes - len((prompt.system + prompt.user).encode()) + prompt.guidance_bytes + prompt.instructions_bytes + prompt.skills_bytes
         budget = history.get("budget")
         history_cap = min(budget["history_bytes"], cfg.limits.max_prompt_bytes // 4) if budget else min(12000, cfg.limits.max_prompt_bytes // 8)
         context_cap = min(budget["context_bytes"], cfg.limits.max_prompt_bytes // 8) if budget else min(4000, cfg.limits.max_prompt_bytes // 32)
         section = history_block(history, min(history_cap, room) - len(policy.encode()))
         if section:
             prompt.user += policy + section
-        room = cfg.limits.max_prompt_bytes - len((prompt.system + prompt.user).encode()) + prompt.guidance_bytes + prompt.instructions_bytes
+        room = cfg.limits.max_prompt_bytes - len((prompt.system + prompt.user).encode()) + prompt.guidance_bytes + prompt.instructions_bytes + prompt.skills_bytes
         omitted = "\n[TRUNCATED: historical data omitted; live prompt has priority]" if not section and (history["runs"] or history.get("project_memory")) else ""
         if len(omitted.encode()) > min(room, 12000, cfg.limits.max_prompt_bytes // 8):
             omitted = ""
@@ -186,7 +205,7 @@ def build_planner_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Grap
     return prompt
 
 
-def build_implementer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None) -> Prompt:
+def build_implementer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None, skills: skills_runtime.Pinned | None = None) -> Prompt:
     plan = state.get("plan") or {}
     index = state.get("step_index", -1)
     steps = plan.get("steps", [])
@@ -197,10 +216,10 @@ def build_implementer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: 
         "review": state.get("review") if state.get("mode") == "revision" else None,
         "integration_steps": [steps[i] for i in state["wave"]["indices"]] if state.get("mode") == "integration" else None,
         "feedback": state.get("feedback"), "context_rounds_left": max(0, cfg.limits.max_step_context_rounds - state.get("counters", {}).get(f"context:{scope}", 0)),
-    }, fresh_evidence(state, cfg, "step_evidence"), cfg, instructions=state.get("instructions", {}).get("block", ""), guidance=guidance_text(graph, "implementer", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "")
+    }, fresh_evidence(state, cfg, "step_evidence"), cfg, instructions=state.get("instructions", {}).get("block", ""), guidance=guidance_text(graph, "implementer", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "", skills=skills_text(skills, "implementer", state, cfg))
 
 
-def build_reviewer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None) -> Prompt:
+def build_reviewer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Graph | None = None, skills: skills_runtime.Pinned | None = None) -> Prompt:
     plan = state.get("plan") or {}
     return bounded("reviewer: independently assess exactly review-verified criteria; never trust implementer reasoning", {
         "task": state["task"], "summary": plan.get("summary"), "criteria": [c for c in plan.get("acceptance_criteria", []) if c["verified_by"] == "review"],
@@ -209,4 +228,4 @@ def build_reviewer_prompt(state: PipelineState, cfg: EngineConfig, *, graph: Gra
         "files": (state.get("delivery") or {}).get("files", []),
         "deviations": state.get("deviations", []), "checks": state.get("checks", []),
         "validation_feedback": state.get("feedback") if (state.get("feedback") or {}).get("kind") == "output_invalid" else None,
-    }, [], cfg, instructions=state.get("instructions", {}).get("block", ""), guidance=guidance_text(graph, "reviewer", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "")
+    }, [], cfg, instructions=state.get("instructions", {}).get("block", ""), guidance=guidance_text(graph, "reviewer", state, hops=cfg.procedure.hops, max_bytes=cfg.procedure.max_bytes) if cfg.procedure.enabled else "", skills=skills_text(skills, "reviewer", state, cfg))

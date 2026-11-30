@@ -21,7 +21,8 @@ const More = () => <span aria-hidden="true">⋯</span>;
 const TONE = { running: 'var(--color-text-info)', needs_human: 'var(--color-text-warning)', failed: 'var(--color-text-error)', done: 'var(--color-text-success)' };
 const actionsId = (kind, p, c) => (kind === 'project' ? `nav-act-p-${p.id}` : `nav-act-c-${p.id}-${c.id}`.replace(/[^A-Za-z0-9_-]/g, '_'));
 
-// the "..." row of a project or chat: Rename and Remove where the server can, Dreams for a project
+// the "..." row of a project or chat: Rename and Remove where the server can, Dreams for a project, and its Pipeline
+// Skills on a Registry server
 function ActionsRow({ id, kind, item, project, s, act }) {
   const target = { project: project.id, chat: kind === 'chat' ? item.id : null };
   return (
@@ -41,6 +42,9 @@ function ActionsRow({ id, kind, item, project, s, act }) {
             aria-disabled={s.dreamsBlock ? true : undefined} onClick={() => act.row('dreams', kind, target, s.dreamsBlock)} />
           {s.dreamsBlock && <Text type="supporting">{s.dreamsBlock}</Text>}
         </>
+      )}
+      {kind === 'project' && s.skills && !s.single && (
+        <Button size="sm" label="Skills" aria-label={`Pipeline skills of ${project.name}`} data-act="skills" aria-haspopup="dialog" onClick={() => act.row('skills', kind, target)} />
       )}
     </HStack>
   );

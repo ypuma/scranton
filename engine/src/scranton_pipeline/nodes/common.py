@@ -1,4 +1,5 @@
 """Explicit runtime dependencies shared by the fixed graph nodes."""
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from scranton_pipeline.agents.gateway import ModelGateway
 from scranton_pipeline.config import DEFAULT_PROTECTED, DEFAULT_WRITE_PROTECTED, EngineConfig
 from scranton_pipeline.observability import EventLog, UsageLedger
 from scranton_pipeline.procedure import Graph
+from scranton_pipeline.skills.runtime import Pinned
 from scranton_pipeline.state import PipelineState, current_step
 from scranton_pipeline.tools.fs import PathPolicy
 from scranton_pipeline.tools.git import WorkspaceRepo
@@ -25,6 +27,7 @@ class Dependencies:
     stop: StopSignal
     redactor: Redactor
     procedure: Graph | None = field(default=None, kw_only=True)
+    skills: Pinned | None = field(default=None, kw_only=True)
     trust_host: bool = False
     checkpointer: Any = None
     git_warning_emitted: bool = False
@@ -39,11 +42,14 @@ class Dependencies:
             backend = describe_native(self.cfg.sandbox, ready=self.native_ready)["backend"]
             self.events.emit("sandbox_failed", node=node, mode="scranton", backend=backend, code=code, message=str(exc))
 
-    def procedure_event(self, role: str, state: PipelineState) -> None:
+    def procedure_event(self, role: str, state: PipelineState, skills: Sequence[str] = ()) -> None:
         from scranton_pipeline.guidance import situation
         active = situation(role, state)
-        self.events.emit("procedure", role=role, scope=f"plan:r{state.get('plan_revision', 0)}" if role == "planner" else f"review:{state.get('review_round', 0)}" if role == "reviewer" else scope_id(state), situation=active,
+        scope = f"plan:r{state.get('plan_revision', 0)}" if role == "planner" else f"review:{state.get('review_round', 0)}" if role == "reviewer" else scope_id(state)
+        self.events.emit("procedure", role=role, scope=scope, situation=active,
                          matched=self.procedure is not None and any(n.id == active for n in self.procedure.nodes))
+        if self.skills is not None:
+            self.events.emit("skills", role=role, scope=scope, situation=active, shown=list(skills))
 
     def policy(self) -> PathPolicy:
         return PathPolicy(self.workspace, [*DEFAULT_PROTECTED, *self.cfg.policy.protected_paths],

@@ -9,7 +9,8 @@ import { listRestorePoints, undoRun } from '../core/restore-points.js';
 import { readRunDiff } from '../core/worktree.js';
 import { isLoopbackAddress } from '../core/network.js';
 import { createControl, readBody, json } from './control.js';
-import { createPipelineSupervisor } from '../core/pipeline-supervisor.js';
+import { createPipelineSupervisor, skillLibrary } from '../core/pipeline-supervisor.js';
+import { engineArgs, SkillsUsageError } from '../core/skills-cli.js';
 import { resolveReflectionModel } from '../core/dreaming-reflection-sources.js';
 import { getAuthService } from '../core/auth.js';
 import { loadConfig, PACKAGE_ROOT } from '../core/config.js';
@@ -19,6 +20,7 @@ import { UNKNOWN_RECIPIENT } from '../core/context/limits.js';
 import { createAgentRoutes } from './agent-routes.js';
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
+const SKILL_POSTS = ['on', 'off', 'learn', 'rollback', 'approve', 'reject', 'disable', 'lock', 'unlock'];
 export function authorize(req) {
   const host = String(req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
   if (!isLoopbackAddress(req.socket.remoteAddress) || !(host === 'localhost' || isLoopbackAddress(host)) || req.headers['x-scranton-client'] !== '1') throw fail(403, 'Forbidden');
@@ -292,9 +294,10 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       const alias = registry && (agentPath || ['/events', '/api/live', '/api/state', '/api/runs', '/api/chat', '/api/hitl', '/api/stop', '/api/runs/stop', '/api/runs/release', '/api/control'].includes(pathname));
       const dreamPath = /^\/api\/projects\/([^/]+)\/dreaming(?:\/(preview|sweep|settings|rollback|proposal|propose|proposal\/apply|proposal\/reject|cancel))?$/.exec(pathname);
       const contextPath = /^\/api\/projects\/([^/]+)\/context(?:\/(.*))?$/.exec(pathname);
+      const skillsPath = /^\/api\/projects\/([^/]+)\/skills(\/journal)?$/.exec(pathname);
       const detectPath = /^\/api\/projects\/([^/]+)\/pipeline\/detect$/.exec(pathname);
       const busyPath = pathname === '/api/app/busy';
-      if (!busyPath && !scopedPath && !chatRoute && !projectsRoute && !alias && !agentPath && !['/api/runs', '/api/pipeline', '/api/pipeline/sandbox/build'].includes(pathname) && !detectPath && !dreamPath && !contextPath) return false;
+      if (!busyPath && !scopedPath && !chatRoute && !projectsRoute && !alias && !agentPath && !['/api/runs', '/api/pipeline', '/api/pipeline/sandbox/build'].includes(pathname) && !detectPath && !dreamPath && !contextPath && !skillsPath) return false;
       if (!registry && (contextPath || scopedPath?.[3] === '/context' || scopedPath?.[3].startsWith('/context/'))) throw fail(404, 'Not found');
       if (!registry && !scopedPath && !chatRoute && !projectsRoute && pathname === '/api/runs' && req.method !== 'GET') return false;
       authorize(req);
@@ -349,6 +352,37 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
           : action === 'cancel' ? dream.cancelReflection() : dream[action]();
         nextDream.delete(dreamPath[1]);
         json(res, 200, result); return true;
+      }
+      if (skillsPath) {
+        if (!registry) throw fail(409, 'single_mode');
+        const project = registry.getProject(skillsPath[1]), journal = Boolean(skillsPath[2]);
+        // No library.json means recording only; "on" and "off" create it, status and learn read without creating it.
+        const { library, enabled, recording } = skillLibrary(dataDir, project.id);
+        if (req.method === 'GET') {
+          const query = new URL(req.url, 'http://localhost').searchParams;
+          if ([...query.keys()].some((k) => !journal || k !== 'limit') || query.getAll('limit').length > 1) throw fail(400, 'Unexpected query parameter');
+          if (!journal) {
+            const { learning, lastLearn } = pipeline.skills(project.id);
+            json(res, 200, { library, enabled, recording, learning, lastLearn, status: await pipeline.skillsCommand(['status', '--library', library]) }); return true;
+          }
+          const limit = query.get('limit') ?? '50';
+          if (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) throw fail(400, 'limit must be an integer from 1 to 200');
+          if (!enabled) throw fail(409, 'Skill learning is not on for this project');
+          json(res, 200, await pipeline.skillsCommand(engineArgs('journal', library, { limit: String(Number(limit)) }))); return true;
+        }
+        if (journal || req.method !== 'POST') throw fail(404, 'Not found');
+        const body = await readBody(req);
+        if (Object.keys(body).some((key) => !['action', 'id', 'mode', 'to'].includes(key))) throw fail(400, 'Unexpected request field');
+        if (!SKILL_POSTS.includes(body.action)) throw fail(400, `action must be one of: ${SKILL_POSTS.join(', ')}`);
+        if (body.id !== undefined && (typeof body.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.id))) throw fail(400, 'Invalid skill ID');
+        if (body.mode !== undefined && typeof body.mode !== 'string') throw fail(400, 'Invalid mode');
+        if (body.to !== undefined && (!Number.isSafeInteger(body.to) || body.to < 0)) throw fail(400, 'to must be an integer of at least 0');
+        let argv;
+        try { argv = engineArgs(body.action, library, { id: body.id, mode: body.mode, to: body.to === undefined ? undefined : String(body.to) }); }
+        catch (err) { if (err instanceof SkillsUsageError) throw fail(400, err.message); throw err; }
+        if (!enabled && !['on', 'off', 'learn'].includes(body.action)) throw fail(409, 'Skill learning is not on for this project');
+        const value = await pipeline.skillsCommand(argv);
+        json(res, 200, { ...value, ...skillLibrary(dataDir, project.id) }); return true;
       }
       if (pathname === '/api/pipeline' && req.method === 'GET') { json(res, 200, await pipeline.capability()); return true; }
       if (pathname === '/api/pipeline/sandbox/build' && req.method === 'POST') { json(res, 202, await pipeline.buildSandbox(await readBody(req))); return true; }

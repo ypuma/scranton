@@ -49,7 +49,10 @@ def test_grounded_demos_score_matches_final_status(tmp_path, scenario):
         assert {(r["kind"], r["path"]) for r in turn["context_requests"]} >= {("search", ""), ("list", "")}
         registry = [json.loads(line) for line in (directory / "evidence.jsonl").read_text().splitlines()]
         assert {r["query"] for r in registry if r["kind"] == "context" and r["path"] == "" and r["ok"]} >= {"", "add"}
-        assert any(r["type"] == "context" and r["data"] == {"requests": 3, "fulfilled": 3} for r in events)
+        # asked (what was fulfilled) is an additive field of the context event.
+        assert any(r["type"] == "context" and r["data"] == {"requests": 3, "fulfilled": 3, "asked": [
+            {"kind": "read", "path": "calculator.py"}, {"kind": "search", "path": "", "query": "add"}, {"kind": "list", "path": ""}]}
+            for r in events)
         assert any(r.get("role") == "planner" and r["accepted"] and not r["violations"] for r in rows)
     if scenario == "evidence":
         assert any(r["type"] == "absence_refuted" and r["data"]["hits"] == [{"path": "calculator.py", "line": 1}] for r in events)
@@ -167,7 +170,9 @@ def test_unsafe_context_turn_does_not_fail_run(case):
     assert status["grounding"]["violations"] == {"protected_request": rounds * 3}
     directory = case["root"] / "test0001"
     events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
-    assert any(r["type"] == "context" and r["data"] == {"requests": 4, "fulfilled": 1} for r in events)
+    # asked lists only fulfilled requests: the protected ones are not learner evidence.
+    assert any(r["type"] == "context" and {k: r["data"][k] for k in ("requests", "fulfilled")} == {"requests": 4, "fulfilled": 1}
+               and len(r["data"]["asked"]) == 1 for r in events)
     rows = [json.loads(line) for line in (directory / "grounding.jsonl").read_text().splitlines()]
     unsafe = [r for r in rows if r.get("violations")]
     assert [r["accepted"] for r in unsafe] == [True]

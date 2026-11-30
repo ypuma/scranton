@@ -299,3 +299,24 @@ raise SystemExit(main(sys.argv[1:]))
     assert "+# second" in Path(status["artifacts"]["diff"]).read_text()
     rows = events(case)
     assert sum(e["type"] == "wave_started" for e in rows) == 1
+
+
+def test_lane_check_feedback_reaches_skill_experience(case):
+    # Guards graph.instrument's feedback event through lane dependencies (LaneEvents adds the lane).
+    from scranton_pipeline.skills import experience
+    setup(case)
+    case["cfg"]["limits"]["max_step_attempts"] = 2
+    case["cfg"]["checks"][0]["argv"] = [sys.executable, "-c", "from pathlib import Path; assert 'VALUE = -1' not in Path('other.py').read_text(), 'negative value'"]
+    script(case, "implementer", {"step:fix": [edit("calculator.py", "def add(a, b):\n    return a + b\n")],
+                                 "step:other": [edit("other.py", "VALUE = -1\n"), edit("other.py", "VALUE = 1\n")]})
+    _, status = begin(case)
+    code, status = decision(case, status)
+    assert code == 0, status
+    feedback = [e for e in events(case) if e["type"] == "feedback"]
+    assert [(e["node"], e["data"]["kind"], e["data"]["lane"]) for e in feedback] == [("verify", "checks_failed", "other")]
+    record = experience.extract(case["root"] / "test0001")
+    details = [d for d in record["details"] if d["signal"].startswith("next:")]
+    assert [(d["situation"], d["signal"]) for d in details] == [("implement.start", "next:implement.checks_failed")]
+    assert details[0]["detail"] == feedback[0]["data"]["summary"][:300] and "syntax:" in feedback[0]["data"]["summary"]
+    lane_calls = [(c["lane"], c["situation"], c["signals"]) for c in record["calls"] if c["lane"] == "other"]
+    assert lane_calls == [("other", "implement.start", ["next:implement.checks_failed"]), ("other", "implement.checks_failed", [])]

@@ -69,8 +69,8 @@ def test_legacy_run_projection(tmp_path, scenario):
     events = _rows(run_dir / "events.jsonl")
     assert [e["data"] for e in events if e["type"] == "instructions"] == [{"instructions": None}]
     assert [e["data"] for e in events if e["type"] == "run_started"] == [{}]
-    # Independent prepare and lane events have no total-order guarantee.
-    projection = [[e["type"], e["node"]] for e in events if e["node"] not in ("index_repo", "baseline_checks") and e["type"] not in {"check_finished", "instructions"}]
+    # Independent prepare and lane events have no total-order guarantee; feedback is an additive skill-learning event.
+    projection = [[e["type"], e["node"]] for e in events if e["node"] not in ("index_repo", "baseline_checks") and e["type"] not in {"check_finished", "instructions", "feedback"}]
     if scenario == "parallel":
         from collections import Counter
         assert Counter(map(tuple, projection)) == Counter(map(tuple, golden["events"]))

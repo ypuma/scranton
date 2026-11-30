@@ -38,6 +38,11 @@ class ScriptedChatModel(BaseChatModel):
         if cursor >= len(script):
             raise EngineError(FailureClass.INFRASTRUCTURE, "script_exhausted", f"No scripted {self.role} response {cursor}")
         item = script[cursor]
+        # Deterministic stand-in for a model whose answer depends on advice in its prompt.
+        while isinstance(item, dict) and "__if_prompt_contains__" in item:
+            needle = str(item["__if_prompt_contains__"])
+            seen = any(needle in (m.content if isinstance(m.content, str) else json.dumps(m.content)) for m in messages)
+            item = item.get("then" if seen else "else")
         if isinstance(item, dict) and item.get("__error__") == "transient":
             raise TransientError("Scripted transport failure")
         content = item if isinstance(item, str) else json.dumps(item)

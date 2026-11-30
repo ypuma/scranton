@@ -215,6 +215,22 @@ class ProcedureConfig(StrictModel):
     max_bytes: int = Field(default=1500, ge=1, le=2000000)
 
 
+class SkillsConfig(StrictModel):
+    enabled: bool = False
+    library: str | None = Field(default=None, min_length=1, max_length=4096)
+    max_bytes: int = Field(default=1500, ge=1, le=20000)
+    trial_fraction: float = Field(default=0.5, gt=0, lt=1, allow_inf_nan=False)
+    holdout_fraction: float = Field(default=0.1, ge=0, le=0.5, allow_inf_nan=False)
+    # Gate rollouts: show every trial and active skill and record no experience.
+    force: bool = False
+
+    @model_validator(mode="after")
+    def library_required(self) -> Self:
+        if self.enabled and not self.library:
+            raise ValueError("skills.enabled requires skills.library")
+        return self
+
+
 class StrictSetupNetwork(ValueError):
     pass
 
@@ -223,6 +239,7 @@ class EngineConfig(StrictModel):
     agents_md: bool = Field(default=True, alias="agentsMd", strict=True, exclude_if=lambda value: value)
     conversation: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     procedure: ProcedureConfig = Field(default_factory=ProcedureConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig, exclude_if=lambda value: not value.enabled)
     grounding: GroundingConfig = Field(default_factory=GroundingConfig)
     schema_version: Literal[1] = Field(default=1, alias="schema", serialization_alias="schema")
     models: ModelsConfig

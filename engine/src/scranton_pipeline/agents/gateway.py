@@ -31,7 +31,7 @@ class Completion(Generic[T]):  # noqa: UP046
 
 
 class ModelGateway(Protocol):
-    def complete(self, role: Role, *, system: str, user: str, schema: type[T], guidance_bytes: int = 0, instructions_bytes: int = 0) -> Completion[T]: ...
+    def complete(self, role: Role, *, system: str, user: str, schema: type[T], guidance_bytes: int = 0, instructions_bytes: int = 0, skills_bytes: int = 0) -> Completion[T]: ...
 
 
 def first_object(text: str) -> Any:
@@ -74,7 +74,7 @@ class ChatModelGateway:
                  ledger: UsageLedger, events: EventLog) -> None:
         self.models, self.cfg, self.ledger, self.events = models, cfg, ledger, events
 
-    def complete(self, role: Role, *, system: str, user: str, schema: type[T], guidance_bytes: int = 0, instructions_bytes: int = 0) -> Completion[T]:
+    def complete(self, role: Role, *, system: str, user: str, schema: type[T], guidance_bytes: int = 0, instructions_bytes: int = 0, skills_bytes: int = 0) -> Completion[T]:
         cfg = getattr(self.cfg.models, role)
         model = self.models[role]
         if cfg.structured_output == "json_text":
@@ -83,6 +83,7 @@ class ChatModelGateway:
         if cap < 0:
             raise EngineError(FailureClass.LIMIT, "prompt_budget_exhausted", "System/schema exceeds prompt budget")
         allowance = min(max(0, guidance_bytes), self.cfg.procedure.max_bytes) if self.cfg.procedure.enabled else 0
+        allowance += min(max(0, skills_bytes), self.cfg.skills.max_bytes) if self.cfg.skills.enabled else 0
         user = user.encode()[:cap + allowance].decode("utf-8", errors="ignore")
         started = time.monotonic()
         raw: AIMessage | None = None

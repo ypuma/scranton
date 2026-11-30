@@ -10,6 +10,7 @@ from scranton_pipeline.guidance import status as procedure_status
 from scranton_pipeline.models import RunStatus
 from scranton_pipeline.nodes.common import Dependencies, cleanup_provider, scope_id
 from scranton_pipeline.observability import _rows
+from scranton_pipeline.skills.runtime import status as skills_status
 from scranton_pipeline.state import PipelineState, counter, current_step, get_plan
 from scranton_pipeline.tools.fs import write_bytes_atomic
 from scranton_pipeline.tools.native_sandbox import describe_native
@@ -60,7 +61,7 @@ def make_status(state: PipelineState, deps: Dependencies, *, status: str = "runn
     setup_network = any(c.network for c in deps.cfg.setup)
     box = (describe_native(deps.cfg.sandbox, setup_network, ready=deps.native_ready)
            if deps.cfg.sandbox.mode == "scranton" else sandbox_description(deps.cfg.sandbox, setup_network=setup_network))
-    return RunStatus.model_validate({**({"reply": terminal_reply(state, deps, status)} if deps.cfg.conversation and status in {"succeeded", "failed", "rejected", "cancelled"} else {}),"procedure": procedure_status(deps.run_dir, deps.cfg.procedure.enabled, metadata.get("procedure", {})), "grounding": recompute_summary(deps.run_dir), "run_id": state["run_id"], "status": status, "phase": phase, "node": node,
+    return RunStatus.model_validate({**({"reply": terminal_reply(state, deps, status)} if deps.cfg.conversation and status in {"succeeded", "failed", "rejected", "cancelled"} else {}),"procedure": procedure_status(deps.run_dir, deps.cfg.procedure.enabled, metadata.get("procedure", {})), "skills": skills_status(deps.skills), "grounding": recompute_summary(deps.run_dir), "run_id": state["run_id"], "status": status, "phase": phase, "node": node,
         "instructions": instructions.get("summary") if instructions else None,
         "task": deps.redactor.redact(state["task"])[:500], "source_dir": state["source_dir"], "delivery_mode": state["delivery_mode"],
         "progress": {"step_index": index, "step_count": len(plan.steps) if plan else 0,

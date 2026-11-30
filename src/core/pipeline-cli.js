@@ -81,6 +81,19 @@ function eventLine(e) {
   }
 }
 
+function learnLine(l) {
+  if (!l) return 'Skills: learning did not finish';
+  if (!l.ok) return `Skills: learning failed: ${oneLine(l.error, 300)}`;
+  const r = l.result ?? {}, list = (v) => (Array.isArray(v) ? v : []).map((x) => clean(typeof x === 'string' ? x : x?.id ?? x?.reason ?? JSON.stringify(x)));
+  const parts = [];
+  if (list(r.admitted).length) parts.push(`admitted ${list(r.admitted).join(', ')}`);
+  if (Array.isArray(r.rejected) && r.rejected.length) parts.push(`proposal rejected (${r.rejected.map((x) => clean(x?.reason ?? 'unknown')).join(', ')})`);
+  if (r.skipped) parts.push(`no new proposal: ${clean(r.skipped)}`);
+  if (!parts.length) parts.push('no new proposal');
+  for (const name of ['promoted', 'retired']) if (list(r[name]).length) parts.push(`${name} ${list(r[name]).join(', ')}`);
+  return `Skills: ${oneLine(parts.join('; '), 400)}`;
+}
+
 function planText(plan) {
   if (!plan) return 'The plan is not readable; inspect it in the desktop app.';
   const lines = [`Plan: ${oneLine(plan.summary, 300)}`];
@@ -158,9 +171,10 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
 
   const supervisor = supervisorFactory({ dataDir: registry.dataDir, env, auth, context: createContext({ dataDir: registry.dataDir, registry }),
     dreaming: (projectId) => registry.dreaming(projectId) });
-  let runId = null, stopping = false;
+  let runId = null, stopping = false, learning = false;
   const reader = lineReader({ stdin, stdout });
   const onSigint = () => {
+    if (learning) { if (learning !== 'stopping') { learning = 'stopping'; stderr.write('\nStopping the skill learner...\n'); supervisor.stopLearning?.(); } return; }
     if (stopping || !runId) return;
     stopping = true;
     stderr.write('\nCancelling the Pipeline run...\n');
@@ -240,7 +254,18 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
     if (usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
     stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
-    return status.status === 'succeeded' ? 0 : 1;
+    const code = status.status === 'succeeded' ? 0 : 1;
+    // close() aborts learner cycles, so wait for the one this run started; learning never changes the exit code.
+    try {
+      const cycle = await supervisor.learning?.(project.id);
+      if (cycle) {
+        learning = true; stopping = true;
+        stderr.write('Learning from this run (skills)...\n');
+        stderr.write(`${learnLine(await cycle.done)}\n`);
+      }
+    } catch (err) { stderr.write(`Skills: learning failed: ${oneLine(err.message, 300)}\n`); }
+    finally { learning = false; }
+    return code;
   } finally {
     process.off('SIGINT', onSigint);
     reader.close();

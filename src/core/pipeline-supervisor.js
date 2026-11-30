@@ -64,11 +64,48 @@ export function formatPipelineCommand(argv) {
 const readJson = (file) => JSON.parse(withFsRetry(() => fs.readFileSync(file, 'utf8')));
 const writeJson = (file, value) => writeFileAtomicSync(file, JSON.stringify(value, null, 2) + '\n');
 const optional = (file) => { try { return readJson(file); } catch (e) { if (e.code === 'ENOENT') return null; throw fail(409, 'Unreadable Pipeline metadata'); } };
+// The engine owns the library; Node only checks that library.json exists, never through a link out of dataDir.
+// Without it the project is "recording": runs record outcomes, nothing is proposed or shown. With it the engine's mode decides.
+export function skillLibrary(dataDir, projectId) {
+  const library = path.resolve(dataDir, 'projects', validateId(projectId), 'skills'), file = path.join(library, 'library.json');
+  if (!fs.existsSync(dataDir)) return { library, enabled: false, recording: true };
+  const realBase = fs.realpathSync(dataDir);
+  let parent = file;
+  while (!fs.existsSync(parent) && parent !== path.dirname(parent)) parent = path.dirname(parent);
+  const real = fs.realpathSync(parent);
+  if (real !== realBase && !real.startsWith(realBase + path.sep)) throw fail(403, 'Forbidden skill library path');
+  const enabled = fs.existsSync(file);
+  return { library, enabled, recording: !enabled };
+}
+// The engine's own deadline ends a cycle a minute before Node would kill it.
+const LEARN_TIMEOUT_MS = 300000;
+// Like execPipeline, but keeps the run's own credential environment, which pipelineChildEnv would strip.
+function runLearner(spec, args, childEnv, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) { resolve({ code: null, value: null, error: 'Skill learner cancelled' }); return; }
+    const child = spawnPipeline(spec, args, childEnv);
+    let stdout = '', stderr = '', error = null;
+    const stop = (message) => { error ??= message; void killTree(child); };
+    const abort = () => stop('Skill learner cancelled');
+    signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => stop('Skill learner timed out'), LEARN_TIMEOUT_MS);
+    child.stdin.on('error', () => {}); child.stdin.end();
+    child.stdout.on('data', (d) => { stdout = (stdout + d).slice(-1024 * 1024); });
+    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-8192); });
+    child.on('error', () => { error ??= 'Skill learner could not start'; });
+    child.on('close', (code) => {
+      clearTimeout(timer); signal.removeEventListener('abort', abort);
+      let value = null; try { value = JSON.parse(stdout.trim()); } catch {}
+      resolve({ code, value, error: error ?? (value ? null : 'Skill learner returned invalid JSON'), stderr });
+    });
+  });
+}
 
 export function createPipelineSupervisor({ dataDir, env = process.env, auth, checkCapacity = () => {}, onStarting = () => {}, dreaming, context, agentsMd, cwd = PACKAGE_ROOT, flags = {}, modelWindows = createModelWindows() } = {}) {
   const children = new Map(), starting = new Set(), diagnostics = new Map(), secrets = new Set(), normalizing = new Map();
   let closing = false, sandboxProbe = null, buildEntry = null, buildStarting = false;
   const sandboxFlights = new Map(), probeStop = new AbortController();
+  const learners = new Map(), learnStop = new AbortController(), exits = new Set(), skillCalls = new Set();
   let nativeProbe = null, nativeFlight = null;
   const build = { state: 'idle', startedAt: null, finishedAt: null, tail: '' };
   const workspaceRoot = path.resolve(env.SCRANTON_PIPELINE_WORKSPACE_ROOT || (process.platform === 'win32' && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Scranton', 'pipeline') : path.join(dataDir, 'pipeline-workspaces')));
@@ -348,6 +385,40 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     })().finally(() => normalizing.delete(runDir)));
     await normalizing.get(runDir);
   }
+  function learnOnce(spec, projectId, library, job) {
+    const args = ['skills', 'learn', '--library', library, ...[...job.runDirs].flatMap((d) => ['--run-dir', d]), '--config', job.config, '--learner', 'planner', '--real-calls', '--gate', 'core', '--max-seconds', String(LEARN_TIMEOUT_MS / 1000 - 60)];
+    return runLearner(spec, args, { ...pipelineChildEnv(env), ...job.extra }, learnStop.signal).then((r) => {
+      const ok = r.code === 0 && !r.error && object(r.value);
+      let result = null;
+      if (ok) { try { result = JSON.parse(sandboxText(JSON.stringify(r.value))); } catch {} if (result === null || JSON.stringify(result).length > 16384) result = { schema: r.value.schema, revision: r.value.revision, mode: r.value.mode, truncated: true }; }
+      const message = r.error && r.error !== 'Skill learner returned invalid JSON' ? r.error : String(r.value?.failure?.message ?? r.error ?? `Skill learner exited ${r.code}`);
+      return { at: new Date().toISOString(), ok, ...(ok ? { result } : { error: sandboxText(`${message}${r.stderr ? `\n${r.stderr}` : ''}`).trim().slice(-2048) }) };
+    }, () => ({ at: new Date().toISOString(), ok: false, error: 'Skill learner could not run' }));
+  }
+  // One background cycle per project; triggers while it runs merge into one follow-up. Never awaited by run handling.
+  function learn(spec, projectId, library, runDir, config, extra) {
+    const state = learners.get(projectId) ?? { flight: null, next: null, lastLearn: null };
+    learners.set(projectId, state);
+    state.next = { runDirs: new Set([...(state.next?.runDirs ?? []), runDir]), config, extra };
+    if (state.flight) return;
+    state.flight = (async () => {
+      while (state.next && !learnStop.signal.aborted) {
+        const job = state.next; state.next = null;
+        state.lastLearn = await learnOnce(spec, projectId, library, job);
+      }
+    })().catch(() => {}).finally(() => { state.flight = null; });
+  }
+  function afterRun(spec, chat, observedDir, before, extra) {
+    if (closing || terminal.has(before?.status)) return;
+    const after = optional(safe(observedDir, 'status.json', false));
+    // status.skills.enabled is false when the engine ignored the library (mode off); its learner would still ingest the run.
+    if (!['succeeded', 'failed'].includes(after?.status) || after.skills?.enabled === false) return;
+    const id = path.basename(observedDir), meta = optional(safe(root(chat), `requests/${id}.json.launch.json`, false));
+    if (!meta || meta.demo !== false) return;
+    // Only library.json (learning switched on) starts a learner; recording alone never calls a model.
+    const { library, enabled } = skillLibrary(dataDir, chat.projectId), config = safe(root(chat), `requests/${id}.json`, false);
+    if (enabled && fs.existsSync(config)) learn(spec, chat.projectId, library, observedDir, config, extra);
+  }
   function launch(spec, args, runDir, chat, extra, observedDir = runDir) {
     if (closing) throw fail(409, 'Server is closing');
     const errorFile = safe(root(chat), `requests/${path.basename(observedDir)}.error.json`, false);
@@ -367,9 +438,12 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         else writeJson(errorFile, scrub({ code, message: String(value?.failure?.message ?? entry.tail ?? '').trim().slice(-8192) || `Pipeline invocation exited ${code ?? 'without a code'}` }));
         children.delete(runDir); diagnostics.set(runDir, entry.tail);
         try { await normalize(observedDir); } catch { diagnostics.set(runDir, entry.tail + '\nCould not normalize Pipeline status'); }
+        // The cancel sentinel invocation carries no model credentials; the owner's own exit triggers learning.
+        if (runDir === observedDir) try { afterRun(spec, chat, observedDir, before, extra); } catch {}
       } catch { diagnostics.set(runDir, 'Could not record Pipeline invocation result'); }
       finally { children.delete(runDir); resolve(); }
     }));
+    exits.add(entry.done); void entry.done.then(() => exits.delete(entry.done));
     return entry;
   }
   async function start(project, chat, body) {
@@ -399,7 +473,11 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
       safe(key, 'runs', false); fs.mkdirSync(runRoot, { recursive: true });
       const request = path.join(key, 'requests', `${runId}.json`);
       safe(key, 'requests', false);
-      if (cfg.operator) writeJson(request, cfg.operator);
+      if (cfg.operator) {
+        // Every real run records its outcome; library.json with mode off makes the engine ignore the library.
+        cfg.operator.skills = { enabled: true, library: skillLibrary(dataDir, chat.projectId).library };
+        writeJson(request, cfg.operator);
+      }
       writeJson(request + '.launch.json', { models: body.demo ? null : body.models, trustHost: cfg.trustHost, demo: Boolean(body.demo), workspaceRoot, task: body.task, createdAt: new Date().toISOString() });
       const args = [body.demo ? 'demo' : 'run', '--run-root', runRoot, '--run-id', runId, '--workspace-root', workspaceRoot, '--delivery', body.delivery ?? 'apply'];
       if (body.demo) { args.push('--scenario', cfg.demoScenario, '--sandbox', cfg.sandbox); if (cfg.image) args.push('--image', cfg.image); if (cfg.windowsMode) args.push('--windows-mode', cfg.windowsMode); if (cfg.settings.grounding) args.push('--grounding', cfg.settings.grounding.mode); if (cfg.settings.procedure) args.push('--guidance', String(cfg.settings.procedure.enabled)); if (cfg.settings.conversation) args.push('--conversation'); }
@@ -528,12 +606,36 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     }
     withFsRetry(() => fs.rmSync(root(chat), { recursive: true, force: true }));
   }
-  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, get liveCount() { return children.size; },
+  function skills(projectId) {
+    const state = learners.get(validateId(projectId));
+    return { ...skillLibrary(dataDir, projectId), learning: Boolean(state?.flight), lastLearn: state?.lastLearn ?? null };
+  }
+  // For one-shot callers: a run's exit handler starts its learner, so wait for those first.
+  async function learning(projectId) {
+    await Promise.allSettled([...exits]);
+    const state = learners.get(validateId(projectId));
+    return state?.flight ? { done: state.flight.then(() => state.lastLearn) } : null;
+  }
+  // One deterministic engine `skills` command (status, journal, configure, ...); exit 2 is invalid input.
+  async function skillsCommand(argv) {
+    if (closing) throw fail(409, 'Server is closing');
+    const spec = await available();
+    if (closing) throw fail(409, 'Server is closing');
+    const call = execPipeline(spec, ['skills', ...argv], { env, timeoutMs: 60000, signal: probeStop.signal });
+    skillCalls.add(call); void call.then(() => skillCalls.delete(call));
+    const r = await call;
+    const message = String(r.value?.failure?.message ?? r.error ?? `engine exited ${r.code}`);
+    if (r.code === 2 && r.value?.status === 'error') throw fail(400, scrub(message));
+    if (r.code !== 0 || r.error || !object(r.value) || r.value.status === 'error') throw fail(500, `Skill ${argv[0]} failed: ${scrub(message)}`);
+    return scrub(r.value);
+  }
+  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, skills, learning, skillsCommand, get liveCount() { return children.size; },
     async detect(project, body) { pipelineFields(body, []); const spec = await available(); const r = await execPipeline(spec, ['detect', '--source', project.workspace], { env }); if (r.code !== 0 || !r.value) throw fail(503, 'Pipeline detection failed'); return { git: r.value.git, languages: r.value.languages, ...Object.fromEntries(['checks', 'setup'].map((name) => [name, (r.value[name] ?? []).map(({ argv, ...v }) => ({ ...v, command: formatPipelineCommand(argv) }))])) }; },
+    stopLearning() { learnStop.abort(); },
     async close() {
       closing = true;
       probeStop.abort();
-      await Promise.allSettled([...sandboxFlights.values(), nativeFlight]);
+      await Promise.allSettled([...sandboxFlights.values(), nativeFlight, ...skillCalls]);
       if (credentialService) await (await credentialService).close();
       const buildClosing = buildEntry;
       if (buildClosing) await killTree(buildClosing.child);
@@ -543,6 +645,8 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         const timer = setTimeout(() => { void killTree(entry.child); }, 5000);
         try { await entry.done; } finally { clearTimeout(timer); }
       }));
+      learnStop.abort();
+      await Promise.allSettled([...learners.values()].map((s) => s.flight));
     }
   };
 }

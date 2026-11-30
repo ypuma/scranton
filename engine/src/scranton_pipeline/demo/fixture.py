@@ -81,12 +81,14 @@ def run_demo(run_root: Path, *, run_id: str | None = None, workspace_root: Path 
     run_dir = (run_root / run_id).resolve()
     cfg = config(run_dir, sandbox=sandbox, image=image, scenario=scenario, windows_mode=windows_mode)
     cfg = cfg.model_copy(update={"conversation": conversation, "grounding": cfg.grounding.model_copy(update={"mode": grounding}), "procedure": cfg.procedure.model_copy(update={"enabled": guidance})})
+    # compileall writes bytecode even with PYTHONDONTWRITEBYTECODE; hash-checked .pyc files cannot go stale when a
+    # same-size edit lands in the same second as the baseline compile.
     if scenario == "parallel":
         from scranton_pipeline.config import CheckConfig
-        cfg = cfg.model_copy(update={"checks": [CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "-q", "."]), cfg.checks[0].model_copy(update={"scope": "final"})]})
+        cfg = cfg.model_copy(update={"checks": [CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."]), cfg.checks[0].model_copy(update={"scope": "final"})]})
     if scenario == "evidence":
         from scranton_pipeline.config import CheckConfig
-        cfg = cfg.model_copy(update={"checks": [*cfg.checks, CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "-q", "."])]})
+        cfg = cfg.model_copy(update={"checks": [*cfg.checks, CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."])]})
     return start(source=run_dir / "demo-source", task="What does add(a, b) currently do?" if scenario == "answer" else "Fix independent arithmetic bugs so the unit tests pass." if scenario == "parallel" else "Fix addition so the unit test passes.", cfg=cfg,
                  run_root=run_root, run_id=run_id, workspace_root=workspace_root, delivery=delivery,
                  trust_host=True, demo=True, demo_scenario=scenario, guarded=guarded)

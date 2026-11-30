@@ -64,3 +64,19 @@ test('projects, chats, the chat on screen, the actions row, presses and focus', 
   await run(() => view.set({ shown: false }));
   assert.equal($('sidebar').el.hidden, true, 'hidden until there are projects to show');
 });
+
+test('a Registry project offers its Pipeline skills next to Dreams; a single-project server does not', { skip: islandsSkip }, async () => {
+  const { act, mountSidebar } = await loadIsland('nav/index.jsx');
+  const view = fakeView({ projects: [PROJECT], skills: true, open: ['nav-act-p-core'] });
+  const run = (fn) => act(async () => { await fn(); await sleep(30); });
+  await act(async () => { mountSidebar(host('sidebar-island'), { nav: { view } }); });
+  const button = () => $('nav-act-p-core').el?.querySelector('[data-act="skills"]') ?? null;
+  assert.ok(button(), 'Skills is in the project row');
+  assert.equal(button().getAttribute('aria-label'), 'Pipeline skills of Core');
+  await run(() => button().click());
+  assert.deepEqual(view.calls.at(-1), ['row', 'skills', 'project', { project: 'core', chat: null }]);
+  await run(() => view.set({ single: true }));
+  assert.equal(button(), null, 'the routes exist only on a Registry server');
+  await run(() => view.set({ single: false, skills: false }));
+  assert.equal(button(), null, 'without a page handler there is no button');
+});

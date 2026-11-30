@@ -34,6 +34,8 @@ from scranton_pipeline.observability import EventLog, UsageLedger, read_status, 
 from scranton_pipeline.procedure import digest as procedure_digest
 from scranton_pipeline.procedure import load as load_procedure
 from scranton_pipeline.report import complete_reply, finalize_out_of_band, make_status, now
+from scranton_pipeline.skills import runtime as skills_runtime
+from scranton_pipeline.skills import store as skills_store
 from scranton_pipeline.state import PipelineState
 from scranton_pipeline.tools.process import StopSignal
 from scranton_pipeline.tools.secrets import Redactor
@@ -91,6 +93,7 @@ def dependencies(run_dir: Path, cfg: EngineConfig, *, trust_host: bool,
                  guarded: bool = False, models: bool = True) -> Iterator[Dependencies]:
     metadata = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     procedure = pinned(run_dir, cfg.procedure.enabled)
+    skills = skills_runtime.pinned(run_dir, cfg.skills.enabled)
     redactor = request_redactor(cfg)
     ledger = UsageLedger(run_dir / "usage.jsonl")
     events = EventLog(run_dir / "events.jsonl", run_dir.name, redactor)
@@ -103,7 +106,7 @@ def dependencies(run_dir: Path, cfg: EngineConfig, *, trust_host: bool,
     connection = sqlite3.connect(run_dir / "checkpoints.sqlite", check_same_thread=False)
     try:
         deps = Dependencies(cfg, run_dir, Path(metadata["workspace"]), gateway, ledger, events, stop, redactor,
-                            trust_host=trust_host, checkpointer=SqliteSaver(connection), procedure=procedure)
+                            trust_host=trust_host, checkpointer=SqliteSaver(connection), procedure=procedure, skills=skills)
         previous = read_status(run_dir) if cfg.sandbox.mode == "scranton" else None
         deps.native_ready = bool(previous and previous.sandbox.get("isolated"))
         yield deps
@@ -134,6 +137,13 @@ def start(*, source: Path, task: str, cfg: EngineConfig, run_root: Path, run_id:
     cfg = cfg.model_copy(update={"agents_md": instructions_enabled(cfg.agents_md)})
     procedure = load_procedure(Path(cfg.procedure.graph) if cfg.procedure.graph else None) if cfg.procedure.enabled else None
     validate_trust(cfg, trust_host)
+    library = None
+    if cfg.skills.enabled:
+        # The run copy names an absolute library so the after-run hook does not depend on the resume cwd.
+        assert cfg.skills.library is not None
+        library_dir = Path(cfg.skills.library).absolute()
+        cfg = cfg.model_copy(update={"skills": cfg.skills.model_copy(update={"library": str(library_dir)})})
+        library = skills_store.load(library_dir)
     history = load_history(history_file, request_redactor(cfg)) if history_file is not None else None
     run_id = run_id or uuid.uuid4().hex[:12]
     if not re.fullmatch("[a-z0-9]{8,32}", run_id):
@@ -170,6 +180,7 @@ def start(*, source: Path, task: str, cfg: EngineConfig, run_root: Path, run_id:
     (run_dir / "delivery").mkdir()
     if procedure is not None:
         json_write(run_dir / "artifacts" / "procedure.json", procedure.model_dump(mode="json", by_alias=True))
+    skills = skills_runtime.write(run_dir, skills_runtime.pin(library, run_id, cfg.skills)) if library is not None else None
     if demo:
         from scranton_pipeline.demo.fixture import materialize
         materialize(run_dir, demo_scenario)
@@ -177,7 +188,8 @@ def start(*, source: Path, task: str, cfg: EngineConfig, run_root: Path, run_id:
     json_write(run_dir / "run.json", {"run_id": run_id, "task": task, "source_dir": str(source), "delivery_mode": delivery,
         "created_at": now(), "config_digest": config_digest(cfg), "engine_version": "0.1.0", "workspace": str(workspace_path.absolute() if cfg.sandbox.mode == "scranton" else workspace), "demo": demo,
         **({"cross_run_history": history} if history is not None else {}),
-        **({"procedure": {"enabled": True, "name": procedure.name, "digest": procedure_digest(procedure)}} if procedure is not None else {})})
+        **({"procedure": {"enabled": True, "name": procedure.name, "digest": procedure_digest(procedure)}} if procedure is not None else {}),
+        **({"skills": skills} if skills is not None else {})})
     initial: PipelineState = {"run_id": run_id, "task": task, "source_dir": str(source), "delivery_mode": delivery,
         "step_index": -1, "mode": "step", "counters": {}, "active_seconds": 0.0, "history": [],
         "plan_revision": 0, "plan_revisions": [], "steps_done": [], "failure": None, "outcome": "", "review_round": 0}
@@ -189,7 +201,24 @@ def start(*, source: Path, task: str, cfg: EngineConfig, run_root: Path, run_id:
         cleanup_provider(deps)
         cleanup_sandbox(deps)
         deps.events.emit("run_started")
-        return drive(deps, initial)
+        status = drive(deps, initial)
+        learn_after_run(deps, status, demo=demo)
+        return status
+
+
+def learn_after_run(deps: Dependencies, status: RunStatus, *, demo: bool) -> None:
+    # Human-ended (rejected/cancelled), demo and forced gate runs are not evidence.
+    path = deps.cfg.skills.library
+    if deps.skills is None or deps.cfg.skills.force or demo or status.status not in {"succeeded", "failed"} or not path:
+        return
+    try:
+        from scranton_pipeline.skills import assess, experience
+        library = Path(path)
+        ingested = experience.ingest(deps.run_dir, library)
+        result = assess.apply(library, assess.Policy(max_bytes=deps.cfg.skills.max_bytes))
+        deps.events.emit("skills_updated", ingested=ingested, promoted=result["promoted"], retired=result["retired"], revision=result["revision"])
+    except Exception as exc:  # noqa: BLE001 - learning never fails or changes a finished run
+        deps.events.emit("warning", code="skills_update_failed", message=f"Skill library update failed ({type(exc).__name__})")
 
 
 def suspension_detail(exc: Exception, deps: Dependencies) -> dict[str, Any]:
@@ -312,11 +341,13 @@ def resume(run_dir: Path, *, gate: str | None = None, decision: str | None = Non
     cfg = load_config(run_dir / "config.json")
     metadata = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     pinned(run_dir, cfg.procedure.enabled)
+    skills_runtime.pinned(run_dir, cfg.skills.enabled)
     validate_trust(cfg, trust_host or metadata.get("demo", False) or cancelling)
     if config_digest(cfg) != metadata["config_digest"]:
         raise invalid("config_changed", "Copied run configuration changed")
     with owner(run_dir):
         pinned(run_dir, cfg.procedure.enabled)
+        skills_runtime.pinned(run_dir, cfg.skills.enabled)
         status = read_status(run_dir)
         if status is None:
             raise invalid("missing_status", "Run status missing")
@@ -381,8 +412,10 @@ def resume(run_dir: Path, *, gate: str | None = None, decision: str | None = Non
             deps.events.emit("run_resumed", gate=gate if not cancelling else None,
                              decision=decision if not cancelling else None,
                              has_feedback=bool(comment) if status.pending and not cancelling else False)
-            return drive(deps, value, execute=not cancelling and (decision != "reject")
-                         and not (gate == "delivery" and metadata["delivery_mode"] == "patch"))
+            status = drive(deps, value, execute=not cancelling and (decision != "reject")
+                           and not (gate == "delivery" and metadata["delivery_mode"] == "patch"))
+            learn_after_run(deps, status, demo=bool(metadata.get("demo", False)))
+            return status
 
 
 def status_run(run_dir: Path) -> RunStatus:

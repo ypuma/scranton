@@ -136,6 +136,7 @@ Want to try it without a model call? Run `node bin/scranton.js demo --hive .scra
 | [Pipeline](docs/guide/pipeline.md) | Plans, check evidence, and delivery |
 | [Sandboxes and approvals](docs/guide/sandbox-and-approvals.md) | Execution modes, external file access, and tool approvals |
 | [Dreaming](docs/guide/memory-dreaming.md) | Local project memory and optional reviewed reflection |
+| [Pipeline skills](docs/guide/skills.md) | Per-project instructions learned and tested from past Pipeline runs |
 | [Restore points and undo](docs/guide/restore-points.md) | Retention, conflicts, recovery, and what undo does not cover |
 | [Voice dictation](docs/guide/voice.md) | Offline models, microphone setup, and privacy |
 | [Desktop and updates](docs/guide/desktop-and-updates.md) | Installation, updates, dashboards, and phone relay |
@@ -148,6 +149,7 @@ Want to try it without a model call? Run `node bin/scranton.js demo --hive .scra
 | [Control API](docs/CONTROL.md) | HTTP, projects, chats, human decisions, and recovery |
 | [Desktop](docs/DESKTOP.md) | Tauri, packaging, and native build targets |
 | [Dreaming internals](docs/DREAMING.md) | Consolidation, provenance, replay, and reflection |
+| [Skill learning internals](docs/SKILLS.md) | Trials, promotion and retirement rules, gate, rollback, and limits |
 | [Dreaming research notes](docs/CLAUDE_CODE_DREAMING_RESEARCH.md) | Sources and scope of the Claude-inspired design |
 | [Events](docs/EVENTS.md) | Event journal, Hive state, and dashboard contract |
 | [Isolation](docs/ISOLATION.md) | Worktrees, OS enforcement, and backend limits |

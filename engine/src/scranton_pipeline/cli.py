@@ -83,8 +83,62 @@ def parser() -> argparse.ArgumentParser:
         else:
             cmd.add_argument("--rounds", type=int, default=3)
             cmd.add_argument("--max-seconds", type=float, default=3600)
+    skills = sub.add_parser("skills")
+    learning = skills.add_subparsers(dest="skills_action", required=True)
+    for action in ("status", "learn", "journal", "rollback", "approve", "reject", "disable", "lock", "unlock", "configure"):
+        cmd = learning.add_parser(action)
+        cmd.add_argument("--library", type=Path, required=True)
+        if action == "learn":
+            cmd.add_argument("--run-dir", type=Path, action="append", default=[])
+            cmd.add_argument("--config", type=Path)
+            cmd.add_argument("--learner", choices=("refiner", "planner", "implementer", "reviewer"))
+            cmd.add_argument("--learner-script", type=Path)
+            cmd.add_argument("--real-calls", action="store_true")
+            cmd.add_argument("--gate", default="core")
+            cmd.add_argument("--gate-models", choices=("scripted", "config"), default="scripted")
+            cmd.add_argument("--trust-host", action="store_true")
+            cmd.add_argument("--max-seconds", type=float, default=3600)
+        elif action == "journal":
+            cmd.add_argument("--limit", type=int)
+        elif action == "rollback":
+            cmd.add_argument("--to", type=int)
+        elif action == "configure":
+            cmd.add_argument("--mode", choices=("off", "observe", "propose", "auto"), required=True)
+        elif action != "status":
+            cmd.add_argument("--id", required=True)
     sub.add_parser("version")
     return root
+
+
+def skills_command(args: argparse.Namespace) -> dict[str, Any]:
+    from scranton_pipeline.skills import assess, store
+    from scranton_pipeline.skills.learn import run_learning
+    from scranton_pipeline.skills.model import Library
+    library_dir: Path = args.library
+    action = args.skills_action
+    if action == "learn":
+        return run_learning(library_dir, run_dirs=args.run_dir, cfg=load_config(args.config) if args.config else None,
+                            learner=args.learner, script=args.learner_script, real_calls=args.real_calls, pack=args.gate,
+                            gate_models=args.gate_models, trust_host=args.trust_host, max_seconds=args.max_seconds)
+    if action == "journal":
+        if args.limit is not None and args.limit < 1:
+            raise EngineError(FailureClass.INVALID_INPUT, "usage", "--limit must be positive")
+        return {"schema": 1, "journal": store.journal(library_dir, args.limit)}
+    if action == "rollback":
+        store.rollback(library_dir, args.to)
+    elif action == "configure":
+        store.configure(library_dir, args.mode)
+    elif action != "status":
+        getattr(store, action)(library_dir, args.id)
+    library: Library = store.load(library_dir)
+    records = store.records(library_dir) if library_dir.exists() else []
+    from scranton_pipeline.observability import _rows
+    return {"schema": 1, "revision": library.revision, "mode": library.settings.mode,
+            "counts": {k: sum(s.status == k for s in library.skills) for k in ("proposed", "trial", "active", "retired")},
+            "experience": len(records),
+            "skills": [s.model_dump(mode="json", include={"id", "status", "situation", "measured_in", "signal", "title", "body", "goal", "locked", "supersedes", "reason", "evidence"})
+                       for s in library.skills],
+            "gaps": assess.gaps(library, records, rejected=_rows(library_dir / "rejected.jsonl"))}
 
 
 def graph_text() -> str:
@@ -123,6 +177,9 @@ def main(argv: list[str] | None = None) -> int:
             result = run_evolution(pack, graph, args.out, cfg=cfg, models=args.models, rounds=args.rounds,
                                    max_seconds=args.max_seconds, trust_host=args.trust_host)
             print(json.dumps(result))
+            return 0
+        if command == "skills":
+            print(json.dumps(skills_command(args)))
             return 0
         if command == "sandbox":
             from scranton_pipeline.tools.sandbox import build_image, check_image, sweep_expired

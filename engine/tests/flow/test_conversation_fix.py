@@ -36,7 +36,7 @@ def test_later_planner_never_offers_answer(case, state):
     def complete(role, **kw):
         seen.append(kw["schema"])
         return SimpleNamespace(parsed=kw["schema"].model_validate({"kind": "answer", "answer": {"text": "No edits"}}))
-    deps = SimpleNamespace(cfg=cfg, procedure=None, gateway=SimpleNamespace(complete=complete), procedure_event=lambda *a: None)
+    deps = SimpleNamespace(cfg=cfg, procedure=None, skills=None, gateway=SimpleNamespace(complete=complete), procedure_event=lambda *a: None)
     update = planner.plan({"task": "Fix", **state}, deps)
     assert seen == [PlannerTurn]
     assert update["feedback"]["kind"] == "output_invalid" and "answer" not in update

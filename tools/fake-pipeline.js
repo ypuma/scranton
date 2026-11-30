@@ -35,7 +35,13 @@ function terminal(state) {
   write(path.join(runDir, 'delivery/report.json'), report);
   writeFileAtomicSync(path.join(runDir, 'delivery/report.md'), `# Fake Pipeline\n\n${state}\n`);
   status.artifacts.report_md = path.join(runDir, 'delivery/report.md'); status.artifacts.report_json = path.join(runDir, 'delivery/report.json');
-  event('run_finished', { status: state }); finish(state === 'succeeded' ? 0 : state === 'failed' ? 4 : 6);
+  event('run_finished', { status: state }); record(state); finish(state === 'succeeded' ? 0 : state === 'failed' ? 4 : 6);
+}
+// Like the engine: a pinned library records each succeeded or failed run.
+function record(state) {
+  if (!status.skills?.enabled || !['succeeded', 'failed'].includes(state)) return;
+  fs.mkdirSync(config.skills.library, { recursive: true });
+  fs.appendFileSync(path.join(config.skills.library, 'experience.jsonl'), JSON.stringify({ schema: 1, run_id: status.run_id, status: state }) + '\n');
 }
 async function delay() {
   const until = Date.now() + Number(process.env.FAKE_PIPELINE_SLOW_MS ?? 0);
@@ -139,6 +145,33 @@ function nativeProbe(mode) {
     check_network: available ? low ? 'allow' : 'none' : null, setup_network_allowed: available && low,
     reason: available ? null : process.env.FAKE_PIPELINE_NATIVE_REASON ?? `Native ${mode} is not available (fake)` };
 }
+// A tiny stand-in for the engine's skill library: library.json holds {revision, settings, skills, gaps}.
+// Without library.json it reads as empty (mode auto) and creates nothing; configure always writes it.
+async function skills() {
+  const action = args[0], library = opt('library'), file = path.join(library, 'library.json');
+  // Record only which credential names arrived, never their values.
+  if (process.env.FAKE_PIPELINE_SKILLS_ENV) fs.appendFileSync(process.env.FAKE_PIPELINE_SKILLS_ENV, JSON.stringify(Object.keys(process.env).filter((k) => /^SCRANTON_PIPELINE_KEY_|API_KEY/.test(k)).sort()) + '\n');
+  await sleep(Number(process.env.FAKE_PIPELINE_SKILLS_SLOW_MS ?? 0));
+  if (process.env.FAKE_PIPELINE_SKILLS_FAIL === '1') {
+    console.error('fake learner stderr');
+    console.log(JSON.stringify({ status: 'error', failure: { failure_class: 'invalid_input', code: 'fake_skills_failure', message: 'Forced skills failure' } })); process.exit(2);
+  }
+  const lib = fs.existsSync(file) ? json(file) : { schema: 1, revision: 0, settings: { mode: 'auto' }, skills: [] };
+  const view = () => ({ schema: 1, revision: lib.revision, mode: lib.settings.mode, counts: Object.fromEntries(['proposed', 'trial', 'active', 'retired'].map((k) => [k, lib.skills.filter((s) => s.status === k).length])), experience: lib.experience ?? (fs.existsSync(path.join(library, 'experience.jsonl')) ? fs.readFileSync(path.join(library, 'experience.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length : 0), skills: lib.skills, gaps: lib.gaps ?? [] });
+  const save = () => { fs.mkdirSync(library, { recursive: true }); lib.revision++; write(file, lib); };
+  if (action === 'configure') { if (lib.settings.mode !== opt('mode') || !fs.existsSync(file)) { lib.settings.mode = opt('mode'); save(); } }
+  else if (['approve', 'reject', 'disable', 'lock', 'unlock'].includes(action)) {
+    const skill = lib.skills.find((s) => s.id === opt('id'));
+    if (!skill) { console.log(JSON.stringify({ status: 'error', failure: { failure_class: 'invalid_input', code: 'invalid_skills', message: 'Unknown skill' } })); process.exit(2); }
+    if (action === 'lock' || action === 'unlock') skill.locked = action === 'lock'; else skill.status = action === 'approve' ? 'trial' : 'retired';
+    save();
+  } else if (action === 'journal') { console.log(JSON.stringify({ schema: 1, journal: (lib.journal ?? []).slice(-Number(opt('limit', 0))) })); return; }
+  else if (action === 'learn') {
+    const runs = args.filter((a, i) => args[i - 1] === '--run-dir');
+    console.log(JSON.stringify({ schema: 1, revision: lib.revision, mode: lib.settings.mode, ingested: runs.length, promoted: [], retired: [], gaps: lib.gaps ?? [], admitted: [], rejected: [], skipped: args.includes('--real-calls') ? null : 'no learner model' })); return;
+  } else if (action !== 'status' && action !== 'rollback') throw Error('unknown_command');
+  console.log(JSON.stringify(view()));
+}
 async function main() {
   if (process.env.FAKE_PIPELINE_INVOCATIONS) fs.appendFileSync(process.env.FAKE_PIPELINE_INVOCATIONS, JSON.stringify([command, ...args]) + '\n');
   if (command === 'version') { if (process.env.FAKE_PIPELINE_UNAVAILABLE === '1') process.exit(2); console.log(JSON.stringify({ version: 'fake-1', python: 'fake', langgraph: 'fake' })); return; }
@@ -166,7 +199,8 @@ async function main() {
     console.log(JSON.stringify({ built, image, reason: built ? null : 'Fake build failed' })); process.exit(built ? 0 : 5);
   }
   if (command === 'detect') { console.log(JSON.stringify({ git: false, languages: { JavaScript: 1 }, setup: [{ id: 'deps', argv: ['npm', 'ci'], network: true, reason: 'Fake setup' }], checks: [{ id: 'test', kind: 'test', argv: ['node', '--test', 'a b.js'], reason: 'Fake suggestion' }] })); return; }
-  if (args.includes('--comment') && args[args.indexOf('--comment') + 1]?.startsWith('-')) throw Error('invalid_comment_argument');
+  if (command === 'skills') { await skills(); return; }
+  if (args.includes('--comment') &&args[args.indexOf('--comment') + 1]?.startsWith('-')) throw Error('invalid_comment_argument');
   if (process.env.FAKE_PIPELINE_LAUNCH_ERROR === command || command === 'run' && !fs.existsSync(opt('source'))) throw Error('unsafe_shim_arguments');
   if (['run', 'demo'].includes(command)) {
     const scenario = opt('scenario', 'basic'), mode = opt('sandbox', 'scranton'), windowsMode = opt('windows-mode', 'low');
@@ -198,6 +232,11 @@ async function main() {
     };
     write(path.join(runDir, 'run.json'), { run_id: id, source_dir: status.source_dir, task: status.task, delivery_mode: status.delivery_mode, created_at: now, engine_version: 'fake-1', config_digest: '' });
     write(path.join(runDir, 'config.json'), cfg);
+    // Like the engine's status.skills: an attached library is pinned unless library.json says mode off.
+    if (cfg.skills?.enabled) {
+      const file = path.join(cfg.skills.library, 'library.json'), mode = fs.existsSync(file) ? json(file).settings?.mode : 'auto';
+      status.skills = mode === 'off' ? { enabled: false, revision: null, mode: null, shown: 0, trial: 0 } : { enabled: true, revision: 0, mode, shown: 0, trial: 0 };
+    }
   } else { runDir = opt('run-dir'); status = json(path.join(runDir, 'status.json')); }
   config = fs.existsSync(path.join(runDir, 'config.json')) ? json(path.join(runDir, 'config.json')) : {};
   status.grounding ??= grounding([]);

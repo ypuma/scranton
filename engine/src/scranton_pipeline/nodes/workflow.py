@@ -152,7 +152,10 @@ def context(state: PipelineState, deps: Dependencies, *, planner: bool) -> dict[
     evidence = unique_evidence(evidence)
     while len(json.dumps(evidence).encode()) > deps.cfg.limits.max_prompt_bytes and evidence:
         evidence.pop(eviction_index(evidence))
-    deps.events.emit("context", requests=len(requests), fulfilled=sum(i.ok for i in items))
+    # What was asked is learner evidence: a round the plan could have made unnecessary names its files.
+    asked = [{"kind": i.request.kind, "path": i.request.path[:160], **({"query": i.request.query[:80]} if i.request.kind == "search" else {})}
+             for i in items if i.ok][:8]
+    deps.events.emit("context", requests=len(requests), fulfilled=sum(i.ok for i in items), asked=asked)
     return {f"{prefix}_evidence": evidence, f"{prefix}_requests": [], "counters": {key: 1}}
 
 
@@ -205,10 +208,10 @@ def implement(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
             requests = [ContextRequest(kind="read", path=p) for p in dict.fromkeys([f.path for s in selected for f in s.files if f.action != "create"] + [p for s in selected for p in s.context_files])]
             fresh = [{**i.model_dump(mode="json"), "python_read": True} for request in requests for i in fulfil([request], workspace=deps.workspace, policy=deps.policy(), files=state["workspace"]["files"], limits=deps.cfg.limits, redactor=deps.redactor)]
             state = {**state, "step_evidence": [*state.get("step_evidence", []), *fresh]}
-        prompt = build_implementer_prompt(state, deps.cfg, graph=deps.procedure)
+        prompt = build_implementer_prompt(state, deps.cfg, graph=deps.procedure, skills=deps.skills)
         system, user = prompt
-        deps.procedure_event("implementer", state)
-        turn = deps.gateway.complete("implementer", system=system, user=user, schema=ImplementerTurn, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes).parsed
+        deps.procedure_event("implementer", state, prompt.skills)
+        turn = deps.gateway.complete("implementer", system=system, user=user, schema=ImplementerTurn, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes, skills_bytes=prompt.skills_bytes).parsed
         evaluation = evaluate(state, deps, "implementer", prompt, turn.model_dump(mode="json"))
         if evaluation.reject(deps) and (turn.kind != "blocked" or evaluation.retry_block):
             return {**invalid(state, deps, "implement", key, str(evaluation.violations) + " Valid IDs: " + str(prompt.shown)),
@@ -333,10 +336,10 @@ def review(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
         decided = decide_criteria(state, deps)
         prompt_state: PipelineState = {**state, "delivery": {"review_diff": deps.redactor.redact(diff), "files": files,
             "decided_criteria": [{**c, "evidence": [r.get("evidence_id") for r in state.get("checks", []) if r["id"] in c["checks"] and r.get("commit") == state["workspace"]["head_commit"]]} for c in decided if c["verified_by"] == "checks"]}}
-        prompt = build_reviewer_prompt(prompt_state, deps.cfg, graph=deps.procedure)
+        prompt = build_reviewer_prompt(prompt_state, deps.cfg, graph=deps.procedure, skills=deps.skills)
         system, user = prompt
-        deps.procedure_event("reviewer", prompt_state)
-        result = deps.gateway.complete("reviewer", system=system, user=user, schema=Review, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes).parsed
+        deps.procedure_event("reviewer", prompt_state, prompt.skills)
+        result = deps.gateway.complete("reviewer", system=system, user=user, schema=Review, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes, skills_bytes=prompt.skills_bytes).parsed
         plan = get_plan(state)
         assert plan is not None
         evaluation = evaluate(prompt_state, deps, "reviewer", prompt, result.model_dump(mode="json"))

@@ -60,10 +60,10 @@ def invalid(state: PipelineState, deps: Dependencies, node: str, key: str, error
 
 def plan(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
     try:
-        prompt = build_planner_prompt(state, deps.cfg, graph=deps.procedure)
+        prompt = build_planner_prompt(state, deps.cfg, graph=deps.procedure, skills=deps.skills)
         system, user = prompt
-        deps.procedure_event("planner", state)
-        turn = cast(PlannerTurn | ConversationPlannerTurn, deps.gateway.complete("planner", system=system, user=user, schema=ConversationPlannerTurn if deps.cfg.conversation and initial_planning(state) else PlannerTurn, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes).parsed)
+        deps.procedure_event("planner", state, prompt.skills)
+        turn = cast(PlannerTurn | ConversationPlannerTurn, deps.gateway.complete("planner", system=system, user=user, schema=ConversationPlannerTurn if deps.cfg.conversation and initial_planning(state) else PlannerTurn, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes, skills_bytes=prompt.skills_bytes).parsed)
         evaluation = evaluate(state, deps, "planner", prompt, turn.model_dump(mode="json"))
         if evaluation.reject(deps):
             return {**invalid(state, deps, "plan", planning_key(state, "repairs"), str(evaluation.violations) + " Valid IDs: " + str(prompt.shown)),

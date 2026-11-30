@@ -35,6 +35,7 @@ import { canonicalDirectory, checkScopedPath } from './context/paths.js';
 import { sameFileIdentity } from './context/file-identity.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cmdPipeline, PipelineUsageError } from './pipeline-cli.js';
+import { cmdSkills, SkillsUsageError } from './skills-cli.js';
 
 export const SCENARIOS = ['happy', 'flaky', 'breaker', 'blocked', 'changes_once', 'security_issues', 'question', 'progress', 'access'];
 const POLICIES = ['ask', 'abort', 'skip', 'hive'];
@@ -81,6 +82,11 @@ Usage:
                                            Local deterministic project memory (default off)
   scranton dreaming propose [--provider P --model M]|apply --proposal ID|reject --proposal ID|cancel
                                            Reviewed model reflection; requires --data DIR --project ID
+  scranton skills status|on|off|learn --project ID [--data DIR] [--json]
+                                           Pipeline skill library for a project (default: record
+                                           run outcomes only); on takes [--mode auto|propose|observe]
+  scranton skills journal [--limit N]|rollback [--to N] --project ID [--data DIR] [--json]
+  scranton skills approve|reject|disable|lock|unlock --project ID --id SKILL [--data DIR] [--json]
   scranton context show --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--json]
   scranton context budget --data DIR --project ID (--percent N | --tokens N | --default) [--model PROVIDER/MODEL]
   scranton context notes --data DIR --project ID (--file FILE | --clear)
@@ -145,6 +151,7 @@ Work
   scranton undo                                      Restore files changed by the last run
   scranton projects list|add|remove                  Projects; scranton chats <project> lists threads
   scranton dreaming status|run|on|off                Project memory (off by default)
+  scranton skills status|on|off --project ID         Pipeline skills from past runs (records outcomes; learning off by default)
 
 Watch
   scranton dashboard                                 Live terminal dashboard (second terminal)
@@ -199,6 +206,10 @@ const OPTIONS = {
   file: { type: 'string' },
   clear: { type: 'boolean' },
   proposal: { type: 'string' },
+  id: { type: 'string' },
+  mode: { type: 'string' },
+  to: { type: 'string' },
+  limit: { type: 'string' },
   data: { type: 'string' },
   'single-hive': { type: 'boolean' },
   project: { type: 'string' },
@@ -329,6 +340,10 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     } else loadDotEnv(cwd);
     if (command === 'dreaming') return await cmdDreaming(rest, values, { stdout, env, cwd, auth, completeReflection });
     if (command === 'context') return await cmdContext(rest, values, { stdout, env, cwd });
+    if (command === 'skills') {
+      try { return await cmdSkills(rest, values, { stdout, stderr, env, cwd }); }
+      catch (err) { if (err instanceof SkillsUsageError) throw new UsageError(err.message); throw err; }
+    }
     if (['accounts', 'login', 'logout', 'provider'].includes(command)) {
       return await cmdAuth(command, rest, values, { stdout, stderr, stdin, auth: auth ?? createAuthService({ env }) });
     }

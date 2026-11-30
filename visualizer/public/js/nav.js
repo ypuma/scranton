@@ -40,15 +40,16 @@ async function getDoc(url) {
 }
 
 // getScope(): the scope on screen. navigate(scope, { replace }) shows another one. openRun(opts): the New run drawer.
-// openDreams(projectId): the project's Dreams drawer; it leaves the chat on screen as it is. topbar: the top bar
+// openDreams(projectId): the project's Dreams drawer; it leaves the chat on screen as it is. openSkills(projectId): its
+// Pipeline skills drawer, offered only by a Registry server. topbar: the top bar
 // (topbar-store.js), whose projects toggle this fills and answers.
-export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, topbar = createTopbarStore() }) {
+export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, openSkills = null, topbar = createTopbarStore() }) {
   const e = { scrim: $('nav-scrim'), main: $('main-col') };
   // The sidebar as the island draws it (visualizer/src/nav/sidebar.jsx): shown, the projects and chats of the model,
   // the "..." rows that are open, the status line, and focus requests ('current': the chat on screen, else the first
   // control of the list).
   const viewListeners = new Set();
-  let view = { shown: false, single: false, canCreate: false, capacity: '', status: { text: '', tone: '' }, projects: [], open: [], dreams: Boolean(openDreams), focus: { to: null, seq: 0 } };
+  let view = { shown: false, single: false, canCreate: false, capacity: '', status: { text: '', tone: '' }, projects: [], open: [], dreams: Boolean(openDreams), skills: Boolean(openSkills), focus: { to: null, seq: 0 } };
   const setView = (patch) => {
     const next = { ...view, ...patch };
     if (JSON.stringify(next) === JSON.stringify(view)) return;
@@ -211,11 +212,12 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     },
     newChat: (projectId) => newChat(projectId),
     newProject: () => newProject(),
-    // name: 'rename' | 'remove' | 'dreams'; block: why it cannot be done, said in the status line instead
+    // name: 'rename' | 'remove' | 'dreams' | 'skills'; block: why it cannot be done, said in the status line instead
     row(name, kind, target, block = '') {
       if (block) return status(block, 'error');
       if (name === 'rename') return rename(kind, target);
       if (name === 'dreams') return openDreams?.(target.project);
+      if (name === 'skills') return openSkills?.(target.project);
       return remove(kind, target);
     },
     // a chosen chat closes the overlay so the chat is visible

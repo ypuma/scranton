@@ -237,6 +237,9 @@ class RunStatus(StrictModel):
     instructions: dict[str, Any] | None = None
     grounding: dict[str, Any] = Field(default_factory=dict)
     procedure: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "name": None, "digest": None, "situation": None})
+    # Omitted while disabled so legacy status.json files keep their exact key set.
+    skills: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "revision": None, "mode": None, "shown": 0, "trial": 0},
+                                   exclude_if=lambda value: not value.get("enabled"))
     schema_version: Literal[1] = Field(default=1, alias="schema", serialization_alias="schema")
     run_id: str
     status: Literal["running", "awaiting_approval", "suspended", "succeeded", "failed", "rejected", "cancelled"]

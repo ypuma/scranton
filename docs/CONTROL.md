@@ -452,6 +452,20 @@ Reflection adds `GET /api/projects/:id/dreaming/proposal` (200 reflection status
 
 Defaults: scheduling off, policy application independently off, interval 360 minutes. Scheduling runs only in the live Registry server, defers project activity/recovery and is stopped on server close. Explicit sweeps require no model. New runs may receive bounded, live-source-revalidated advisory project memory; separately opted-in retry caps cannot exceed current operator ceilings and require an exact current evaluator cohort. No approvals or mandatory checks are inherited or removed. Full payload, provenance/privacy, CLI, replay exclusions and legacy Pipeline coverage: [DREAMING.md](DREAMING.md).
 
+## Project skills (Registry only)
+
+The Pipeline skill library of a project ([SKILLS.md](SKILLS.md)) has three routes with the same protections as the Dreaming routes (loopback peer, local Host, `X-Scranton-Client: 1` also on GET, exact local Origin when supplied; POST bodies are JSON objects of at most 262144 bytes without extra fields). Each engine call is one deterministic `skills` command with a 60 s timeout; no route calls a model.
+
+| Method | Path | Body or query | Result |
+|---|---|---|---|
+| GET | `/api/projects/:p/skills` | — | `{ library, enabled, recording, learning, lastLearn, status }`; `status` is the engine's `skills status` document, which the engine also produces without `library.json` and without creating anything |
+| GET | `/api/projects/:p/skills/journal` | optional `limit` 1–200, default 50 | the engine's journal document |
+| POST | `/api/projects/:p/skills` | `{ action, id?, mode?, to? }`, `action` one of `on`, `off`, `learn`, `rollback`, `approve`, `reject`, `disable`, `lock`, `unlock` | the engine result plus `{ library, enabled, recording }` |
+
+Arguments follow `scranton skills`: `mode` (`auto`, `propose`, `observe`) only with `on`, `id` only and required with `approve`/`reject`/`disable`/`lock`/`unlock`, `to` (integer ≥ 0) only with `rollback`. `learn` is the deterministic cycle (ingest, decisions, gaps) without a learner model; it also works while recording and does not create `library.json`. `enabled` means `library.json` exists and `recording` that it does not: every real run records its outcome by default, and only `on` or `off` create `library.json` (`off` with mode `off`, which stops the recording). The mode itself is in `status`. `learning`/`lastLearn` describe the background learner cycle the server starts after a real run (see [SKILLS.md](SKILLS.md#scranton-integration)).
+
+Statuses: 200 success; 400 invalid body, field, query or engine input (exit 2, with the engine's message); 403 missing client header or foreign Host/Origin; 404 unknown project; 409 an action other than `on`/`off`/`learn` (or the journal) without `library.json`, Single mode (`single_mode`) or a closing server; 503 engine not available; 500 any other engine failure. The routes are not on the relay allowlists, and there is no UI panel yet.
+
 ## 12. Context system (Registry only)
 
 A turn is a run that is no longer live, including failed or interrupted runs. The next turn's advisory pack is rebuilt deterministically from disk, without model calls, network access or Pi session reuse. Projects never share context with other projects. Single-hive behavior is unchanged; these routes do not exist there. Context operations are non-journaled and add no event types.
