@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from scranton_pipeline.skills import store
+from scranton_pipeline.skills import experience, store
 from scranton_pipeline.skills.model import SIGNAL, Library, Skill
 from scranton_pipeline.skills.runtime import render
 
@@ -31,9 +31,13 @@ class Policy:
     gap_min_rate: float = 0.2
     cooldown: int = 10
     max_bytes: int = 1500
+    # Recorded runs after which an undecided trial ends: a rare situation never reaches max_trial in the kept window.
+    max_trial_age: int = 400
 
 
 DEFAULT = Policy()
+# The age is counted over kept records, so it must end a trial before its start is pruned away.
+assert DEFAULT.max_trial_age < experience.KEEP_RECORDS
 # Avoidable context rounds stand for extra model calls: a skill judged on one must also save calls.
 EFFICIENCY = frozenset({"next:implement.context", "next:plan.context"})
 
@@ -70,7 +74,8 @@ def _tally(rows: Iterable[Record], skill: Skill) -> dict[str, Any]:
 def opportunities(skill: Skill, records: Sequence[Record], arms: tuple[str, str]) -> list[Record]:
     # Experience from before the last status change belongs to the decision that change made (or a rollback undid).
     # A run is a chance only when the skill could have been shown and its target could have been hit.
-    chances = [r for r in records if int(r.get("seq", 0)) > skill.changed_at
+    # Observe-period runs show nothing (every arm is control or holdout), so they judge no skill.
+    chances = [r for r in records if int(r.get("seq", 0)) > skill.changed_at and r.get("mode") != "observe"
                and r.get("arms", {}).get(skill.id) in arms and {skill.situation, skill.measured} <= situations(r)]
     return sorted(chances, key=lambda r: int(r.get("seq", 0)))
 
@@ -132,6 +137,14 @@ def decide(skill: Skill, records: Sequence[Record], policy: Policy = DEFAULT) ->
         ev["looked"] = len(prefix)
         tallies = [_tally((r for r in prefix if r["arms"][skill.id] == arm), skill) for arm in arms]
         decision, reason = verdict(tallies[0], tallies[1], skill.goal, policy, efficiency=skill.signal in EFFICIENCY)
+        newest = max((int(r.get("seq", 0)) for r in records), default=0)
+        if decision == "keep" and newest - skill.changed_at >= policy.max_trial_age:
+            # Too rare to reach max_trial in time: judged once on every opportunity it has, like at the cap.
+            t, c = (_tally((r for r in chances if r["arms"][skill.id] == arm), skill) for arm in arms)
+            decision, reason = "retire", "too_rare"
+            if (skill.goal == "consolidate" and min(t["n"], c["n"]) >= policy.min_arm
+                    and prob_better(t["clean"], t["n"], c["clean"], c["n"]) >= policy.noninferior):
+                decision, reason = "promote", "noninferior"
     elif skill.status == "active":
         ev = evidence(skill, records, ("shown", "holdout"), policy.window)
         decision, reason = "keep", ""
@@ -181,8 +194,8 @@ SPECIFICITY = {"violation": 0, "next": 1, "fail": 2}
 
 
 def trial_situations(library: Library) -> set[str]:
-    """Situations a trial skill is shown or measured in: another trial there would confound it."""
-    return {situation for s in library.skills if s.status == "trial" for situation in (s.situation, s.measured)}
+    """Situations a trial or proposed skill is shown or measured in: another trial there would confound it."""
+    return {situation for s in library.skills if s.status in {"proposed", "trial"} for situation in (s.situation, s.measured)}
 
 
 def _cooling(target: tuple[str, str | None], library: Library, records: Sequence[Record],

@@ -4,6 +4,7 @@ import json
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -166,7 +167,7 @@ def evaluate_task(pack: Pack, task: Task, cfg: EngineConfig, directory: Path, *,
 
 def evaluate(pack: Pack, out: Path, *, cfg: EngineConfig, graph: Graph | None = None, tasks: str | None = None,
              split: str = "all", models: str = "scripted", trust_host: bool = False, deadline: float | None = None,
-             skills: Path | None = None) -> dict[str, Any]:
+             skills: Path | None = None, stopped: Callable[[], bool] | None = None) -> dict[str, Any]:
     selected = select(pack, tasks, split)
     validate_trust(cfg, trust_host)
     out = output_dir(out, pack)
@@ -175,6 +176,8 @@ def evaluate(pack: Pack, out: Path, *, cfg: EngineConfig, graph: Graph | None = 
     for task in selected:
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Evolution deadline between tasks")
+        if stopped is not None and stopped():
+            raise InterruptedError("Evaluation stopped between tasks")
         result, meta = evaluate_task(pack, task, cfg, out / task.id, models=models, graph=graph,
                                      trust_host=trust_host, deadline=deadline, skills=skills)
         results.append(result)

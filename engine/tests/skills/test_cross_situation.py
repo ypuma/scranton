@@ -61,10 +61,9 @@ def test_gap_exclusion_covers_shown_and_target_situations_of_trials():
         ("implement.start", IMPL), ("plan.context", IMPL), ("review.start", "next:review.repair")]
     # The trial is shown at plan.context and measured at implement.start: both situations are closed to new gaps.
     assert [(g["situation"], g["signal"]) for g in gaps(Library(skills=[SHOWN]), rows)] == [("review.start", "next:review.repair")]
-    # A pending skill closes its target only.
+    # A proposed skill occupies its shown and measured situations like a trial.
     proposed = SHOWN.model_copy(update={"status": "proposed"})
-    assert sorted((g["situation"], g["signal"]) for g in gaps(Library(skills=[proposed]), rows)) == [
-        ("plan.context", IMPL), ("review.start", "next:review.repair")]
+    assert [(g["situation"], g["signal"]) for g in gaps(Library(skills=[proposed]), rows)] == [("review.start", "next:review.repair")]
 
 
 def test_regime_counts_runs_where_skills_shown_or_measured_there_were_shown():

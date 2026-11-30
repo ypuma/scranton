@@ -92,7 +92,7 @@ test('Skills: a library attaches to real runs, and one learner cycle follows the
   assert.equal((await f.settled(runId)).status, 'succeeded');
   const state = await f.learned();
   const runDir = path.join(f.pipelineDir(), 'runs', runId);
-  assert.deepEqual(f.learns(), [['skills', 'learn', '--library', f.lib, '--run-dir', runDir, '--config', request, '--learner', 'planner', '--real-calls', '--gate', 'core', '--max-seconds', '240']]);
+  assert.deepEqual(f.learns(), [['skills', 'learn', '--library', f.lib, '--run-dir', runDir, '--config', request, '--learner', 'planner', '--real-calls', '--gate', 'core', '--max-seconds', '240', '--parent-guard']]);
   assert.equal(state.lastLearn.ok, true);
   assert.equal(state.lastLearn.result.ingested, 1);
   assert.ok(Number.isFinite(Date.parse(state.lastLearn.at)));

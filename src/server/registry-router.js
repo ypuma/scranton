@@ -381,6 +381,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
         try { argv = engineArgs(body.action, library, { id: body.id, mode: body.mode, to: body.to === undefined ? undefined : String(body.to) }); }
         catch (err) { if (err instanceof SkillsUsageError) throw fail(400, err.message); throw err; }
         if (!enabled && !['on', 'off', 'learn'].includes(body.action)) throw fail(409, 'Skill learning is not on for this project');
+        if (body.action === 'off') await pipeline.cancelLearning(project.id);
         const value = await pipeline.skillsCommand(argv);
         json(res, 200, { ...value, ...skillLibrary(dataDir, project.id) }); return true;
       }
@@ -425,6 +426,8 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
           if (chats.some((c) => c.error || live(c))) throw fail(409, 'Project has running chats or requires recovery');
           if (body.deleteHistory !== undefined && typeof body.deleteHistory !== 'boolean') throw fail(400, 'Invalid deleteHistory');
           await dreams.get(body.id)?.close(); dreams.delete(body.id); nextDream.delete(body.id);
+          // A learner still running would write the skill library back into a removed project.
+          await pipeline.cancelLearning(body.id);
           if (body.deleteHistory) for (const chat of chats) if (chat.engine === 'pipeline') pipeline.remove(chat);
           registry.removeProject(body.id, { deleteHistory: body.deleteHistory, isRunning: live });
           json(res, 200, { ok: true });

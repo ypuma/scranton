@@ -116,14 +116,25 @@ def pinned(run_dir: Path, enabled: bool) -> Pinned | None:
     return copy
 
 
+def block(text: str) -> str:
+    """The prompt block a rendered skills text becomes (JSON-encoded, ASCII-escaped, wrapped)."""
+    from scranton_pipeline.agents.prompts import block as file_block
+    return "\n" + file_block("skills", {"skills": text})
+
+
+def size(text: str) -> int:
+    """Bytes a rendered skills text takes in a prompt; the one measure for rendering, admission and consolidation."""
+    return len(block(text).encode())
+
+
 def render(skills: Sequence[Renderable], max_bytes: int) -> tuple[str, list[str]]:
-    if not skills or len(HEADER.encode()) > max_bytes:
+    if not skills or size(HEADER) > max_bytes:
         return "", []
     text, ids = HEADER, []
     for skill in skills:
         # Learned advice cannot masquerade as a grounding citation.
         line = CITATION.sub("[not evidence]", f"- [{skill.id}] {skill.title}: {skill.body}")
-        if len((text + "\n" + line).encode()) > max_bytes:
+        if size(text + "\n" + line) > max_bytes:
             break
         text += "\n" + line
         ids.append(skill.id)

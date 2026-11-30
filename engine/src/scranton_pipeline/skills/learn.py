@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 Propose = Callable[[str], SkillProposal]
 Gate = Callable[[Library, Library], tuple[bool, list[str]]]
 Rollout = Callable[[Library, Path], dict[str, Any]]
+Stopped = Callable[[], bool]
 PROMPT_BYTES = 30000
 MEMORY = 5
 KEEP_FAILED_GATES = 3
@@ -86,6 +87,10 @@ HARNESS = (
 
 class LearnerInvalid(ValueError):
     """The learner's output stayed invalid beyond its repair budget; counts as a rejected proposal."""
+
+
+class LearnerStopped(RuntimeError):
+    """The parent guard asked the cycle to stop; nothing is admitted after it."""
 
 
 def _now() -> str:
@@ -145,8 +150,8 @@ def _description(situation: str) -> str:
 
 
 def _situations(library: Library) -> list[dict[str, Any]]:
-    # The caps allow one trial skill per shown situation; proposed skills are not counted by them.
-    taken = {s.situation for s in library.skills if s.status == "trial"}
+    # The caps allow one trial or proposed skill per shown situation.
+    taken = {s.situation for s in library.skills if s.status in {"proposed", "trial"}}
     return [{"id": n.id, "role": ROLES.get(n.id.split(".")[0], ""), "description": n.description,
              **({"taken": True} if n.id in taken else {})}
             for n in load_procedure(None).nodes if n.id in VOCABULARY]
@@ -210,7 +215,8 @@ def _check(library: Library, gap: dict[str, Any], proposal: SkillProposal, rejec
         return None, "none", ["Learner proposed no skill"]
     situation, kind = gap["situation"], gap["kind"]
     mode = library.settings.mode
-    trial_situations = assess.trial_situations(library)
+    # Only trials make a gap stale here; a proposed skill in the situation is refused by the caps below.
+    trial_situations = {x for s in library.skills if s.status == "trial" for x in (s.situation, s.measured)}
     if mode not in {"auto", "propose"} or situation in trial_situations:
         return None, "stale", [f"Gap is no longer open (mode {mode}, trial in situation: {situation in trial_situations})"]
     if kind != "consolidate" and any(s.target == (situation, gap["signal"]) and s.status in {"proposed", "trial"} for s in library.skills):
@@ -228,12 +234,14 @@ def _check(library: Library, gap: dict[str, Any], proposal: SkillProposal, rejec
     if issues:
         return None, "text_rules", issues
     named = list(proposal.supersedes)
-    # A revision replaces skills measured here wherever they are shown; a merge only skills shown here.
+    # A revision replaces only skills with the gap's target (the trial measures nothing else), wherever they are
+    # shown; a merge only skills shown here.
     eligible = {s.id for s in library.skills if s.status == "active" and not s.locked
-                and situation in ({s.situation} if kind == "consolidate" else {s.situation, s.measured})}
+                and (s.situation == situation if kind == "consolidate" else s.target == (situation, gap["signal"]))}
     wrong = [i for i in named if i not in eligible]
     if len(set(named)) != len(named) or wrong:
-        return None, "supersedes", [f"Not an unlocked active skill of {situation} (or repeated): {', '.join(wrong) or 'duplicate'}"]
+        where = situation if kind == "consolidate" else f"{situation} {gap['signal']}"
+        return None, "supersedes", [f"Not an unlocked active skill of {where} (or repeated): {', '.join(wrong) or 'duplicate'}"]
     if kind == "create" and named:
         return None, "supersedes", ["A create proposal supersedes nothing"]
     if kind == "revise" and gap.get("skill") not in named:
@@ -263,6 +271,12 @@ def _check(library: Library, gap: dict[str, Any], proposal: SkillProposal, rejec
         return None, "duplicate", ["Body repeats an existing, retired or rejected skill"]
     if not render([skill], policy.max_bytes)[1]:
         return None, "too_long", [f"The skill does not render within {policy.max_bytes} bytes"]
+    # A proposed skill holds its shown situation like a trial: approving a second one there would break the caps.
+    held = [s for s in library.skills if s.status == "proposed"]
+    caps = [f"A proposed skill is already shown in situation: {shown}."] if any(s.situation == shown for s in held) else []
+    caps += [f"A proposed skill already has target: {measured} {signal}."] if any(s.target == skill.target for s in held) else []
+    if caps:
+        return None, "library_caps", caps
     for status in {skill.status, "trial"}:
         # Also as trial: a proposal held for approval must still be approvable and testable by the gate.
         candidate = library.model_copy(deep=True)
@@ -274,8 +288,10 @@ def _check(library: Library, gap: dict[str, Any], proposal: SkillProposal, rejec
 
 
 def admit(library_dir: Path, gap: dict[str, Any], proposal: SkillProposal, gate: Gate | None, *,
-          policy: assess.Policy = assess.DEFAULT) -> dict[str, Any]:
+          policy: assess.Policy = assess.DEFAULT, stopped: Stopped | None = None) -> dict[str, Any]:
     """Admit a proposal as trial (auto) or proposed (propose); every rejection is journaled and cools the target down."""
+    def stopping() -> bool:
+        return stopped is not None and stopped()
     library_dir = store.checked(library_dir)
     current = store.load(library_dir)
     rejected = _rows(library_dir / "rejected.jsonl")
@@ -284,16 +300,25 @@ def admit(library_dir: Path, gap: dict[str, Any], proposal: SkillProposal, gate:
     if skill is None:
         return {"rejected": _reject(library_dir, gap, proposal, reason, diagnostics, signal)}
     if gate is not None:
+        if stopping():
+            return {"skipped": "stopped"}
         candidate = current.model_copy(deep=True)
         candidate.skills.append(skill.model_copy(update={"status": "trial"}))
         try:
             ok, diagnostics = gate(current, candidate)
         except Exception as exc:  # noqa: BLE001 - a broken or timed-out gate says nothing about the proposal
+            if stopping():
+                return {"skipped": "stopped"}
             _note(library_dir, {"action": "learn_skipped", "reason": "gate_error", "situation": gap["situation"],
                                 "detail": f"{type(exc).__name__}: {exc}"[:400]})
             return {"skipped": f"gate_error: {type(exc).__name__}"}
+        if stopping():
+            # A gate cut short by the stop says nothing about the skill.
+            return {"skipped": "stopped"}
         if not ok:
             return {"rejected": _reject(library_dir, gap, proposal, "gate_failed", diagnostics, skill.signal)}
+    if stopping():
+        return {"skipped": "stopped"}
     outcome: dict[str, Any] = {}
 
     def add(library: Library) -> list[store.Change]:
@@ -312,7 +337,7 @@ def admit(library_dir: Path, gap: dict[str, Any], proposal: SkillProposal, gate:
 
 
 def learn(library_dir: Path, *, run_dirs: Iterable[Path] = (), propose: Propose | None = None, gate: Gate | None = None,
-          policy: assess.Policy = assess.DEFAULT, max_proposals: int = 1) -> dict[str, Any]:
+          policy: assess.Policy = assess.DEFAULT, max_proposals: int = 1, stopped: Stopped | None = None) -> dict[str, Any]:
     if not 0 <= max_proposals <= MAX_TRIAL:
         raise store.invalid(f"max_proposals must be between 0 and {MAX_TRIAL}", code="usage")
     library_dir = store.checked(library_dir)
@@ -350,17 +375,33 @@ def learn(library_dir: Path, *, run_dirs: Iterable[Path] = (), propose: Propose 
                 break
             gap = open_gaps[0]
             tried.add((gap["situation"], gap["signal"], gap["kind"]))
+            user = learner_prompt(current, gap, rows)
+            # The library may have been switched off or to observe since the cycle started: no learner call then.
+            now = store.load(library_dir).settings.mode
+            if now not in {"auto", "propose"}:
+                skipped = f"mode {now}"
+                break
+            if stopped is not None and stopped():
+                skipped = "stopped"
+                _note(library_dir, {"action": "learn_skipped", "reason": skipped, "situation": gap["situation"]})
+                break
             try:
-                proposal = propose(learner_prompt(current, gap, rows))
+                proposal = propose(user)
             except LearnerInvalid as exc:
+                if stopped is not None and stopped():
+                    skipped = "stopped"
+                    _note(library_dir, {"action": "learn_skipped", "reason": skipped, "situation": gap["situation"]})
+                    break
                 rejected.append(_reject(library_dir, gap, None, "invalid_output", [str(exc)]))
                 continue
             except Exception as exc:  # noqa: BLE001 - provider errors and deadlines leave the library as it was
                 skipped = "deadline" if isinstance(exc, TimeoutError) else f"learner_error: {type(exc).__name__}"
+                if stopped is not None and stopped():
+                    skipped = "stopped"
                 _note(library_dir, {"action": "learn_skipped", "reason": skipped, "situation": gap["situation"]})
                 break
             try:
-                outcome = admit(library_dir, gap, proposal, gate, policy=policy)
+                outcome = admit(library_dir, gap, proposal, gate, policy=policy, stopped=stopped)
             except Exception as exc:  # noqa: BLE001 - admission failure must not undo the deterministic part
                 skipped = f"admit_error: {type(exc).__name__}"
                 _note(library_dir, {"action": "learn_skipped", "reason": skipped, "situation": gap["situation"]})
@@ -371,6 +412,8 @@ def learn(library_dir: Path, *, run_dirs: Iterable[Path] = (), propose: Propose 
                 rejected.append(outcome["rejected"])
             else:
                 skipped = outcome["skipped"]
+                if skipped == "stopped":
+                    _note(library_dir, {"action": "learn_skipped", "reason": skipped, "situation": gap["situation"]})
                 break
     final = store.load(library_dir)
     return {"schema": 1, "revision": final.revision, "mode": final.settings.mode, "ingested": ingested,
@@ -395,13 +438,15 @@ def compare(current: dict[str, Any], candidate: dict[str, Any]) -> tuple[bool, l
 class PackGate:
     """Regression gate over a pack's val split; the current library's rollout is computed once per rendered set."""
 
-    def __init__(self, rollout: Rollout, out: Path) -> None:
-        self.rollout, self.out = rollout, out
+    def __init__(self, rollout: Rollout, out: Path, stopped: Stopped | None = None) -> None:
+        self.rollout, self.out, self.stopped = rollout, out, stopped
         self.failed = False
         self.rollouts = 0
         self.baseline: dict[str, dict[str, Any]] = {}
 
     def _run(self, label: str, library: Library) -> dict[str, Any]:
+        if self.stopped is not None and self.stopped():
+            raise LearnerStopped("Stopped before a gate rollout")
         self.rollouts += 1
         forced = library.model_copy(deep=True)
         forced.settings.mode = "auto"
@@ -421,7 +466,7 @@ class PackGate:
 
 
 def pack_gate(pack: "Pack", cfg: "EngineConfig", out: Path, *, models: str = "scripted", trust_host: bool = False,
-              deadline: float | None = None, rollout: Rollout | None = None) -> PackGate:
+              deadline: float | None = None, rollout: Rollout | None = None, stopped: Stopped | None = None) -> PackGate:
     from scranton_pipeline.evals.evaluate import evaluate
 
     def evaluate_rollout(library: Library, directory: Path) -> dict[str, Any]:
@@ -429,8 +474,8 @@ def pack_gate(pack: "Pack", cfg: "EngineConfig", out: Path, *, models: str = "sc
         copy.mkdir(parents=True)
         store.write_json(copy / "library.json", library.dump())
         return evaluate(pack, directory / "eval", cfg=cfg, split="val", models=models, trust_host=trust_host,
-                        deadline=deadline, skills=copy)
-    return PackGate(rollout or evaluate_rollout, Path(out))
+                        deadline=deadline, skills=copy, stopped=stopped)
+    return PackGate(rollout or evaluate_rollout, Path(out), stopped)
 
 
 def _prune_failed(gates: Path) -> None:
@@ -442,14 +487,14 @@ def _prune_failed(gates: Path) -> None:
 def run_learning(library_dir: Path, *, run_dirs: Iterable[Path] = (), cfg: "EngineConfig | None" = None,
                  learner: str | None = None, script: Path | None = None, real_calls: bool = False, pack: str = "core",
                  gate_models: str = "scripted", trust_host: bool = False, max_seconds: float = 3600,
-                 policy: assess.Policy | None = None, max_proposals: int = 1) -> dict[str, Any]:
+                 policy: assess.Policy | None = None, max_proposals: int = 1, guarded: bool = False) -> dict[str, Any]:
     from scranton_pipeline.agents.gateway import ChatModelGateway, call_context
     from scranton_pipeline.agents.providers import build_chat_model
     from scranton_pipeline.config import EngineConfig, ModelConfig
     from scranton_pipeline.evals.evaluate import base_config, check_models
     from scranton_pipeline.evals.pack import load_pack, select
     from scranton_pipeline.observability import EventLog, UsageLedger
-    from scranton_pipeline.runner import validate_trust
+    from scranton_pipeline.runner import parent_guard, validate_trust
     from scranton_pipeline.tools.process import StopSignal
 
     def usage(message: str) -> EngineError:
@@ -477,6 +522,11 @@ def run_learning(library_dir: Path, *, run_dirs: Iterable[Path] = (), cfg: "Engi
         # Without a learner nothing is proposed, so the gate has nothing to judge.
         return learn(library_dir, run_dirs=run_dirs, propose=None, gate=None, policy=policy)
     deadline = time.monotonic() + max_seconds
+    stop = StopSignal(library_dir / "cancel.requested")
+    if guarded:
+        # Like run --parent-guard: the cycle stops once the parent's stdin pipe closes.
+        parent_guard(stop)
+    stopped = stop.suspend_requested
     gate: PackGate | None = None
     if pack != "none":
         evaluation = load_pack(pack)
@@ -491,7 +541,8 @@ def run_learning(library_dir: Path, *, run_dirs: Iterable[Path] = (), cfg: "Engi
         validate_trust(gate_cfg, trust_host)
         select(evaluation, None, "val")
         cycle = f"{datetime.now(UTC):%Y%m%dT%H%M%S%f}-{uuid.uuid4().hex[:6]}"
-        gate = pack_gate(evaluation, gate_cfg, library_dir / "gate" / cycle, models=gate_models, trust_host=trust_host, deadline=deadline)
+        gate = pack_gate(evaluation, gate_cfg, library_dir / "gate" / cycle, models=gate_models, trust_host=trust_host,
+                         deadline=deadline, stopped=stopped)
     library_dir.mkdir(parents=True, exist_ok=True)
     base = cfg or EngineConfig.model_validate({"models": {r: {"provider": "scripted", "model": "unused", "script_path": "unused"}
                                                           for r in ("planner", "implementer", "reviewer")}, "allow_no_checks": True})
@@ -504,7 +555,7 @@ def run_learning(library_dir: Path, *, run_dirs: Iterable[Path] = (), cfg: "Engi
     learner_cfg = base.model_copy(update={"models": base.models.model_copy(update={"refiner": model}), "limits": limits})
     redactor = Redactor([v for k, v in os.environ.items() if any(s in k.upper() for s in ("KEY", "TOKEN", "SECRET", "PASSWORD")) and len(v) >= 12])
     events = EventLog(library_dir / "events.jsonl", "skills", redactor)
-    chat = build_chat_model(model, os.environ, ledger=ledger, role="refiner", run_dir=library_dir, stop=StopSignal(library_dir / "cancel.requested"))
+    chat = build_chat_model(model, os.environ, ledger=ledger, role="refiner", run_dir=library_dir, stop=stop)
     gateway = ChatModelGateway({"refiner": chat}, learner_cfg, ledger, events)
     learner_model = model
 
@@ -527,7 +578,8 @@ def run_learning(library_dir: Path, *, run_dirs: Iterable[Path] = (), cfg: "Engi
                 call_context.reset(token)
         raise LearnerInvalid("Learner output invalid beyond repair budget")
     try:
-        result = learn(library_dir, run_dirs=run_dirs, propose=propose, gate=gate, policy=policy, max_proposals=max_proposals)
+        result = learn(library_dir, run_dirs=run_dirs, propose=propose, gate=gate, policy=policy, max_proposals=max_proposals,
+                       stopped=stopped)
     finally:
         if gate is not None:
             if not gate.failed:

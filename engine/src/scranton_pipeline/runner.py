@@ -214,6 +214,9 @@ def learn_after_run(deps: Dependencies, status: RunStatus, *, demo: bool) -> Non
     try:
         from scranton_pipeline.skills import assess, experience
         library = Path(path)
+        # Switched off while the run was going: the engine ignores the library from then on. load creates nothing.
+        if (library / "library.json").exists() and skills_store.load(library).settings.mode == "off":
+            return
         ingested = experience.ingest(deps.run_dir, library)
         result = assess.apply(library, assess.Policy(max_bytes=deps.cfg.skills.max_bytes))
         deps.events.emit("skills_updated", ingested=ingested, promoted=result["promoted"], retired=result["retired"], revision=result["revision"])

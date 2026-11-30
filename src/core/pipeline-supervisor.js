@@ -80,16 +80,17 @@ export function skillLibrary(dataDir, projectId) {
 // The engine's own deadline ends a cycle a minute before Node would kill it.
 const LEARN_TIMEOUT_MS = 300000;
 // Like execPipeline, but keeps the run's own credential environment, which pipelineChildEnv would strip.
+// Like a run, the learner gets --parent-guard: its stdin stays open, so it stops when this process dies.
 function runLearner(spec, args, childEnv, signal) {
   return new Promise((resolve) => {
     if (signal.aborted) { resolve({ code: null, value: null, error: 'Skill learner cancelled' }); return; }
-    const child = spawnPipeline(spec, args, childEnv);
+    const child = spawnPipeline(spec, [...args, '--parent-guard'], childEnv);
     let stdout = '', stderr = '', error = null;
     const stop = (message) => { error ??= message; void killTree(child); };
     const abort = () => stop('Skill learner cancelled');
     signal.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => stop('Skill learner timed out'), LEARN_TIMEOUT_MS);
-    child.stdin.on('error', () => {}); child.stdin.end();
+    child.stdin.on('error', () => {});
     child.stdout.on('data', (d) => { stdout = (stdout + d).slice(-1024 * 1024); });
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-8192); });
     child.on('error', () => { error ??= 'Skill learner could not start'; });
@@ -385,9 +386,9 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     })().finally(() => normalizing.delete(runDir)));
     await normalizing.get(runDir);
   }
-  function learnOnce(spec, projectId, library, job) {
+  function learnOnce(spec, projectId, library, job, signal) {
     const args = ['skills', 'learn', '--library', library, ...[...job.runDirs].flatMap((d) => ['--run-dir', d]), '--config', job.config, '--learner', 'planner', '--real-calls', '--gate', 'core', '--max-seconds', String(LEARN_TIMEOUT_MS / 1000 - 60)];
-    return runLearner(spec, args, { ...pipelineChildEnv(env), ...job.extra }, learnStop.signal).then((r) => {
+    return runLearner(spec, args, { ...pipelineChildEnv(env), ...job.extra }, signal).then((r) => {
       const ok = r.code === 0 && !r.error && object(r.value);
       let result = null;
       if (ok) { try { result = JSON.parse(sandboxText(JSON.stringify(r.value))); } catch {} if (result === null || JSON.stringify(result).length > 16384) result = { schema: r.value.schema, revision: r.value.revision, mode: r.value.mode, truncated: true }; }
@@ -397,16 +398,26 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
   }
   // One background cycle per project; triggers while it runs merge into one follow-up. Never awaited by run handling.
   function learn(spec, projectId, library, runDir, config, extra) {
-    const state = learners.get(projectId) ?? { flight: null, next: null, lastLearn: null };
+    const state = learners.get(projectId) ?? { flight: null, next: null, lastLearn: null, stop: null };
     learners.set(projectId, state);
     state.next = { runDirs: new Set([...(state.next?.runDirs ?? []), runDir]), config, extra };
     if (state.flight) return;
+    // One controller per flight, so cancelLearning(projectId) stops only that project's learner.
+    const stop = state.stop = new AbortController(), signal = AbortSignal.any([learnStop.signal, stop.signal]);
     state.flight = (async () => {
-      while (state.next && !learnStop.signal.aborted) {
+      while (state.next && !signal.aborted) {
         const job = state.next; state.next = null;
-        state.lastLearn = await learnOnce(spec, projectId, library, job);
+        state.lastLearn = await learnOnce(spec, projectId, library, job, signal);
       }
-    })().catch(() => {}).finally(() => { state.flight = null; });
+    })().catch(() => {}).finally(() => { state.flight = null; if (state.stop === stop) state.stop = null; });
+  }
+  // Drops the pending follow-up, aborts the running cycle and resolves once its child has exited.
+  async function cancelLearning(projectId) {
+    const state = learners.get(validateId(projectId));
+    if (!state) return;
+    state.next = null;
+    state.stop?.abort();
+    await state.flight;
   }
   function afterRun(spec, chat, observedDir, before, extra) {
     if (closing || terminal.has(before?.status)) return;
@@ -629,7 +640,7 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     if (r.code !== 0 || r.error || !object(r.value) || r.value.status === 'error') throw fail(500, `Skill ${argv[0]} failed: ${scrub(message)}`);
     return scrub(r.value);
   }
-  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, skills, learning, skillsCommand, get liveCount() { return children.size; },
+  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, skills, learning, cancelLearning, skillsCommand, get liveCount() { return children.size; },
     async detect(project, body) { pipelineFields(body, []); const spec = await available(); const r = await execPipeline(spec, ['detect', '--source', project.workspace], { env }); if (r.code !== 0 || !r.value) throw fail(503, 'Pipeline detection failed'); return { git: r.value.git, languages: r.value.languages, ...Object.fromEntries(['checks', 'setup'].map((name) => [name, (r.value[name] ?? []).map(({ argv, ...v }) => ({ ...v, command: formatPipelineCommand(argv) }))])) }; },
     stopLearning() { learnStop.abort(); },
     async close() {

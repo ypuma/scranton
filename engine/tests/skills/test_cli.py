@@ -31,7 +31,8 @@ def test_every_skills_action(tmp_path, capsys):
     assert cli(capsys, "disable", "--library", library, "--id", "held-skill")[1]["counts"]["retired"] == 2
     assert cli(capsys, "configure", "--library", library, "--mode", "observe")[1]["mode"] == "observe"
     code, rolled = cli(capsys, "rollback", "--library", library)
-    assert code == 0 and rolled["mode"] == "auto" and rolled["revision"] == 8
+    # A rollback restores skills only; the mode stays what configure set.
+    assert code == 0 and rolled["mode"] == "observe" and rolled["revision"] == 8
     code, rolled = cli(capsys, "rollback", "--library", library, "--to", "2")
     assert rolled["counts"] == {"proposed": 1, "trial": 1, "active": 0, "retired": 0}
     code, journal = cli(capsys, "journal", "--library", library, "--limit", "3")

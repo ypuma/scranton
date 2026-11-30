@@ -166,6 +166,7 @@ independent Beta(1 + clean, 1 + n − clean) posteriors (closed form, no samplin
 | trial | both arms ≥ 5 and P ≥ 0.95 (for a context-round signal also: fewer model calls per run with the skill than without) | promoted to `active`; skills it supersedes are retired |
 | trial | both arms ≥ 5 and P ≤ 0.05 | retired `worse` |
 | trial | 40 opportunities without a decision | retired `no_measurable_effect` (a consolidation is promoted when P ≥ 0.4; a context-round skill with P ≥ 0.95 but no fewer calls is retired `no_saving`) |
+| trial | 400 recorded runs since it started without a decision | retired `too_rare` (a consolidation with both arms ≥ 5 is promoted when P ≥ 0.4) |
 | active | newest 60 opportunities, both arms ≥ 5, P(shown cleaner than hold-out) ≤ 0.1 | retired `decayed` |
 
 A trial is only evaluated at every fifth opportunity. Looking after every run and stopping at the
@@ -193,16 +194,25 @@ that moves the cost without saving it. The comparison is of two means, not a tes
 affects it. Evidence also reports mean tokens per run for both arms (`tokens_t`, `tokens_c`); they
 are shown, not decided on.
 
+Runs recorded while the library was in `observe` mode never count as opportunities: nothing was
+shown in them, so they say nothing about a skill, and counting them would mix another period into
+the comparison. The record stores the mode the run was pinned with.
+
+Only 500 records are kept. The 400-run limit above closes a trial before its earliest runs are
+pruned, so the runs a look was made on are never replaced by other runs.
+
 A human-locked skill is never retired or superseded automatically.
 
 ## Gaps
 
 Over the newest 50 records, a `(situation, signal)` pair is a gap when the signal occurred in at
 least 3 runs and in at least 20% of the runs with that situation. Not raised: a target that already
-has a proposed or trial skill; a situation that a trial skill is shown in or measured in; a target in
+has a proposed or trial skill; a situation that a trial or proposed skill is shown in or measured in; a target in
 **cooldown** (fewer than 10 new opportunities since its last rejected proposal or retired skill).
 Library caps, checked at load and again at admission: at most one trial skill per shown situation,
-at most one per target and at most three in total, so trials do not confound each other.
+at most one per target and at most three in total, so trials do not confound each other. A proposed
+skill waiting for approval holds its situation and target in the same way, so a second proposal
+there is refused instead of becoming one that could never be approved.
 
 For a gap at situation X, only runs in which every active skill shown in X or measured in X was
 shown count: evidence from before a skill existed does not produce a new gap. A gap whose target
@@ -225,7 +235,8 @@ situations with their one-line descriptions and roles, and the output rules. The
 learner choose where the skill is shown: "show it to the role that can prevent the signal; the skill
 is judged on the gap's situation and signal regardless". Python still sets `measured_in` to the
 gap's situation and `signal` to the gap's signal; a proposal without a situation is shown in the
-gap's situation. A `revise` may show the new skill elsewhere than the skill it replaces; a `merge`
+gap's situation. A `revise` may show the new skill elsewhere than the skill it replaces, but it may
+supersede only active skills with the gap's own target, because only that target is measured; a `merge`
 stays in the gap's situation, because consolidation is about one situation's prompt bytes. The traces
 are marked as untrusted data.
 
@@ -238,11 +249,12 @@ the step's position in its plan and how many of the asked read paths the planner
 Admission is Python's decision. A proposal is rejected — journaled, with a cooldown — for: action
 `none` or not matching the gap, a situation that is not a vocabulary member (or, for a merge, not the
 gap's), text rule violations, wrong `supersedes`, a body that repeats an
-existing, retired or previously rejected skill for the target, not fitting the byte budget, library
+existing, retired or previously rejected skill for the target, not fitting the byte budget (measured
+as prompts encode the skills block, so a skill that is admitted is also shown), library
 caps, or a failed gate. A provider error, a deadline or a broken gate is a skipped cycle, not a
 rejection.
 
-A situation in which a trial skill is already shown is marked `taken` in the prompt's situation
+A situation in which a trial or proposed skill is already shown is marked `taken` in the prompt's situation
 list, because a second trial there would be refused by the caps. Rejections for `library_caps` or
 `stale` say nothing about the skill: they start the gap's cooldown, but the same text may be
 proposed again later and they are left out of the learner's memory.
@@ -269,7 +281,14 @@ python -m scranton_pipeline skills configure --library DIR --mode off|observe|pr
 `scranton skills …` wraps these per project ([guide](guide/skills.md)). `rollback` restores an
 earlier revision as a new revision, so a rollback can itself be rolled back; a skill whose status the
 rollback changed starts its evidence afresh, so the engine does not immediately repeat the decision
-that was reverted. `disable` retires a skill for good: the same text is not admitted again.
+that was reverted. A rollback restores skills only: the mode stays as it is and changes only through
+`configure`, so undoing a change can never switch learning on. `disable` retires a skill for good: the
+same text is not admitted again.
+
+With `--parent-guard`, `skills learn` stops when its parent process goes away (exit code 5,
+`skipped: "stopped"`, nothing admitted). A cycle also makes no learner call once the library has been
+switched off or to `observe` in the meantime, and a run that finishes after the library was switched
+off records nothing.
 
 ## Scranton integration
 
@@ -290,7 +309,9 @@ one background learning cycle per project with the run's planner model as learne
 delays or changes the run, and a failure only appears in `supervisor.skills(projectId).lastLearn`.
 Records gathered while recording count as soon as learning is switched on. The one-shot `scranton pipeline "<task>"` waits for that
 cycle before it exits and prints its result to stderr; the run's exit code does not change, and
-Ctrl-C stops the learner. The Registry server has project routes
+Ctrl-C, SIGTERM or SIGHUP stops the learner. The learner runs under the same parent guard as a run, so it
+does not outlive the server or the CLI; turning learning off over HTTP and removing a project both
+cancel a running cycle first. The Registry server has project routes
 `GET|POST /api/projects/:p/skills` and `GET /api/projects/:p/skills/journal`
 ([CONTROL.md](CONTROL.md#project-skills-registry-only)). The browser UI's Skills drawer (a project's "..." row in the
 sidebar, Registry only) reads and posts through these routes and shows the state, skills, gaps and journal as plain text.
@@ -327,6 +348,13 @@ two real-model experiments are reported separately further down
   policy after 10 runs (5 of 5 clean with the skill, 0 of 5 without, P = 0.999); treatment runs use 4
   model calls and control runs 5, and the runs after promotion use 4 instead of 5.
 - The promotion rule's error rates above are asserted by a seeded simulation test.
+- Two independent reviews of the first committed version (engine; Node and browser) found eleven
+  defects, nine of them reproduced with scripts before they were fixed. The larger ones: runs from
+  an `observe` period could retire a trial that was never shown; a revision could retire an
+  unrelated proven skill; a skill with many non-ASCII characters could be admitted and then never
+  fit a prompt; a trial in a rare situation never ended; the background learner could outlive
+  Scranton; and removing a project did not stop its learner, which then recreated the deleted
+  library. Each has a test that fails without its fix.
 - An independent run through the public commands only (`scranton skills on`, engine `run`/`resume`,
   `skills learn` with the default gate, `scranton skills status|journal|rollback`), with a scripted
   planner that plans blind unless the learned skill is in its prompt: 3 of 3 runs before the skill
@@ -442,6 +470,10 @@ wrong (`next:plan.repair` in 5 of the first 5 runs). The other skills that staye
 search-and-replace edits that no longer match the file after a failed check, and what a plan step
 must carry for the implementer.
 
+Replaying the phase offline reproduces all 13 automatic promote and retire decisions in its journal
+from the 248 outcome records alone, each at the run where the engine made it and not one run
+earlier.
+
 Run success in the phase was 51 of 90 (57%) in the first 90 runs and 113 of 160 (71%) after that.
 That is a before/after figure, not a measurement; the measurement is the comparison below.
 
@@ -510,6 +542,10 @@ decision; this checks the wiring, not the benefit.
   event records what was actually shown.
 - `next:` signals blame the previous call of the same role; `next:implement.review_changes` blames
   the last implementer call before the review.
+- The hold-out check of an active skill needs five hold-out opportunities among the kept records.
+  In a situation that occurs rarely it may never have them, and the skill then stays active
+  unchecked.
+- A trial's 400-run limit counts every recorded run, including runs from an `observe` period.
 - Outcomes are per run and binary; a skill that halves a problem inside a run that still shows it
   once is not credited.
 - Failure details can contain project text (file names, test names, error lines). They stay in the

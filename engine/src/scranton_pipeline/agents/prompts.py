@@ -119,10 +119,10 @@ def bounded(role: str, data: dict[str, Any], evidence: list[dict[str, Any]], cfg
     learned, learned_ids = "", list[str]()
     if skills[0] and cfg.skills.enabled:
         lines = skills[0].split("\n")
-        while len(lines) >= 2 and len(("\n" + block("skills", {"skills": "\n".join(lines)})).encode()) > cfg.skills.max_bytes:
+        while len(lines) >= 2 and skills_runtime.size("\n".join(lines)) > cfg.skills.max_bytes:
             lines.pop()
         if len(lines) >= 2:
-            learned, learned_ids = "\n" + block("skills", {"skills": "\n".join(lines)}), skills[1][:len(lines) - 1]
+            learned, learned_ids = skills_runtime.block("\n".join(lines)), skills[1][:len(lines) - 1]
     # Controls precede bulk task/repository/check data even at the final byte cut.
     data = {**{k: data[k] for k in ("feedback", "validation_feedback", "guidance", "context_rounds_left", "replan_reason", "criteria") if k in data}, **data}
     data = dict(data)

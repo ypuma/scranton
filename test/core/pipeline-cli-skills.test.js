@@ -11,7 +11,7 @@ import { createProjectRegistry } from '../../src/core/projects.js';
 const auth = { listAccounts: () => [{ id: 'openai', label: 'OpenAI', kind: 'api_key', status: 'signed_in' }], resolveAuth: async () => ({ type: 'api_key', key: 'test-cli-skills-key-3b7e' }), close() {} };
 
 // The real supervisor against the fake engine: the one-shot CLI, a real run, then the learner it starts.
-function setup(t, { library = true, env = {} } = {}) {
+function setup(t, { library = true, env = {}, onOut = () => {} } = {}) {
   const dir = tempDir(t, 'pipeline-cli-skills-'), ws = path.join(dir, 'ws'), data = path.join(dir, 'data'), calls = path.join(dir, 'calls.jsonl');
   fs.mkdirSync(ws); fs.mkdirSync(path.join(dir, 'tmp'));
   const registry = createProjectRegistry({ dataDir: data });
@@ -24,9 +24,10 @@ function setup(t, { library = true, env = {} } = {}) {
   const io = { out: '', err: '' };
   const run = () => cmdPipeline('Fix add', { project: project.id, model: 'openai/gpt-4o', yes: true, patch: true, sandbox: 'host', 'trusted-host': true, check: ['test=node -e 0'] },
     { dataDir: data, agents: {} },
-    { stdout: { write: (s) => { io.out += s; } }, stderr: { write: (s) => { io.err += s; } }, stdin: new PassThrough(), env: runEnv, auth, pollMs: 20 });
-  const learns = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse).filter((a) => a[0] === 'skills') : [];
-  return { io, run, learns, lib };
+    { stdout: { write: (s) => { io.out += s; onOut(s); } }, stderr: { write: (s) => { io.err += s; } }, stdin: new PassThrough(), env: runEnv, auth, pollMs: 20 });
+  const invocations = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse) : [];
+  const learns = () => invocations().filter((a) => a[0] === 'skills');
+  return { io, run, learns, invocations, lib };
 }
 
 test('pipeline CLI waits for the learner cycle its run started and prints its result', async (t) => {
@@ -81,3 +82,31 @@ test('without a library the run only records its outcome; the CLI neither learns
   assert.equal(fs.readFileSync(path.join(f.lib, 'experience.jsonl'), 'utf8').trim().split('\n').length, 1);
   assert.equal(fs.existsSync(path.join(f.lib, 'library.json')), false);
 });
+
+test('Ctrl-C after the run is terminal sends no cancel, skips the learner and keeps the run exit code', async (t) => {
+  let interrupted = false;
+  // The summary is written once the run is terminal and before the CLI waits for the learner.
+  const f = setup(t, { env: { FAKE_PIPELINE_FAIL: '1', FAKE_PIPELINE_SKILLS_SLOW_MS: '20000' }, onOut: (s) => { if (!interrupted && s.includes('Outcome:')) { interrupted = true; process.emit('SIGINT'); } } });
+  const started = Date.now();
+  assert.equal(await f.run(), 1, f.io.err);
+  assert.ok(interrupted);
+  assert.ok(Date.now() - started < 10000, 'the CLI does not wait for the learner');
+  assert.doesNotMatch(f.io.err, /Cancel|Learning from this run|no new proposal/);
+  assert.match(f.io.err, /Stopping the skill learner\.\.\.\n$/);
+  assert.equal(f.invocations().some((a) => a[0] === 'cancel'), false, 'no cancel for a finished run');
+});
+
+for (const signal of ['SIGTERM', 'SIGHUP']) {
+  test(`${signal} while waiting stops the learner like Ctrl-C`, { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
+    const f = setup(t, { env: { FAKE_PIPELINE_SKILLS_SLOW_MS: '20000' } });
+    const pending = f.run();
+    const deadline = Date.now() + 20000;
+    while (!f.io.err.includes('Learning from this run') && Date.now() < deadline) await sleep(20);
+    const started = Date.now();
+    process.emit(signal);
+    assert.equal(await pending, 0, f.io.err);
+    assert.ok(Date.now() - started < 10000, 'the learner is aborted, not awaited');
+    assert.match(f.io.err, /Stopping the skill learner\.\.\.\nSkills: learning failed: Skill learner cancelled\n$/);
+    assert.equal(process.listenerCount(signal), 0, 'the handler is removed after the command');
+  });
+}

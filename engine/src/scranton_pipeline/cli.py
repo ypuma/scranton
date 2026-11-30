@@ -98,6 +98,7 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument("--gate-models", choices=("scripted", "config"), default="scripted")
             cmd.add_argument("--trust-host", action="store_true")
             cmd.add_argument("--max-seconds", type=float, default=3600)
+            cmd.add_argument("--parent-guard", action="store_true")
         elif action == "journal":
             cmd.add_argument("--limit", type=int)
         elif action == "rollback":
@@ -119,7 +120,8 @@ def skills_command(args: argparse.Namespace) -> dict[str, Any]:
     if action == "learn":
         return run_learning(library_dir, run_dirs=args.run_dir, cfg=load_config(args.config) if args.config else None,
                             learner=args.learner, script=args.learner_script, real_calls=args.real_calls, pack=args.gate,
-                            gate_models=args.gate_models, trust_host=args.trust_host, max_seconds=args.max_seconds)
+                            gate_models=args.gate_models, trust_host=args.trust_host, max_seconds=args.max_seconds,
+                            guarded=args.parent_guard)
     if action == "journal":
         if args.limit is not None and args.limit < 1:
             raise EngineError(FailureClass.INVALID_INPUT, "usage", "--limit must be positive")
@@ -179,8 +181,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result))
             return 0
         if command == "skills":
-            print(json.dumps(skills_command(args)))
-            return 0
+            result = skills_command(args)
+            print(json.dumps(result))
+            # A cycle stopped by its parent guard is unfinished, like a suspended run.
+            return EXIT["suspended"] if result.get("skipped") == "stopped" else 0
         if command == "sandbox":
             from scranton_pipeline.tools.sandbox import build_image, check_image, sweep_expired
             if args.sandbox_action == "build":

@@ -198,6 +198,8 @@ def extract(run_dir: Path) -> dict[str, Any] | None:
               "models": {r: f"{(config.get(r) or {}).get('provider', '')}:{(config.get(r) or {}).get('model', '')}"
                          for r in ("planner", "implementer", "reviewer")},
               "revision": (metadata.get("skills") or {}).get("revision"), "arms": pinned.get("arms", {}),
+              # The library mode pinned for the run: observe-period arms are no trial assignment.
+              **({"mode": pinned["mode"]} if pinned.get("mode") else {}),
               "adjusted": summary["adjusted"], "violation_rate": summary["violation_rate"],
               "llm_calls": len(usage), "tokens": sum(int(r.get("input_tokens", 0)) + int(r.get("output_tokens", 0)) for r in usage),
               "calls": calls[-KEEP_CALLS:], "details": details,

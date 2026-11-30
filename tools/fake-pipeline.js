@@ -151,7 +151,14 @@ async function skills() {
   const action = args[0], library = opt('library'), file = path.join(library, 'library.json');
   // Record only which credential names arrived, never their values.
   if (process.env.FAKE_PIPELINE_SKILLS_ENV) fs.appendFileSync(process.env.FAKE_PIPELINE_SKILLS_ENV, JSON.stringify(Object.keys(process.env).filter((k) => /^SCRANTON_PIPELINE_KEY_|API_KEY/.test(k)).sort()) + '\n');
-  await sleep(Number(process.env.FAKE_PIPELINE_SKILLS_SLOW_MS ?? 0));
+  // Like `run --parent-guard`: the learner stops once its parent's stdin pipe closes.
+  const guarded = action === 'learn' && args.includes('--parent-guard');
+  if (action === 'learn' && process.env.FAKE_PIPELINE_SKILLS_PID_FILE) fs.writeFileSync(process.env.FAKE_PIPELINE_SKILLS_PID_FILE, String(process.pid));
+  if (guarded) { process.stdin.on('end', () => process.exit(5)); process.stdin.on('error', () => process.exit(5)); process.stdin.resume(); }
+  // Only the learner is slow, so status and configure still answer while a cycle runs.
+  if (action === 'learn') await sleep(Number(process.env.FAKE_PIPELINE_SKILLS_SLOW_MS ?? 0));
+  // Stands in for the engine store writing late in a cycle (directory created with parents, then a ledger row).
+  if (action === 'learn' && process.env.FAKE_PIPELINE_SKILLS_WRITE === '1') { fs.mkdirSync(library, { recursive: true }); fs.appendFileSync(path.join(library, 'usage.jsonl'), JSON.stringify({ role: 'refiner', input_tokens: 1 }) + '\n'); }
   if (process.env.FAKE_PIPELINE_SKILLS_FAIL === '1') {
     console.error('fake learner stderr');
     console.log(JSON.stringify({ status: 'error', failure: { failure_class: 'invalid_input', code: 'fake_skills_failure', message: 'Forced skills failure' } })); process.exit(2);
@@ -168,7 +175,9 @@ async function skills() {
   } else if (action === 'journal') { console.log(JSON.stringify({ schema: 1, journal: (lib.journal ?? []).slice(-Number(opt('limit', 0))) })); return; }
   else if (action === 'learn') {
     const runs = args.filter((a, i) => args[i - 1] === '--run-dir');
-    console.log(JSON.stringify({ schema: 1, revision: lib.revision, mode: lib.settings.mode, ingested: runs.length, promoted: [], retired: [], gaps: lib.gaps ?? [], admitted: [], rejected: [], skipped: args.includes('--real-calls') ? null : 'no learner model' })); return;
+    console.log(JSON.stringify({ schema: 1, revision: lib.revision, mode: lib.settings.mode, ingested: runs.length, promoted: [], retired: [], gaps: lib.gaps ?? [], admitted: [], rejected: [], skipped: args.includes('--real-calls') ? null : 'no learner model' }));
+    if (guarded) process.stdin.destroy();
+    return;
   } else if (action !== 'status' && action !== 'rollback') throw Error('unknown_command');
   console.log(JSON.stringify(view()));
 }

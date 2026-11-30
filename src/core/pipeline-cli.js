@@ -171,10 +171,17 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
 
   const supervisor = supervisorFactory({ dataDir: registry.dataDir, env, auth, context: createContext({ dataDir: registry.dataDir, registry }),
     dreaming: (projectId) => registry.dreaming(projectId) });
-  let runId = null, stopping = false, learning = false;
+  let runId = null, stopping = false, finished = false, skipLearning = false;
   const reader = lineReader({ stdin, stdout });
+  // Once the run is terminal there is nothing to cancel: an interrupt only means "do not wait for learning".
+  const stopLearner = () => {
+    if (skipLearning) return;
+    skipLearning = true;
+    stderr.write('\nStopping the skill learner...\n');
+    supervisor.stopLearning?.();
+  };
   const onSigint = () => {
-    if (learning) { if (learning !== 'stopping') { learning = 'stopping'; stderr.write('\nStopping the skill learner...\n'); supervisor.stopLearning?.(); } return; }
+    if (finished) { stopLearner(); return; }
     if (stopping || !runId) return;
     stopping = true;
     stderr.write('\nCancelling the Pipeline run...\n');
@@ -217,6 +224,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       for (const e of view.events) { const line = eventLine(e); if (line) stdout.write(`${line}\n`); }
       after = view.lastSeq;
       const status = view.status;
+      if (status && TERMINAL.has(status.status)) finished = true;
       if (view.launchError) { stderr.write(`scranton: Pipeline could not start: ${oneLine(view.launchError.message ?? JSON.stringify(view.launchError), 400)}\n`); return 1; }
       if (status && TERMINAL.has(status.status) && !view.live) break;
       if (status?.status === 'awaiting_approval' && !view.live && status.pending && status.pending.digest !== lastDecided) {
@@ -256,18 +264,18 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
     const code = status.status === 'succeeded' ? 0 : 1;
     // close() aborts learner cycles, so wait for the one this run started; learning never changes the exit code.
+    // SIGTERM and SIGHUP stop the learner like Ctrl-C; the learner's parent guard covers a hard kill.
+    process.on('SIGTERM', stopLearner); process.on('SIGHUP', stopLearner);
     try {
       const cycle = await supervisor.learning?.(project.id);
-      if (cycle) {
-        learning = true; stopping = true;
+      if (cycle && !skipLearning) {
         stderr.write('Learning from this run (skills)...\n');
         stderr.write(`${learnLine(await cycle.done)}\n`);
       }
     } catch (err) { stderr.write(`Skills: learning failed: ${oneLine(err.message, 300)}\n`); }
-    finally { learning = false; }
     return code;
   } finally {
-    process.off('SIGINT', onSigint);
+    process.off('SIGINT', onSigint); process.off('SIGTERM', stopLearner); process.off('SIGHUP', stopLearner);
     reader.close();
     await supervisor.close();
   }

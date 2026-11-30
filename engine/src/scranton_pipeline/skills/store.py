@@ -156,7 +156,8 @@ def rollback(directory: Path, to: int | None = None, *, by: str = "human") -> Li
                 skill.changed_at = seq
             else:
                 skill.changed_at = previous.changed_at
-        library.skills, library.settings = old.skills, old.settings
+        # The mode is the operator's switch and changes only through configure; a rollback restores skills.
+        library.skills = old.skills
         return [{"action": "rollback", "to": target}]
     return mutate(directory, restore, action="rollback", by=by)
 

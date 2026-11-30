@@ -34,8 +34,8 @@ def test_situations_with_a_trial_skill_are_marked_taken(tmp_path):
     library, gap = library_with_gap(tmp_path, PLANNER_TRIAL,
                                     make_skill("held-skill-abc123", status="proposed", situation="review.start", body="Held advice."))
     prompt = json.loads(learn.learner_prompt(store.load(library), gap))
-    # A proposed skill is not counted by the caps, so review.start stays free.
-    assert taken(prompt) == {"plan.context": True}
+    # A proposed skill holds its shown situation like a trial: approving a second one there would break the caps.
+    assert taken(prompt) == {"plan.context": True, "review.start": True}
     assert sum(TAKEN_RULE in r for r in prompt["rules"]) == 1
     plain, plain_gap = library_with_gap(tmp_path, name="plain")
     free = json.loads(learn.learner_prompt(store.load(plain), plain_gap))
