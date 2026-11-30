@@ -14,6 +14,7 @@ export function executionBadges(execution, { simulated = false } = {}) {
   const out = [];
   if (simulated || execution?.simulated) out.push(['simulated', 'Demo run with a scripted model; no model and no sandbox boundary', 'quiet']);
   if (!execution) return out;
+  if (execution.lead) out.push(['orchestrator-led', 'The Planner leads the whole run as one session and steers the other agents', '']);
   if (execution.maxParallel) out.push([`max ${execution.maxParallel} parallel`, 'Milestone pipelines that may run at the same time', '']);
   if (execution.isolation) out.push([execution.isolation === 'worktree' ? 'worktrees' : execution.isolation, 'Isolation of each instance', '']);
   const sb = execution.sandbox;

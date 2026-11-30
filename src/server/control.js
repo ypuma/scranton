@@ -112,6 +112,7 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
       permissions = config.permissions;
       execution = { ...config.execution };
       if (execution.conversation !== true) delete execution.conversation;
+      if (execution.lead !== true) delete execution.lead;
       workflow = config.workflow;
       agents = config.roles.map(({ id, name, title, kind, builtin, passKeyword, failKeyword }) => ({ id, name, title, kind, builtin, gate: kind === 'gate', ...(passKeyword ? { passKeyword, failKeyword } : {}) }));
       models = Object.fromEntries(Object.entries(config.agents).map(([role, { provider, model }]) => [role, provider && model ? { provider, model } : null]));
@@ -163,8 +164,11 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     if (body.milestoneTokenBudget !== undefined && (!Number.isInteger(body.milestoneTokenBudget) || body.milestoneTokenBudget < 0 || body.milestoneTokenBudget > 20000000)) throw error(400, 'Invalid milestoneTokenBudget');
     if (body.noPlan !== undefined && typeof body.noPlan !== 'boolean') throw error(400, 'Invalid noPlan');
     if (body.conversation !== undefined && typeof body.conversation !== 'boolean') throw error(400, 'Invalid conversation');
+    if (body.lead !== undefined && typeof body.lead !== 'boolean') throw error(400, 'Invalid lead');
     if (body.permissions !== undefined && !['ask', 'auto', 'bypass'].includes(body.permissions)) throw error(400, 'Invalid permissions');
     const baseConfig = configuration();
+    // The CLI refuses the pair too, but only after the child has started; answer before spawning.
+    if (body.noPlan === true && (body.lead ?? baseConfig.execution.lead) === true) throw error(400, 'Lead mode needs the Planner: lead cannot be combined with noPlan');
     if (body.sandbox !== undefined && !['scranton', 'docker', 'host'].includes(body.sandbox)) throw error(400, 'Invalid sandbox');
     if (body.trustedHost !== undefined && typeof body.trustedHost !== 'boolean') throw error(400, 'Invalid trustedHost');
     if (body.sandbox === 'host' && body.trustedHost !== true) throw error(400, 'Host execution requires trustedHost:true');
@@ -204,6 +208,7 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     if (body.milestoneTokenBudget !== undefined) options.push('--milestone-tokens', String(body.milestoneTokenBudget));
     if (body.noPlan) options.push('--no-plan');
     if (body.conversation !== undefined) options.push(body.conversation ? '--conversation' : '--no-conversation');
+    if (body.lead !== undefined) options.push(body.lead ? '--lead' : '--no-lead');
     if (body.maxParallel !== undefined) {
       if (!Number.isInteger(body.maxParallel) || body.maxParallel < 1 || body.maxParallel > 32) throw error(400, 'maxParallel must be an integer from 1 to 32');
       options.push('--parallel', String(body.maxParallel));

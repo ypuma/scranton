@@ -17,7 +17,9 @@ import { EventRecorder } from './events.js';
 import { HITL_OPTIONS, createTerminalHitl, isInteractive } from './hitl.js';
 import { Hive } from './hive.js';
 import { dwightMessage, gateBugReport, handoffBody, humanNote, integrationCheckBody, planRequestBody, progressRequestBody, summaryLine } from './messages.js';
-import { startAgent, agentAppVersion } from './agent/index.js';
+import { startAgent, agentAppVersion, readAgentHistory } from './agent/index.js';
+import { runLead, continuableHistory, LEAD_KEYWORDS } from './lead.js';
+import { ORCHESTRATION_TOOLS } from './tools/schema.js';
 import { fallbackPlan, parsePlan, planToMarkdown } from './plan.js';
 import { clip, excerpt, oneLine } from './util.js';
 import { safePath, resolveIsolationRoot } from './worktree.js';
@@ -62,6 +64,8 @@ export class Orchestrator {
     this.runtimeFactory = runtimeFactory;
     this.protectCredentials = protectCredentials;
     this.invocations = new Map();
+    // Per instance: the durable workflow of its last invocation and that session's context use.
+    this.sessions = new Map();
     this.milestoneTokens = new Map();
     this.humanPending = 0;
     this.scheduleListeners = new Set();
@@ -106,6 +110,10 @@ export class Orchestrator {
       fields = { ...fields, execution: { ...fields.execution } };
       delete fields.execution.conversation;
     }
+    if (type === 'run_started' && !this.lead && fields.execution && Object.hasOwn(fields.execution, 'lead')) {
+      fields = { ...fields, execution: { ...fields.execution } };
+      delete fields.execution.lead;
+    }
     if (type === 'run_started') fields = { ...fields, permissions: this.config.permissions ?? 'ask' };
     this.access?.observe(type, fields);
     return this.rec.emit(type, fields);
@@ -142,14 +150,19 @@ export class Orchestrator {
       return { runId: this.runId, status: 'failed', summary: `cannot prepare workspace/hive: ${err.message}`, signaled: false };
     }
     let started = false, stopTimer;
+    this.lead = config.execution?.lead === true && !this.standaloneAgent;
+    if (this.lead) this.roleMap.michael.keywords = [...LEAD_KEYWORDS];
     // Skipping planning still needs the Planner's audited prompt for progress checks.
     const roles = this.standaloneAgent ? [this.standaloneAgent] : activeRoles(config);
-    const auditedRoles = roles.map((id) => auditRole({ ...this.roleMap[id], tools: config.agents[id].tools }));
+    const auditedRoles = roles.map((id) => auditRole({ ...this.roleMap[id], tools: this.lead && id === 'michael' ? [...config.agents[id].tools, ...ORCHESTRATION_TOOLS] : config.agents[id].tools }));
     try {
     try {
+      if (this.lead && this.noPlan) throw new Error('Lead mode needs the Planner; it cannot run without planning (noPlan)');
       stopTimer = pollStop(this.hive.dir, this.runId, (reason) => this.abort(reason), (level, message) => this.log(level, message));
       this.promptSnapshot = Object.fromEntries(roles.map((id) => [id, promptForRun(id, resolvePrompt(config, id))]));
-      if (this.conversation && this.promptSnapshot.michael) this.promptSnapshot.michael.text += '\n\n## Conversation mode\n\nThe "Required answer" section of each request decides between a plan ([PLAN_READY]), a direct answer ([ANSWER_READY]) and a report ([REPORT_READY]). This overrides any earlier rule to always reply with a plan.';
+      // The staged text is what the audit hashes, so the lead section is part of the Planner's prompt hash.
+      if (this.lead && this.promptSnapshot.michael) this.promptSnapshot.michael.text += '\n\n' + fs.readFileSync(new URL('../../agents/michael/LEAD.md', import.meta.url), 'utf8').trim();
+      else if (this.conversation && this.promptSnapshot.michael) this.promptSnapshot.michael.text += '\n\n## Conversation mode\n\nThe "Required answer" section of each request decides between a plan ([PLAN_READY]), a direct answer ([ANSWER_READY]) and a report ([REPORT_READY]). This overrides any earlier rule to always reply with a plan.';
       if (config.execution?.isolation === 'worktree') {
         const { WorktreeManager } = await import('./worktree.js');
         this.worktrees = new WorktreeManager({ workspace: config.workspace, hiveDir: this.hive.dir, runId: this.runId });
@@ -174,6 +187,11 @@ export class Orchestrator {
         this.#deliver({ to: role, from: 'human', kind: 'task', body: this.request, summary: oneLine(this.request) });
         const agentResult = await this.#runAgent(role, { milestone: null, cycle: null });
         result = { status: agentResult.ok ? 'success' : 'failed', summary: agentResult.failure?.message ?? 'Standalone isolated invocation complete; changes retained in private worktree, not integrated', text: agentResult.text, keyword: agentResult.keyword };
+      } else if (this.lead) {
+        const outcome = await runLead(this.#leadHost());
+        if (outcome.reply) this.reply = outcome.reply;
+        result = outcome.result;
+        this.#checkAbort();
       } else {
       const plan = this.noPlan ? this.#planWithoutMichael() : await this.#plan();
       this.chat.finish('michael');
@@ -220,7 +238,7 @@ export class Orchestrator {
         result = { status: 'failed', summary: err.message, signaled: false };
       }
     }
-    if (this.conversation && !this.reply && !this.noPlan && !this.standaloneAgent && !this.aborting && ['success', 'partial'].includes(result.status) && this.rec.state.milestones.some((m) => m.cycle > 0)) {
+    if (this.conversation && !this.reply && !this.noPlan && !this.standaloneAgent && !this.lead && !this.aborting && ['success', 'partial'].includes(result.status) && this.rec.state.milestones.some((m) => m.cycle > 0)) {
       try { await this.#report(result); }
       catch (err) { this.log('warn', `Report unavailable: ${err.message}`); }
     }
@@ -269,7 +287,7 @@ export class Orchestrator {
     return plan;
   }
 
-  #publishPlan(plan) {
+  #publishPlan(plan, revision = 0) {
     const parallel = (this.config.execution?.maxParallel ?? 1) > 1 ? Orchestrator.unordered(plan.milestones) : new Map();
     this.parallelTo = parallel;
     this.coordination = [...parallel.values()].some((ids) => ids.length > 0);
@@ -277,17 +295,48 @@ export class Orchestrator {
     const reach = Orchestrator.prerequisites(plan.milestones);
     this.integrationGap = this.coordination && !plan.milestones.some((m) => reach.get(m.id).size === plan.milestones.length - 1);
     this.hive.writePlan({ runId: this.runId, request: this.request, plan, markdown: planToMarkdown(this.request, plan) });
-    this.emit('plan_ready', { milestones: plan.milestones });
+    this.emit('plan_ready', { milestones: plan.milestones, ...(revision ? { revision } : {}) });
   }
 
-  async #plan() {
+  #threadContextBlock() {
     const contextLines = this.threadContext.trim().split(/\r?\n/);
     let context = '';
     for (const line of contextLines) {
       if (context.length + line.length + 1 > 800100) break;
       context += `${line}\n`;
     }
-    const planningInput = (context.trim() ? `## Earlier turns and project context - context only; the new goal below takes precedence\n\n<earlier-runs>\n${context.replace(/<\s*\/?\s*earlier-runs\s*>/gi, '[earlier-runs]')}</earlier-runs>\n\n` : '') + planRequestBody(this.request, this.conversation);
+    return context.trim() ? `## Earlier turns and project context - context only; the new goal below takes precedence\n\n<earlier-runs>\n${context.replace(/<\s*\/?\s*earlier-runs\s*>/gi, '[earlier-runs]')}</earlier-runs>\n\n` : '';
+  }
+
+  // The narrow surface lead mode steers through; the safety rules stay in this class and in lead.js.
+  #leadHost() {
+    const self = this;
+    return {
+      config: this.config, request: this.request, hive: this.hive, worktrees: this.worktrees, workflow: this.workflow,
+      roleMap: this.roleMap, names: this.names, passes: this.passes, developerContext: this.developerContext,
+      conversation: this.conversation, sessions: this.sessions, instances: this.instances, milestoneTokens: this.milestoneTokens,
+      signal: this.abortController.signal,
+      get aborting() { return self.aborting; },
+      emit: (type, fields) => this.emit(type, fields),
+      log: (level, message) => this.log(level, message),
+      setStatus: (...args) => this.setStatus(...args),
+      register: (role, milestone) => this.#register(role, milestone),
+      finishChat: (id) => this.chat.finish(id),
+      deliver: (options) => this.#deliver(options),
+      runAgent: (agentId, options) => this.#runAgent(agentId, options),
+      askHuman: (context) => this.#askHuman(context),
+      publishPlan: (plan, revision) => this.#publishPlan(plan, revision),
+      parallelTo: () => this.parallelTo,
+      reply: (from, kind, text) => this.#reply(from, kind, text),
+      subject: (id) => this.#subject(id),
+      contextBlock: () => this.#threadContextBlock(),
+      aborted: (message) => new RunAborted(message),
+      isAbort: (error) => error instanceof RunAborted
+    };
+  }
+
+  async #plan() {
+    const planningInput = this.#threadContextBlock() + planRequestBody(this.request, this.conversation);
     let body = planningInput;
     let kind = 'plan_request';
     let from = 'human';
@@ -680,20 +729,35 @@ export class Orchestrator {
   }
 
   /** Runs one agent invocation; always emits agent_finished and a final agent_status. */
-  async #runAgent(agentId, { milestone, cycle, report = false, progress = false }) {
+  // Lead mode adds: session continuation, extra tools with a host callback, timeout/turn overrides and a worktree override.
+  async #runAgent(agentId, { milestone, cycle, report = false, progress = false, lead = false, session, worktreeDir, tools: extraTools = [], onOrchestrate, timeoutMs, maxTurns, keywords, publishes }) {
     this.#checkAbort();
 
     const instanceId = milestone ? `${agentId}-${milestone}` : agentId;
     let instance = this.instances.get(instanceId);
+    if (instance && worktreeDir) instance.worktree = worktreeDir;
     if (!instance) {
-      const worktree = this.worktrees
+      const worktree = worktreeDir ? { dir: worktreeDir } : this.worktrees
         ? !this.standaloneAgent && this.gates.includes(agentId) && milestone ? { dir: this.legacyGates ? this.qaDirs.get(milestone) : this.gateDirs.get(instanceId) } : await this.worktrees.createWorktree({ agent: agentId, milestoneId: milestone ?? 'plan' })
         : { dir: this.config.workspace };
       instance = { id: instanceId, agent: agentId, milestoneId: milestone, sessionId: randomUUID(), worktree: worktree.dir, sandbox: this.config.execution?.sandbox?.mode ?? 'scranton' };
       this.instances.set(instanceId, instance);
     }
     this.prompts[instanceId] = stagePrompt(this.config, this.hive, agentId, instanceId, { ...this.promptSnapshot[agentId], text: this.promptSnapshot[agentId].text + (this.instructions?.block ? '\n\n' + this.instructions.block : '') });
-    const purpose = progress ? 'progress' : report ? 'report' : this.standaloneAgent ? 'conversation' : agentId === 'michael' ? 'plan' : this.gates.includes(agentId) ? 'gate' : 'work';
+    const inbox = fs.readFileSync(this.hive.inboxPath(instanceId), 'utf8');
+    const record = this.sessions.get(instanceId);
+    let messages, sessionMode = 'fresh';
+    if (session !== undefined) {
+      // The lead always keeps its own session; persistentSessions governs the agents it delegates to.
+      if (session === 'continue' && record?.workflowId && this.runtime && (lead || this.config.execution?.persistentSessions !== false)) {
+        try {
+          const history = continuableHistory(await readAgentHistory(this.runtime, record.workflowId));
+          if (history.length) { messages = [...history, { role: 'user', content: inbox }]; sessionMode = 'continued'; }
+        } catch (error) { this.log('warn', `${instanceId}: the earlier conversation is unavailable (${error.message}); starting a fresh session`); }
+      }
+      if (sessionMode === 'fresh' && record) instance.sessionId = randomUUID();
+    }
+    const purpose = lead ? 'lead' : progress ? 'progress' : report ? 'report' : this.standaloneAgent ? 'conversation' : agentId === 'michael' ? 'plan' : this.gates.includes(agentId) ? 'gate' : 'work';
     const baseKey = `${milestone ?? 'run'}/cycle-${cycle ?? 0}/${agentId}/${purpose}`;
     const attempt = (this.invocations.get(baseKey) ?? 0) + 1;
     this.invocations.set(baseKey, attempt);
@@ -701,7 +765,9 @@ export class Orchestrator {
     this.emit('instance_started', { ...instance, instanceId, invocationKey, worktree: this.worktrees ? instance.worktree : null });
     const role = this.roleMap[agentId];
     const configured = this.config.agents[agentId];
-    const agentConfig = { ...configured, ...(this.#concurrent() && configured.tools && !configured.tools.includes('agent_chat') ? { tools: [...configured.tools, 'agent_chat'] } : {}), id: agentId, kind: role.kind, keywords: progress ? ['PROGRESS', 'STALLED'] : role.keywords };
+    let tools = this.#concurrent() && configured.tools && !configured.tools.includes('agent_chat') ? [...configured.tools, 'agent_chat'] : null;
+    if (extraTools.length) tools = [...new Set([...(tools ?? configured.tools ?? []), ...extraTools])];
+    const agentConfig = { ...configured, ...(tools ? { tools } : {}), id: agentId, kind: role.kind, keywords: keywords ?? (progress ? ['PROGRESS', 'STALLED'] : role.keywords) };
     const writable = canWriteOutside(agentConfig);
     let sandbox, tempDir;
     try {
@@ -730,7 +796,10 @@ export class Orchestrator {
       instanceId, sessionId: instance.sessionId, invocationKey, runtime: this.runtime, sandbox,
       access: this.access, permissions: this.config.permissions, onAccessEvent: (type, fields) => this.emit(type, fields),
       approvals: this.config.approvals, scripted: this.extraEnv.SCRANTON_FAKE_SCENARIO ? undefined : this.config.scripted,
-      message: fs.readFileSync(this.hive.inboxPath(instanceId), 'utf8'),
+      message: inbox,
+      ...(messages ? { messages } : {}),
+      ...(onOrchestrate ? { onOrchestrate } : {}),
+      ...(maxTurns ? { maxTurns } : {}),
       onMessage: (message) => this.chat.send(instanceId, message),
       agentId,
       agentConfig,
@@ -741,7 +810,7 @@ export class Orchestrator {
       cycle,
       systemPromptFile: this.prompts[instanceId],
       extraEnv: { ...this.extraEnv, SCRANTON_CONVERSATION: this.conversation ? '1' : '0', SCRANTON_AGENT: agentId, SCRANTON_ROLE_KIND: this.roleMap[agentId].kind, SCRANTON_PASS_KEYWORD: this.roleMap[agentId].passKeyword ?? '', SCRANTON_FAIL_KEYWORD: this.roleMap[agentId].failKeyword ?? '', SCRANTON_INSTANCE_ID: instanceId, SCRANTON_RUN_ID: this.runId, SCRANTON_MILESTONE: milestone ?? '', SCRANTON_CYCLE: cycle == null ? '' : String(cycle) },
-      timeoutMs: report || progress ? 120000 : Math.round(this.config.agentTimeoutMinutes * 60000),
+      timeoutMs: timeoutMs !== undefined ? timeoutMs : report || progress ? 120000 : Math.round(this.config.agentTimeoutMinutes * 60000),
       onLive: (record) => this.rec.live?.update(instanceId, agentId, record),
       onUsage: (fields) => {
         if (milestone) this.milestoneTokens.set(milestone, (this.milestoneTokens.get(milestone) ?? 0) + amount(fields.usage?.input) + amount(fields.usage?.output));
@@ -755,6 +824,7 @@ export class Orchestrator {
       onToolEnd: () => this.setStatus(agentId, 'thinking', 'Thinking...', instanceId)
     });
     this.active.set(instanceId, runner);
+    this.sessions.set(instanceId, { contextTokens: null, contextWindow: null, lastKeyword: null, ...record, workflowId: runner.workflowId ?? null, sessionId: instance.sessionId, invocations: (record?.invocations ?? 0) + 1, mode: sessionMode, running: true });
     void this.chat.attach(instanceId, runner).catch((err) => this.log('warn', err.message));
     if (this.aborting) void runner.kill('user');
     if (agentId !== 'michael') this.setStatus(agentId, 'thinking', 'Thinking...', instanceId);
@@ -766,9 +836,10 @@ export class Orchestrator {
     }
     this.active.delete(instanceId);
     this.chat.detach(instanceId);
+    Object.assign(this.sessions.get(instanceId), { running: false, lastKeyword: result.keyword ?? null, contextTokens: result.contextTokens ?? null, contextWindow: result.contextWindow ?? null });
 
     const publishedReply = this.conversation && agentId === 'michael' && !this.aborting && result.ok
-      && result.keyword === (report ? 'REPORT_READY' : 'ANSWER_READY');
+      && (lead ? publishes?.(result) === true : result.keyword === (report ? 'REPORT_READY' : 'ANSWER_READY'));
     if (result.text && !publishedReply) message(result.text, true);
     if (result.text && milestone) this.reports.set(`${agentId}-${milestone}`, result.text);
     if (result.text) {
@@ -790,7 +861,7 @@ export class Orchestrator {
       this.setStatus(agentId, 'idle', 'Idle', instanceId);
     }
     if (!report) this.#checkAbort();
-    return result;
+    return session !== undefined ? { ...result, sessionMode } : result;
     } finally {
       this.active.delete(instanceId); this.chat.detach(instanceId);
       try {

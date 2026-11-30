@@ -1,6 +1,6 @@
 // The agent team as a conversation: Contract v1 events (docs/EVENTS.md, conversation mode included) and the run list
 // of a chat -> the engine-neutral entries of the Chat view (chat-entries.js). Pure: no DOM, no fetch.
-import { displayName, roleTitle, roleOf, theName, gateLabel, writtenFile, countWritten } from './state.js';
+import { displayName, roleTitle, roleOf, theName, gateLabel, writtenFile, countWritten, orchestrationLine, planLine } from './state.js';
 import { formatTokens, formatCost, formatDuration } from './format.js';
 import { DECISION_LABEL } from './control.js';
 import { CHAT_MAX } from './chat.js';
@@ -109,7 +109,7 @@ function detail(runId, events, { state, listed, outbox }) {
       case 'plan_ready': {
         const n = Array.isArray(e.milestones) ? e.milestones.length : 0;
         t.total = n;
-        out.push({ id: `plan-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), text: `Plan ready: ${n} milestone${n === 1 ? '' : 's'}`, tone: null });
+        out.push({ id: `plan-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), text: planLine(e), tone: null });
         break;
       }
 
@@ -139,7 +139,7 @@ function detail(runId, events, { state, listed, outbox }) {
         const key = e.instanceId || e.agent;
         const file = writtenFile(e);
         if (file) t.files.add(file);
-        const call = cleanLine(`${e.tool ?? ''} ${e.detail ?? ''}`, 160);
+        const call = cleanLine(orchestrationLine(e.tool, e.detail) ?? `${e.tool ?? ''} ${e.detail ?? ''}`, 160);
         const open = tools.get(key);
         if (open) {
           open.count += 1;

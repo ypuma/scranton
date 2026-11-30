@@ -171,9 +171,13 @@ export function loadConfig({
   const conversation = pick(flags.conversation, env.SCRANTON_CONVERSATION, file.execution?.conversation, false);
   const conversationFromEnv = blank(flags.conversation) && !blank(env.SCRANTON_CONVERSATION);
   if (conversationFromEnv ? !['1', '0'].includes(conversation) : typeof conversation !== 'boolean') throw new ConfigError('execution.conversation must be boolean (SCRANTON_CONVERSATION: 1 or 0)');
+  const lead = pick(flags.lead, env.SCRANTON_LEAD, file.execution?.lead, false);
+  const leadFromEnv = blank(flags.lead) && !blank(env.SCRANTON_LEAD);
+  if (leadFromEnv ? !['1', '0'].includes(lead) : typeof lead !== 'boolean') throw new ConfigError('execution.lead must be boolean (SCRANTON_LEAD: 1 or 0)');
   if (flags.trustedHost && flags.sandbox && flags.sandbox !== 'host') throw new ConfigError('--trusted-host conflicts with --sandbox ' + flags.sandbox);
   const execution = {
     conversation: conversation === true || conversation === '1',
+    lead: lead === true || lead === '1',
     maxParallel: toPositiveInt(pick(flags.parallel, env.SCRANTON_PARALLEL, file.execution?.maxParallel, 3), 'execution.maxParallel'),
     isolation: file.execution?.isolation ?? 'worktree',
     persistentSessions: file.execution?.persistentSessions !== false,

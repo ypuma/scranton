@@ -136,6 +136,7 @@ export function runProbe({ form, picker = null, pipe = null, submit = null }, pa
     'docker-fields': () => node({ get dataset() { return { disabled: String(s().imageDisabled) }; } }),
     'f-approve-wait': () => node({ get dataset() { return { disabled: String(s().timeoutDisabled) }; } }),
     'f-noplan': () => teamBox('f-noplan', 'noPlan'),
+    'f-lead': () => teamBox('f-lead', 'lead'),
     'f-demo': () => teamBox('f-demo', 'demo', () => false, () => !s().demoOffered),
     'f-network': () => teamBox('f-network', 'network', () => s().networkDisabled),
     'f-approve-shell': () => teamBox('f-approve-shell', 'approveShell', () => s().approvalsDisabled),

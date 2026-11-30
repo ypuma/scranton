@@ -60,6 +60,11 @@ export function registerAgentWorkflow(runtime, defaults = {}) {
       finally { clearTimeout(timer); }
       return { ok: false, delivery: 'unknown', error: 'No valid chat acknowledgement; delivery unknown. Do not resend automatically.' };
     };
+    // Lead-mode run control; the host runs commands on its own async context, never inside this step.
+    deps.orchestrate = async (name, args) => {
+      if (typeof deps.onOrchestrate !== 'function') return { content: JSON.stringify({ error: 'Orchestration tools are unavailable' }), isError: true };
+      return deps.onOrchestrate(name, args);
+    };
     const job = runAgentWorkflow(wf, input, deps);
     registration.jobs.set(wf.workflowId, job);
     try { return await job; } finally { registration.jobs.delete(wf.workflowId); }
@@ -129,7 +134,7 @@ export function startAgent(options) {
     } else if (options.messages) messages.unshift({ role: 'user', content: AGENT_MESSAGE });
     const systemPrompt = options.systemPrompt ?? (options.systemPromptFile ? await fs.readFile(options.systemPromptFile, 'utf8') : '');
     // Scripted scenarios parse the inbox; the overview is model context, not part of their deterministic input.
-    const script = await createAgentScript(options.scripted, { ...options, systemPrompt, agentId, message: instruct(inbox), env: binding.env });
+    const script = await createAgentScript(options.scripted, { ...options, systemPrompt, agentId, message: instruct(inbox), messages, sessionId, env: binding.env });
     if (script) { binding.llm = script.llm; binding.spawn ??= options.dependencies?.spawn ?? script.spawn; }
     const credentials = options.credentials ?? options.dependencies?.credentials ?? (options.model || options.llm || script || options.dependencies?.llm ? null : await registration.getCredentials());
     const model = options.model ?? script?.model ?? selectModel(config, credentials);

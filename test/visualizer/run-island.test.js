@@ -67,6 +67,19 @@ test('team form, Options, gates and models; the trusted host brings its acknowle
   assert.match($('f-model-michael-about').textContent, /id michael$/);
   assert.equal($('f-trusted').missing, true, 'no acknowledgement without the trusted host');
 
+  // lead mode sits beside Skip planning in Advanced; ticking one clears the other
+  await run(() => panel.runForm.setAdvanced(true));
+  const page = document.body.textContent;
+  assert.ok(page.includes('Orchestrator leads the run'), 'the lead option is labelled');
+  assert.ok(page.includes('The Planner stays in charge for the whole run: it plans, delegates, reads every report and decides the next step. Uses more Planner tokens.'));
+  await run(() => $('f-noplan').input.click());
+  assert.equal($('f-noplan').checked, true);
+  await run(() => $('f-lead').input.click());
+  assert.deepEqual([$('f-lead').checked, $('f-noplan').checked], [true, false]);
+  await run(() => $('f-lead').input.click());
+  assert.equal($('f-lead').checked, false);
+  await run(() => panel.runForm.setAdvanced(false));
+
   await run(() => { panel.runForm.set('request', 'Build it'); });
   await run(() => $('f-sandbox-host').input.click());
   assert.equal(Boolean($('f-trusted').missing), false);

@@ -82,6 +82,52 @@ With `--on-breaker hive`, Scranton publishes `<hive>/human/request.json` while w
 
 Use `v:1`, a matching run ID and sequence, and an ISO timestamp. `feedback` needs nonblank text, at most **16000 characters**. Other decisions are `retry`, `skip`, or `abort` if listed. Scranton archives the response and removes the request when waiting ends. A hard crash can leave the request behind; successful recovery removes it. See [file-based human answers](../CONTROL.md#1-file-based-human-answers-the-hive-stays-the-communication-layer).
 
+## Lead mode
+
+```powershell
+node bin/scranton.js run "Add CSV export and tests" --lead
+node bin/scranton.js demo --lead --scenario flaky --delay 0
+```
+
+In a normal Team run the order of work is fixed code: the Planner plans once, and each milestone then goes from the Developer through the gates to integration. In lead mode the Planner stays in charge for the whole run as one session, the main orchestrator. It publishes the plan, hands each task to the Developer and the gates, reads their reports, decides what happens next, and writes the final report.
+
+Enable it with `--lead`, `execution.lead: true`, or `SCRANTON_LEAD=1`. `--no-lead` and `SCRANTON_LEAD=0` turn it off; the default is off. It cannot be combined with `--no-plan`, and the standalone `agent` command does not use it.
+
+The orchestrator steers with five tools:
+
+| Tool | What it does |
+| --- | --- |
+| `plan_set` | Publishes the milestones (at most 7). Later calls revise milestones that have not started, at most 10 times; started and finished milestones cannot change. |
+| `delegate` | Runs 1 to 12 tasks at the same time and returns every report. A task names the Developer or a gate, a milestone, a message, and whether to continue that agent's session or start a fresh one. A gate task without a milestone checks the result integrated so far. |
+| `milestone_finish` | `passed` integrates the Developer's delivery into the workspace. `skipped` and `failed` close the milestone with a reason. |
+| `ask_human` | Pauses for a human decision: feedback, retry, skip, or abort. |
+| `team_status` | Returns the plan, each milestone's state, and each agent session with its context use. |
+
+### What the harness still enforces
+
+The orchestrator decides the order of work. These rules stay in code and it cannot bypass them:
+
+- **Gates before integration.** `milestone_finish` with `passed` is refused until every configured gate has passed on the Developer's latest delivery. A new delivery invalidates earlier passes. Stage order is not enforced: the orchestrator may run the gates of a milestone together or one after another.
+- **Dependencies.** A milestone can be delegated only after its prerequisites have passed. After a prerequisite is skipped or failed, its dependents can run only if the orchestrator revises the plan.
+- **Isolation.** Worktrees, the sandbox, access requests, and tool approvals work as in every Team run. Gate checkouts are never integrated.
+- **Circuit breaker.** Before each Developer task the harness checks the milestone against the same three limits as above (stall, token budget, cycle cap) and asks a human when one is reached. Stalls come from the two rules without a model call only (`no_change` and `repeat`); there is no separate progress check, because the orchestrator judges progress itself.
+- **Parallelism.** At most `--parallel` Developer tasks run at once. Gate tasks are not limited.
+
+`[BLOCKED]` reports and agent infrastructure failures go back to the orchestrator as task results instead of straight to a human. It can send a new message, retry, or call `ask_human`.
+
+If the orchestrator ends its turn while milestones are still open, the harness asks it twice, in the same session, to finish them, and then closes the leftovers as skipped; the run ends `partial`. If the orchestrator itself fails (a model error, or its limit of 300 turns), a human decides: retry continues its session, feedback continues it with the text, skip ends the run as it stands, abort aborts.
+
+### Sessions and context
+
+- **The orchestrator** is one session with no time limit. Automatic compaction bounds its conversation, and `team_status` lets it find its place again afterwards. Its own checkout shows the project as it was when the run started.
+- **Delegated agents** have one session per instance (`dwight-m1`, `angela-m1`). With `session: "continue"`, the next task starts from the stored conversation of the previous one plus the new message, under the same session ID, so a provider's prompt cache can keep hitting. `session: "fresh"` starts a new conversation that knows only the milestone text and the orchestrator's message. The Developer continues by default. Gates start fresh by default, so each delivery is checked without assumptions carried over from the last one; the orchestrator can continue a gate's session for a narrow re-check. `execution.persistentSessions: false` makes every delegated task fresh. Outside lead mode every invocation starts fresh, whatever that setting says.
+- **What each agent is told.** The Developer gets the orchestrator's message followed by the milestone's title, description, and acceptance criteria. A gate gets the usual handoff (changed files and their contents in worktree mode) followed by the orchestrator's notes.
+- **What the orchestrator sees.** Each task result carries the agent's final keyword and report (cut to 6000 characters, head and tail), the changed files, the tokens the milestone has used, and the session's context use: tokens in its last model request, the model's window, and the percentage.
+
+In conversation mode the orchestrator's final message is the reply; there is no separate closing report, and a question that needs no changes is answered directly. The automatic combined check of parallel milestones does not run; the orchestrator can ask a gate for one.
+
+The orchestrator makes one model call per step, at least three per milestone, and every report it reads stays in its conversation until compaction. Lead mode has been verified with the scripted provider only. Its token cost against a normal Team run has not been measured with a real model.
+
 ## Conversation mode
 
 ```powershell

@@ -4,6 +4,20 @@ Use the Team CLI, inspect durable workflow streams, and recover interrupted owne
 
 [Back to the README](../../README.md)
 
+## Interactive session
+
+Run `node bin/scranton.js` (or `scranton`) with no arguments in a terminal to open a full-screen session in the current folder, like a chat in the desktop app. Each message is one run of `scranton pipeline` (or `scranton run` for the Team engine) in the same chat, and its output streams into the transcript. Without a terminal (piped input or output), `scranton` with no arguments still prints the short help.
+
+- **Project and data.** The session uses the desktop app's data folder (or `--data DIR`, or `SCRANTON_DATA`) and the project whose workspace holds the folder (`--workspace DIR` to pick another folder). Opening a session registers nothing; the first message registers the folder as a project if it is not one yet. `--project ID [--chat ID]` continues a project or chat. `--ascii` draws without Unicode box characters. Run options such as `--gates` or `--yes` belong on `scranton run` and `scranton pipeline`.
+- **Engine.** New chats use the Pipeline when its runtime is available, else the Team engine (the session says why). A continued chat keeps its engine.
+- **Input.** Enter sends; Alt+Enter, Ctrl+J or a trailing `\` adds a line; a paste is inserted and never sends by itself. Up and Down move between lines or through earlier inputs, Tab completes slash commands, PgUp and PgDn scroll the transcript.
+- **While a run works**, whatever you type and send goes to that run: plan and delivery approvals, tool approvals and the questions a run asks a human are answered in the same input box. Ctrl+C asks the run to stop. If it does not stop, Ctrl+\ quits the session without waiting and says how to inspect what was left behind (`scranton recover` with the chat's scope).
+- **Leaving.** At the prompt, Ctrl+C clears the input; on an empty input a second Ctrl+C exits, as does Ctrl+D or `/exit`. On leaving, the session prints how to continue the chat: `scranton --project P --chat C`.
+
+Slash commands: `/help`, `/new` (the next message starts a new chat), `/pipeline` and `/team` (engine for new chats), `/chats`, `/resume <id>` (a unique id prefix is enough), `/undo` (Team chats), `/model`, `/status` (also lists each role's model), `/clear`, `/exit`. `/doctor`, `/accounts`, `/agents`, `/agent set-model|remove-model`, `/projects`, `/skills`, `/context` and `/dreaming` run the matching command, scoped to this project and chat when you give no `--data`/`--project`. `/login`, `/logout` and `/provider` leave the full-screen view while they run, then return after Enter.
+
+**Models per role.** `/model` opens a selector: pick a role (or "All roles"), then a model of a signed-in provider or Automatic (type to filter), then a thinking level (skipped for models without reasoning). Up/Down and PgUp/PgDn move, Enter selects, Esc or Left goes back, Ctrl+C closes. The text form does the same without the panel: `/model <role|all> PROVIDER/MODEL [THINKING]` or `/model <role|all> auto`, where a role is its id or name, or an unambiguous prefix (`dev`, `qa`, `planner`); `default` as THINKING clears the level. The choice is saved per role, the same setting as the desktop app's Agents panel and `scranton agent set-model`, and applies from the next run in both engines: Pipeline steps take the Planner's (plan), the Developer's (implement) and the QA Tester's (review) model; the gates are Team only. A model pinned by the environment or `scranton.config.json` cannot be changed here; "All roles" skips it and says so.
+
 ## Run options
 
 `node bin/scranton.js help` shows the everyday commands, `help <command>` (for example `help run`) one command with its options, and `help all` the authoritative full list. Examples below use `node bin/scranton.js`; substitute `scranton` if you linked the CLI.
@@ -17,6 +31,7 @@ Use the Team CLI, inspect durable workflow streams, and recover interrupted owne
 | `--sandbox-network allow\|none` | `allow` permits tool networking (`bridge` is an alias); `none` requests blocking tool networking, not host LLM calls. Unsupported combinations fail closed. |
 | `--trusted-host` | Explicitly choose or acknowledge host execution. Worktrees remain separate in Worktree mode. |
 | `--no-plan` | Use one task without model planning. |
+| `--lead`, `--no-lead` | [Lead mode](team-roles-gates.md#lead-mode): the Planner steers the whole run as one session (default off; not with `--no-plan`). |
 | `--request-file FILE` | Request from a bounded text or strict v1 envelope file. See below. |
 | `--max-cycles N` | Failed-cycle safety cap per milestone since the last human decision (default 12; 1–50). |
 | `--max-stalled N` | Consecutive stalled cycles before asking a human (default 2; 1–10). |

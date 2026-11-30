@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { errorTail } from '../redact.js';
 import { errorMessage, errorRecord } from './redaction.js';
 import path from 'node:path';
-import { runTool, toolDefinitions } from '../tools/index.js';
+import { runTool, toolDefinitions, ORCHESTRATION_TOOLS } from '../tools/index.js';
 import { validate } from '../tools/schema.js';
 import { containsPath, createAccess } from '../access.js';
 import { messageUsage } from '../usage.js';
@@ -16,6 +16,12 @@ export function describeTool(tool, args, root) {
   const file = relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative.split(path.sep).join('/') : raw;
   const command = oneLine(String(args?.command ?? args?.cmd ?? args?.script ?? ''));
   const pattern = oneLine(String(args?.pattern ?? args?.query ?? args?.glob ?? args?.regex ?? ''));
+  if (ORCHESTRATION_TOOLS.includes(tool)) {
+    const detail = tool === 'delegate' ? clip((Array.isArray(args?.tasks) ? args.tasks : []).map(t => [t?.agent, t?.milestone].filter(Boolean).join('-')).join(', '), 140)
+      : tool === 'milestone_finish' ? clip(`${args?.milestone ?? ''} ${args?.status ?? ''}`, 140) : tool === 'ask_human' ? clip(String(args?.question ?? ''), 140) : '';
+    const activity = { plan_set: 'Publishing the plan', delegate: `Delegating ${detail}`, milestone_finish: `Finishing ${detail}`, ask_human: 'Asking a human', team_status: 'Checking the team status' }[tool];
+    return { tool, activity: clip(activity, 80), detail, targetFile: null, command: null };
+  }
   const verbs = { read: 'Reading', write: 'Writing', edit: 'Editing', ls: 'Listing' };
   if (verbs[tool]) return { tool, activity: `${verbs[tool]} ${file || (tool === 'ls' ? '.' : 'a file')}`, detail: file || (tool === 'ls' ? '.' : ''), targetFile: file || null, command: null };
   if (['bash', 'powershell'].includes(tool)) return { tool, activity: `Running ${clip(command, 60) || 'a command'}`, detail: command, command: command || null, targetFile: null };
@@ -29,7 +35,7 @@ export async function runAgentWorkflow(wf, input, deps) {
   const started = await wf.now();
   const sessionId = input.sessionId ?? await wf.randomUUID();
   const messages = [...input.messages];
-  let history = messages, last = null, failure = null;
+  let history = messages, last = null, failure = null, turns = 0, contextTokens = null;
   const usage = { input: 0, output: 0, cost: 0 };
   const state = async (phase, detail) => wf.setEvent('agent_state', { phase, detail, ts: new Date(await wf.now()).toISOString() });
   const append = async (message) => {
@@ -111,6 +117,7 @@ export async function runAgentWorkflow(wf, input, deps) {
         if (typeof steer.text === 'string' && steer.text.trim()) await append({ role: 'user', content: steer.text });
       }
       last = await request(`llm:${turn}`, { systemPrompt: input.systemPrompt, messages: history, tools: input.definitions });
+      turns = turn + 1;
       await append(last);
       const calls = last.content.filter(b => b.type === 'toolCall');
       for (const [index, call] of calls.entries()) {
@@ -148,10 +155,10 @@ export async function runAgentWorkflow(wf, input, deps) {
             extraRoots: deps.access?.roots().map(g => input.writable ? g : { ...g, mode: 'read' }), protectedRoots: deps.access?.protectedRoots, home: deps.access?.home,
             requestAccess: () => deps.access.decide(accessRequest, reply),
             onWrite: file => { if (!containsPath(input.cwd, file)) deps.onAccessEvent?.('outside_write', { instanceId: input.instanceId, path: file }); },
-            spawn: deps.spawn ?? spawn, shells: deps.shells ?? deps.sandbox?.shells, chat: deps.chat,
+            spawn: deps.spawn ?? spawn, shells: deps.shells ?? deps.sandbox?.shells, chat: deps.chat, orchestrate: deps.orchestrate,
           }) : { content: 'Tool approval denied or timed out', isError: true };
           return output;
-        }, { name, atMostOnce: ['bash', 'powershell', 'agent_chat'].includes(call.name) });
+        }, { name, atMostOnce: ['bash', 'powershell', 'agent_chat', ...ORCHESTRATION_TOOLS].includes(call.name) });
         if (call.name === 'request_access' && result?.details?.decision === 'granted') deps.access.observe('access_decision', result.details);
         if (result?.status === 'interrupted') result = { content: 'Command interrupted; its outcome is unknown. Do not automatically repeat it.', isError: true };
         await wf.runStep(async () => {
@@ -161,6 +168,7 @@ export async function runAgentWorkflow(wf, input, deps) {
         await append({ role: 'toolResult', toolCallId: call.id, toolName: call.name, content: result.content, isError: !!result.isError });
       }
       const tokens = last.usage?.totalTokens || ['input', 'output', 'cacheRead', 'cacheWrite'].reduce((n, key) => n + (last.usage?.[key] ?? 0), 0);
+      contextTokens = tokens;
       if (tokens >= compactLimit(input.model.contextWindow, input.compactTokenLimit)) {
         try { await compact(turn); }
         catch (error) {
@@ -182,7 +190,8 @@ export async function runAgentWorkflow(wf, input, deps) {
   }
   const text = textOf(last);
   return { ok: !failure, text, keyword: failure ? null : extractKeyword(text, input.keywords ?? KEYWORDS[input.agentId] ?? []), usage,
-    exitCode: failure ? 1 : 0, durationMs: await wf.now() - started, failure, sessionId, cleanupComplete: true };
+    exitCode: failure ? 1 : 0, durationMs: await wf.now() - started, failure, sessionId, cleanupComplete: true,
+    contextTokens, contextWindow: input.model?.contextWindow ?? null, turns };
 }
 
 export const definitionsFor = toolDefinitions;

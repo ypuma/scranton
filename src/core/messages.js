@@ -58,9 +58,20 @@ function parallelSection(parallel) {
   return ['## Parallel milestones', '', `Your checkout contains this milestone's prerequisites and its own changes only. ${parallel.map((id) => String(id).replace(/[^\w-]/g, '')).join(', ')} run${parallel.length === 1 ? 's' : ''} in parallel and ${parallel.length === 1 ? 'is' : 'are'} not in it. Scranton checks the combined result after the last milestone. Judge every criterion against this checkout, including any that mention the integrated or combined result, and never report [BLOCKED] because another milestone's changes are missing.`];
 }
 
-/** The Developer's inbox. Sessions are fresh per run, so every message carries the full milestone context. */
-export function dwightMessage({ kind, milestone: m, request, completed = [], angelaReport = null, gateReports = null, humanFeedback = null, note = null, chatContext = '', parallel = null }) {
-  const parts = [`# ${kind === 'task' ? 'Task' : kind === 'bug_report' ? 'Bug report' : 'Feedback'}: milestone ${m.id} - ${m.title}`, '', DWIGHT_INTRO[kind === 'bug_report' && !gateReports ? 'legacy_bug_report' : kind]];
+const LEAD_INTRO = {
+  task: 'The orchestrator assigns you this milestone. Implement it in your current working directory.',
+  bug_report: 'The orchestrator sends you back to this milestone. Its message says what to change.',
+  feedback: 'A human intervened. Follow their feedback and the orchestrator\'s message, then make sure every acceptance criterion holds.'
+};
+
+/**
+ * The Developer's inbox. Classic sessions are fresh per invocation, so every message carries the full milestone context.
+ * In lead mode `orchestratorMessage` is the lead's brief; the milestone section below it stays authoritative.
+ */
+export function dwightMessage({ kind, milestone: m, request, completed = [], angelaReport = null, gateReports = null, humanFeedback = null, note = null, chatContext = '', parallel = null, orchestratorMessage = null }) {
+  const lead = typeof orchestratorMessage === 'string';
+  const parts = [`# ${kind === 'task' ? 'Task' : kind === 'bug_report' ? (lead ? 'Follow-up' : 'Bug report') : 'Feedback'}: milestone ${m.id} - ${m.title}`, '', lead ? LEAD_INTRO[kind] : DWIGHT_INTRO[kind === 'bug_report' && !gateReports ? 'legacy_bug_report' : kind]];
+  if (lead) parts.push('', '## Message from the orchestrator', '', orchestratorMessage.trim());
   if (humanFeedback) parts.push('', '## Human feedback', '', humanFeedback);
   if (note) parts.push('', `## Note from ${roleInSentence('michael')}`, '', note);
   if (gateReports) for (const { agent, text, name, title } of gateReports) parts.push('', `## ${name ?? ROLE_NAMES[agent]}'s ${title ?? { oscar: 'Review', hank: 'Security', angela: 'QA' }[agent]} report`, '', text);
@@ -71,7 +82,77 @@ export function dwightMessage({ kind, milestone: m, request, completed = [], ang
   parts.push('', '## Overall request (context only)', '', request);
   if (completed.length) parts.push('', '## Already completed milestones', '', completed.map((c) => `- ${c}`).join('\n'));
   if (typeof chatContext === 'string' && chatContext.trim()) parts.push('', '## Conversation so far (context only; your task is the milestone above)', '', '<conversation-context>', chatContext.replace(/<\s*\/?\s*conversation-context\s*>/gi, '[conversation-context]'), '</conversation-context>');
+  if (lead) parts.push('', '## Required answer', '', 'End your final message with [TASK_COMPLETE] when every acceptance criterion holds, or [BLOCKED] if you cannot continue. Say which files you changed and which command verifies them.');
   return parts.join('\n');
+}
+
+const GATE_CHECKS = {
+  oscar: 'reviews the changes for correctness, edge cases, error handling, regressions, maintainability and test coverage',
+  hank: 'audits the changes for security vulnerabilities',
+  angela: 'independently verifies every acceptance criterion by running the tests and the program'
+};
+
+const promptLabel = (role) => String(role?.name ?? '').replace(/[^\p{L}\p{M}\p{N} _.&/+'-]+/gu, ' ').replace(/ {2,}/g, ' ').trim() || role?.id;
+
+/** The lead-mode orchestrator's first message: the request, the team it steers and the limits the harness enforces. */
+export function leadRequestBody({ request, developer, gates, maxParallel, maxFailedCycles, maxStalledCycles, milestoneTokenBudget }) {
+  return [
+    '# Run request',
+    '',
+    'You lead this run. Plan milestones with plan_set, then steer the team with delegate until every milestone is passed, skipped or failed. If the request is a question that needs no file changes, answer it directly without a plan and end with [ANSWER_READY].',
+    '',
+    '## Request',
+    '',
+    request,
+    '',
+    '## Team',
+    '',
+    `- \`dwight\` - ${promptLabel(developer)}: implements one milestone at a time in its own checkout. Ends with [TASK_COMPLETE] or [BLOCKED].`,
+    ...gates.map((g) => `- \`${g.id}\` - ${promptLabel(g)} (gate, stage ${g.stage + 1}): ${g.builtin && GATE_CHECKS[g.id] ? GATE_CHECKS[g.id] : clip(g.instruction || g.title || 'checks the Developer\'s delivery', 300)}. Passes with [${g.passKeyword}], fails with [${g.failKeyword}], or reports [BLOCKED].`),
+    '',
+    'milestone_finish accepts `passed` only after every gate above has passed on the Developer\'s latest delivery.',
+    '',
+    '## Limits',
+    '',
+    `- At most ${maxParallel} Developer task${maxParallel === 1 ? '' : 's'} run at the same time; further Developer tasks in one delegate call wait for a free slot. Gate tasks are not limited.`,
+    `- Before a Developer task starts, the harness pauses the milestone for a human after ${maxFailedCycles} failed cycles, after ${maxStalledCycles} stalled cycle${maxStalledCycles === 1 ? '' : 's'} in a row (no file changes, or the same failure again), or ${milestoneTokenBudget > 0 ? `after ${milestoneTokenBudget} tokens without passing` : 'never for tokens (no token budget)'}.`
+  ].join('\n');
+}
+
+/** Continues the lead's session when it stopped before closing every milestone. */
+export function leadNudgeBody(open, planned = true) {
+  if (!planned) return ['# The run has no plan', '', 'You ended without publishing milestones and without answering. Publish milestones with plan_set and steer them to the end, or, if the request needs no file changes, answer it directly and end with [ANSWER_READY].'].join('\n');
+  return [
+    '# The run is not finished',
+    '',
+    'These milestones are still open:',
+    '',
+    ...open.map((m) => `- ${m.id} (${m.status}): ${m.title}`),
+    '',
+    'Finish them with delegate and milestone_finish, or close each one with milestone_finish status "skipped" or "failed" and a reason. Then write your report and end with [REPORT_READY].'
+  ].join('\n');
+}
+
+/** A gate's check of the integrated result, outside any milestone. */
+export function runCheckBody({ request, milestones, message, definition }) {
+  return [
+    '# Run check: the integrated result',
+    '',
+    'Your checkout is the result Scranton has integrated into the workspace so far: the milestones marked passed below. Check it as the orchestrator asks; do not create or modify files in the project.',
+    '',
+    '## Orchestrator notes',
+    '',
+    message.trim(),
+    '',
+    '## Milestones',
+    '',
+    ...milestones.map((m) => `### ${m.id} - ${m.title} (${m.status})\n\n${criteriaList(m)}\n`),
+    `End with [${definition.passKeyword}] when the check succeeds, [${definition.failKeyword}] with the failing command and output, or [BLOCKED] if you cannot check it.`,
+    '',
+    '## Overall request (context only)',
+    '',
+    request
+  ].join('\n');
 }
 
 export function gateBugReport({ failures, ...context }) {

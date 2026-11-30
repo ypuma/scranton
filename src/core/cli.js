@@ -36,6 +36,7 @@ import { sameFileIdentity } from './context/file-identity.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cmdPipeline, PipelineUsageError } from './pipeline-cli.js';
 import { cmdSkills, SkillsUsageError } from './skills-cli.js';
+import { SessionUsageError } from './session.js';
 
 export const SCENARIOS = ['happy', 'flaky', 'breaker', 'blocked', 'changes_once', 'security_issues', 'question', 'progress', 'access'];
 const POLICIES = ['ask', 'abort', 'skip', 'hive'];
@@ -43,6 +44,9 @@ const POLICIES = ['ask', 'abort', 'skip', 'hive'];
 export const HELP = `Project Scranton - durable multi-agent harness
 
 Usage:
+  scranton [--workspace DIR | --project ID [--chat ID]] [--data DIR] [--ascii]
+                                           In a terminal: full-screen session in the folder's project; each
+                                           message is a Pipeline or Team run in one chat (/help lists commands)
   scranton run "<request>" [options]       Plan, build and test a request (${ROLE_NAMES.michael}, ${ROLE_NAMES.dwight}, ${ROLE_NAMES.angela})
   scranton agent <michael|dwight|oscar|hank|angela> "<task>" [--workspace DIR | --data DIR --project ID [--chat ID]]
                                            ${AGENT_IDS.slice(0, 3).map(roleWithId).join(', ')},
@@ -102,6 +106,8 @@ Usage:
 
 Options:
   --conversation       Publish agent messages and a final reply (--no-conversation disables)
+  --lead               run/demo: the Planner leads the whole run as one session and steers the
+                       other agents with orchestration tools (--no-lead disables)
   --gates STAGES       Ordered gate ids, e.g. oscar+hank,angela (${ROLE_NAMES.oscar} and
                        ${ROLE_NAMES.hank} in parallel, then ${ROLE_NAMES.angela})
   --parallel N         Maximum concurrent milestone pipelines (default 3)
@@ -139,6 +145,8 @@ Environment and .env: see .env.example. Precedence: flags > env > scranton.confi
 
 export const SHORT_HELP = `Scranton - a team of agents that plans, builds and tests your request
 
+  scranton                                           In a terminal: chat with the agents about the current folder
+
 Get started
   scranton login claude|chatgpt|gemini|antigravity   Sign in (or: login <provider> --api-key)
   scranton doctor                                    Check sandbox, accounts and folders
@@ -174,7 +182,8 @@ function helpText(topic) {
   const entries = [];
   let scope = '';
   for (const line of usage.split('\n')) {
-    const head = /^  scranton (\S+)/.exec(line);
+    // The bare `scranton [options]` session line names no command, so it is no topic.
+    const head = /^  scranton ([a-z][\w-]*)/.exec(line);
     if (head) entries.push({ command: head[1], lines: [line] });
     else if (line.startsWith('  Scope flags:')) scope = line;
     else if (line.trim() && entries.length) entries.at(-1).lines.push(line);
@@ -239,6 +248,8 @@ const OPTIONS = {
   config: { type: 'string' },
   conversation: { type: 'boolean' },
   'no-conversation': { type: 'boolean' },
+  lead: { type: 'boolean' },
+  'no-lead': { type: 'boolean' },
   'no-plan': { type: 'boolean' },
   patch: { type: 'boolean' },
   check: { type: 'string', multiple: true },
@@ -267,6 +278,7 @@ class UsageError extends Error {}
 function toFlags(values) {
   return {
     conversation: values['no-conversation'] ? false : values.conversation,
+    lead: values['no-lead'] ? false : values.lead,
     gates: values.gates,
     data: values.data,
     singleHive: values['single-hive'],
@@ -308,6 +320,12 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
   const c = styler(stderr, env);
   try {
     const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
+    if (!positionals.length && !values.help && stdin.isTTY && stdout.isTTY) {
+      const mod = await loadUiModule('src/session/index.js', 'interactive session', stderr);
+      if (!mod) return 1;
+      try { return await mod.runSession({ values, stdout, stderr, stdin, env, cwd }); }
+      catch (err) { if (err instanceof SessionUsageError) throw new UsageError(err.message); throw err; }
+    }
     const [command = 'help', ...rest] = positionals;
     if (command === 'help' || values.help) {
       stdout.write(helpText(command === 'help' ? rest[0] : command));
@@ -475,7 +493,7 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
       orchestrator.stdout.write(`${result.text ?? ''}\nkeyword: ${result.keyword ? `[${result.keyword}]` : '(none)'}\n`);
       if (result.status === 'failed') stderr.write(`scranton: ${result.summary}\n`);
     }
-    if (env.SCRANTON_PARENT_GUARD !== '1') stderr.write(terminalText(formatRunSummary(orchestrator, result, Date.now() - started, scope)));
+    if (env.SCRANTON_PARENT_GUARD !== '1') stderr.write(terminalText(formatRunSummary(orchestrator, result, Date.now() - started, scope, { session: env.SCRANTON_SESSION === '1' })));
     if (result.status === 'success') return 0;
     return result.status === 'aborted' && result.signaled ? 130 : 1;
   } finally {
@@ -744,7 +762,8 @@ async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeRefle
         throw error;
       }
     }
-    const off = action === 'propose' ? onInterrupt(() => { void dream.cancelReflection(); }) : () => {};
+    // In the interactive session a second Ctrl+C must not exit the process that hosts it.
+    const off = action === 'propose' ? onInterrupt(() => { void dream.cancelReflection(); }, env.SCRANTON_SESSION === '1' ? () => {} : undefined) : () => {};
     let result;
     try { result = action === 'propose' ? await dream.propose({ model })
       : action === 'apply' ? dream.applyProposal(values.proposal)
@@ -915,6 +934,7 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
     }
   }
   if (!request.trim()) throw new UsageError('run needs a request, e.g. scranton run "Build a todo CLI"');
+  if (config.execution.lead && values['no-plan']) throw new UsageError('Lead mode needs the Planner: --lead (or SCRANTON_LEAD / execution.lead) cannot be combined with --no-plan');
   if (request.length > 32768) throw new UsageError('Request exceeds 32768 characters');
   let acquire = acquireRunLease, scope;
   if (!config.dataDir && (values.project || values.chat)) throw new UsageError('--project and --chat require --data');
@@ -969,6 +989,7 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
     onBreaker: policyOf(values, config),
     listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii), verbose: !values.quiet, mail: Boolean(values.verbose) }),
     extraEnv: env,
+    stdin,
     stdout
   });
   await begin();
@@ -984,7 +1005,8 @@ function registryTarget(command, request, values, config, { stderr, env }) {
   const chat = values.chat ? registry.getChat(project.id, values.chat) : registry.createChat(project.id, { title: derivedChatTitle(request) });
   if (chat.engine === 'pipeline') throw new UsageError('This chat uses the pipeline engine');
   const scope = { dataDir: registry.dataDir, projectId: project.id, chatId: chat.id };
-  stderr.write(command === 'run'
+  // SCRANTON_SESSION=1: started by the interactive session (session.js), which continues the chat itself.
+  if (command !== 'run' || env.SCRANTON_SESSION !== '1') stderr.write(command === 'run'
     ? `Project: ${project.id}; chat: ${chat.id}; continue: scranton run "<request>" --data ${quotePathArgument(config.dataDir)} --project ${project.id} --chat ${chat.id}\n`
     : `Project: ${project.id}; chat: ${chat.id}\n`);
   const resolved = runOptions(loadConfig({ cwd: PACKAGE_ROOT, env, flags: { ...toFlags(values), config: undefined, workspace: project.workspace, hive: chat.hiveDir } }), values);
@@ -1008,6 +1030,7 @@ async function cmdDemo(values, { stdout, stderr, stdin, env, cwd, begin }) {
   if (!Number.isFinite(delay) || delay < 0) throw new UsageError('--delay must be a number of milliseconds');
   const flags = { ...toFlags(values), workspace: values.workspace ?? 'demo-workspace' };
   const config = runOptions(loadConfig({ cwd, env, flags }), values);
+  if (config.execution.lead && values['no-plan']) throw new UsageError('Lead mode needs the Planner: --lead cannot be combined with --no-plan');
   config.execution.sandbox.mode = 'host';
   config.execution.simulated = true;
   stdout.write(`Simulated trusted-host demo with the scripted model - scenario "${scenario}", ${delay} ms between steps.\n`);
@@ -1026,6 +1049,7 @@ async function cmdDemo(values, { stdout, stderr, stdin, env, cwd, begin }) {
 async function cmdAgent(agentId, task, values, config, { stdout, stderr, env, begin }) {
   if (!AGENT_IDS.includes(agentId)) throw new UsageError(`agent needs one of: ${AGENT_IDS.map(roleWithId).join(', ')}`);
   if (!task.trim()) throw new UsageError(`agent ${agentId} needs a task, e.g. scranton agent ${agentId} "say hi"`);
+  if (values.lead) throw new UsageError('--lead applies to run and demo; the agent command runs one agent alone');
   let acquire, scope;
   if (values.project) ({ scope, acquire, config } = registryTarget('agent', task, values, config, { stderr, env }));
   // Standalone agents retain the same lease and sandbox guarantees as a run.

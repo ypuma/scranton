@@ -1,14 +1,14 @@
-import { toolDefinitions, validate } from './schema.js';
+import { toolDefinitions, validate, ORCHESTRATION_TOOLS } from './schema.js';
 import { read, write, edit } from './files.js';
 import { grep, find, ls } from './search.js';
 import { shell } from './process.js';
 import { resolveToolPath } from './path.js';
 import { resolveBinaries } from './binaries.js';
 
-export { toolDefinitions } from './schema.js';
+export { toolDefinitions, ORCHESTRATION_TOOLS } from './schema.js';
 
 export async function runTool(name, args, ctx = {}) {
-  const idempotency = ['write', 'edit'].includes(name) ? 'guarded' : ['bash', 'powershell', 'agent_chat'].includes(name) ? 'at-most-once' : 'pure';
+  const idempotency = ['write', 'edit'].includes(name) ? 'guarded' : ['bash', 'powershell', 'agent_chat', ...ORCHESTRATION_TOOLS].includes(name) ? 'at-most-once' : 'pure';
   try {
     if (!Array.isArray(ctx.allow) || !ctx.allow.includes(name) && name !== 'request_access') throw new Error(`Tool "${name}" is not allowed`);
     const definition = toolDefinitions([name])[0];
@@ -32,6 +32,10 @@ export async function runTool(name, args, ctx = {}) {
       const ack = await ctx.chat({ to: args.to, text: args.text });
       result = { content: JSON.stringify(ack), isError: ack?.ok === false, details: { ack } };
       if (typeof result.content !== 'string') throw new Error('Agent chat returned no acknowledgement');
+    } else if (ORCHESTRATION_TOOLS.includes(name)) {
+      if (typeof ctx.orchestrate !== 'function') throw new Error('Orchestration tools are only available to the lead-mode orchestrator');
+      const output = await ctx.orchestrate(name, args);
+      result = { content: typeof output?.content === 'string' ? output.content : JSON.stringify(output ?? null), isError: output?.isError === true };
     } else result = await ({ read, write, edit, grep, find, ls })[name](args, ctx);
     return { content: result.content, isError: result.isError ?? false, details: { ...result.details, idempotency } };
   } catch (error) {

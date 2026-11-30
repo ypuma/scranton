@@ -5,7 +5,7 @@ import {
   AGENT_IDS, lanesOf, isLive, isBusy, settledStatus, laneGate, gateView, displayName, shortName, roleTitle, instanceLabel, aboutAgent, own,
   activeRoles, workflowOf, isGate,
   dependencyState, humanNeeded, customRoles, freshUsage, addUsage, countWritten, USAGE_POINTS_MAX, TOUCHED_MAX,
-  checkView, TRIP_WORD,
+  checkView, TRIP_WORD, orchestrationLine,
 } from './state.js';
 import { stripBidi, formatDuration, runElapsed } from './format.js';
 import { ROLE_LABEL, TERMINAL, lastWorkNode, stepper } from './pipeline-model.js';
@@ -101,7 +101,7 @@ export function toolLine(t) {
     case 'grep':
     case 'find': return detail ? `Searching for ${detail}` : 'Searching the workspace';
     case 'ls': return `Listing ${detail || '.'}`;
-    default: return [`Using ${str(t.tool) || 'a tool'}`, detail].filter(Boolean).join(' ');
+    default: return orchestrationLine(t.tool, detail) ?? [`Using ${str(t.tool) || 'a tool'}`, detail].filter(Boolean).join(' ');
   }
 }
 

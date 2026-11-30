@@ -18,7 +18,15 @@ const definitions = [
   ['bash', 'Execute a bash command. Output keeps the tail; timeout defaults to 120 seconds.', shell],
   ['powershell', 'Execute a PowerShell command. Output keeps the tail; timeout defaults to 120 seconds.', shell],
   ['agent_chat', 'Send text to an exact agent instance ID. ACK means queue acceptance, not model consumption. Sender and run are assigned by the host. If delivery is unknown, do not resend automatically: the message may already be queued.', object({ to: string({ minLength: 1, maxLength: 200 }), text: string({ minLength: 1, maxLength: 16000 }) }, ['to', 'text'])],
+  ['plan_set', 'Publish the milestone plan (first call) or revise it. Milestone IDs are m1..mN by position; at most 7. Started and finished milestones must be repeated unchanged at their position; pending ones may change, move or be removed. dependsOn omitted means the previous milestone, [] means independent.', object({ milestones: { type: 'array', items: object({ id: string(), title: string({ minLength: 1 }), description: string(), acceptanceCriteria: { type: 'array', items: string() }, dependsOn: { type: 'array', items: string() } }, ['title', 'description', 'acceptanceCriteria']) } }, ['milestones'])],
+  ['delegate', 'Run 1-12 agent tasks at the same time and return one result per task after all have finished. agent "dwight" implements a milestone; a gate id checks the Developer\'s latest delivery of a milestone (omit milestone for a check of the integrated result). session "continue" resumes that agent\'s earlier conversation (default for dwight), "fresh" starts a new one (default for gates).', object({ tasks: { type: 'array', items: object({ agent: string({ minLength: 1 }), milestone: string(), message: string({ minLength: 1, maxLength: 16000 }), session: string({ enum: ['continue', 'fresh'] }) }, ['agent', 'message']) } }, ['tasks'])],
+  ['milestone_finish', 'Close a milestone. "passed" integrates the Developer\'s latest delivery into the workspace and is refused until every required gate passed on it; "skipped" and "failed" need a reason.', object({ milestone: string({ minLength: 1 }), status: string({ enum: ['passed', 'skipped', 'failed'] }), reason: string() }, ['milestone', 'status'])],
+  ['ask_human', 'Pause for a human decision and return it: feedback (with text), retry, skip or abort. Abort ends the run.', object({ question: string({ minLength: 1, maxLength: 4000 }), milestone: string() }, ['question'])],
+  ['team_status', 'Return the plan, every milestone\'s state and every agent session with its context use.', object({})],
 ].map(([name, description, parameters]) => ({ name, description, parameters }));
+
+/** Run-control tools of the lead-mode orchestrator; the host executes them. */
+export const ORCHESTRATION_TOOLS = ['plan_set', 'delegate', 'milestone_finish', 'ask_human', 'team_status'];
 
 export function toolDefinitions(allow = []) {
   return structuredClone(definitions.filter(({ name }) => allow.includes(name)));

@@ -280,6 +280,8 @@ export function normalizeExecution(x) {
     persistentSessions: x.persistentSessions === true,
     simulated: x.simulated === true || x.fake === true,
     trustedHost: x.trustedHost === true || mode === 'host',
+    // only when on, so execution objects of other runs keep their exact shape
+    ...(x.lead === true ? { lead: true } : {}),
   };
 }
 
@@ -605,9 +607,11 @@ function apply(s, e) {
       break;
     }
 
-    case 'plan_ready':
-      s.milestones = (Array.isArray(e.milestones) ? e.milestones : []).map((m) => ({
-        ...freshMilestone(m.id, m.title),
+    case 'plan_ready': {
+      // A lead-mode revision keeps what persisting milestones have run so far; the first plan starts fresh.
+      const kept = posInt(e.revision) ? new Map(s.milestones.map((m) => [m.id, m])) : new Map();
+      s.milestones = (Array.isArray(e.milestones) ? e.milestones : []).map((m) => Object.assign(kept.get(String(m.id)) ?? freshMilestone(m.id, m.title), {
+        title: String(m.title ?? m.id),
         description: String(m.description ?? ''),
         acceptanceCriteria: Array.isArray(m.acceptanceCriteria) ? m.acceptanceCriteria.map(String) : [],
         // null = not reported (a serial run before dependencies existed)
@@ -615,6 +619,7 @@ function apply(s, e) {
       }));
       s.milestoneTotal = s.milestones.length;
       break;
+    }
 
     case 'instance_started': {
       const inst = instanceOf(s, { ...e, instanceId: e.instanceId ?? e.id });
@@ -1287,13 +1292,30 @@ export function isFailKeyword(state, agent, keyword) {
   return FAIL_KEYWORDS.has(keyword) || (Boolean(keyword) && customRole(state, agent)?.failKeyword === keyword);
 }
 
+// The lead's orchestration tools (lead mode) as words: "Delegating dwight-m1", "Finishing m1 passed"; null for
+// any other tool. plan_set and team_status carry no detail.
+const ORCHESTRATION_VERBS = { plan_set: 'Publishing the plan', delegate: 'Delegating', milestone_finish: 'Finishing', ask_human: 'Asking a human', team_status: 'Checking the team status' };
+export function orchestrationLine(tool, detail) {
+  const verb = Object.hasOwn(ORCHESTRATION_VERBS, tool) ? ORCHESTRATION_VERBS[tool] : null;
+  if (!verb) return null;
+  const d = text(detail).trim();
+  if (!d || tool === 'plan_set' || tool === 'team_status') return verb;
+  return tool === 'ask_human' ? `${verb}: ${d}` : `${verb} ${d}`;
+}
+
+// lead mode: plan_ready repeats with revision 1, 2, ... when the Planner changes its plan
+export const planLine = (e) => {
+  const n = Array.isArray(e.milestones) ? e.milestones.length : 0;
+  return `${posInt(e.revision) ? 'Plan revised' : 'Plan ready'}: ${n} milestone${n === 1 ? '' : 's'}`;
+};
+
 // Readable one-line form of an event for the log. tone: info | good | bad | warn | muted
 export function describe(e, state = null) {
   switch (e.type) {
     case 'run_started':
       return { tone: 'info', text: `Run started: ${clip(e.request, 160)}` };
     case 'plan_ready':
-      return { tone: 'good', text: `Plan ready with ${Array.isArray(e.milestones) ? e.milestones.length : 0} milestones` };
+      return { tone: 'good', text: posInt(e.revision) ? planLine(e) : `Plan ready with ${Array.isArray(e.milestones) ? e.milestones.length : 0} milestones` };
     case 'milestone_started':
       return { tone: 'info', text: `Milestone ${(e.index ?? 0) + 1}/${e.total ?? '?'} started: ${clip(e.title, 120)}` };
     case 'hive_write':
@@ -1304,7 +1326,7 @@ export function describe(e, state = null) {
       if (e.status === 'error' || e.status === 'blocked') return { tone: 'bad', text: `${e.status}: ${clip(e.activity, FAILURE_TEXT_MAX)}` };
       return { tone: 'muted', text: `${e.status}: ${clip(e.activity, 120)}` };
     case 'agent_tool':
-      return { tone: 'muted', text: `${e.tool} ${clip(e.detail, 140)}` };
+      return { tone: 'muted', text: orchestrationLine(e.tool, clip(e.detail, 140)) ?? `${e.tool} ${clip(e.detail, 140)}` };
     case 'agent_finished': {
       const ok = e.exitCode === 0 && !isFailKeyword(state, e.agent, e.keyword);
       return { tone: ok ? 'good' : 'bad',

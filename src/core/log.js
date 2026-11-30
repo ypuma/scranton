@@ -45,7 +45,8 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         print(e, `  workspace: ${e.workspace}`);
         break;
       case 'plan_ready':
-        print(e, c.bold(`Plan: ${e.milestones.length} milestone${e.milestones.length === 1 ? '' : 's'}`));
+        // lead mode: later plans carry revision 1, 2, ...
+        print(e, c.bold(`${e.revision >= 1 ? 'Plan revised' : 'Plan'}: ${e.milestones.length} milestone${e.milestones.length === 1 ? '' : 's'}`));
         for (const m of e.milestones) print(e, `  ${m.id}  ${m.title}`);
         break;
       case 'milestone_started':
@@ -81,7 +82,7 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         print(e, c.yellow(`${e.by === 'policy' ? 'Decided automatically' : 'Human decided'}: ${e.decision}${e.feedback ? ` - "${e.feedback}"` : ''}`));
         break;
       case 'milestone_finished':
-        print(e, c.bold(`${e.milestoneId} ${e.status}`));
+        print(e, c.bold(`${e.milestoneId} ${e.status}`) + (e.reason ? ` - ${e.reason}` : ''));
         break;
       case 'agent_message':
         print(e, `${who(e.agent)} ${stripVTControlCharacters(e.text).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\x00-\x1f\x7f-\x9f\ufe0e\ufe0f\u2028\u2029]+/g, ' ').slice(0, 140)}`);
@@ -107,7 +108,8 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         break;
       }
       case 'agent_tool':
-        if (verbose) print(e, `${who(e.agent)} ${c.dim(`${e.tool} ${e.detail}`)}`);
+        // plan_set and team_status carry no detail
+        if (verbose) print(e, `${who(e.agent)} ${c.dim(e.detail ? `${e.tool} ${e.detail}` : e.tool)}`);
         break;
       default:
         break;

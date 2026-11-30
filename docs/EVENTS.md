@@ -200,7 +200,7 @@ State adds `activeMilestoneIds: string[]`, `instances: {[instanceId]: {id,agent,
 
 Human questions are serialized: only the head emits `hitl_request` and owns the response file. Already running pipelines keep running, but no new milestone starts while any milestone waits for a human decision; scheduling resumes immediately after the decision. Abort cancels queued human questions and kills every active runner; run completion waits for runner/container cleanup. CLI writers acquire `hive/control/owner.json`; guarded desktop children validate and reuse the parent's lease. Failed container cleanup retains ownership for explicit recovery. Standalone `agent` commands use the same lease, isolated workspace and audit events, but retain their unreviewed changes privately rather than integrating them.
 
-Replanning is not implemented: the validated published DAG is immutable for the duration of the run. Effective `maxReplans` is always 0; a nonzero configured value is ignored with a warning. There is no standalone `message` CLI command; use the controlled server chat route.
+Outside lead mode (below) replanning is not implemented: the validated published DAG is immutable for the duration of the run. Effective `maxReplans` is always 0; a nonzero configured value is ignored with a warning. There is no standalone `message` CLI command; use the controlled server chat route.
 
 ### Chat command correlation and planner completion
 
@@ -250,6 +250,31 @@ ANSWER_READY bypasses plan/milestones and finishes with success / `Answered by t
 Ending order: the existing final done/idle `agent_status` events for every active role, then exactly one `run_reply`, immediately followed by `run_finished`. Reply text removes the trailing ANSWER_READY/REPORT_READY token (including inline `Done. [ANSWER_READY]`) and trims whitespace. The reducer stores `reply:{from,kind,text,truncated?}`; it is absent before a reply and removed at run_started. `agent_message` changes only lastSeq/updatedAt, not other state. History/API and earlier-run context caps are documented in CONTROL.md.
 
 In conversation mode only, the Planner's staged system prompt appends a short override: each request's Required answer section chooses PLAN_READY, ANSWER_READY or REPORT_READY rather than always requiring a plan. Built-in and custom source prompts remain unchanged; the run's prompt audit hashes the actual staged text. CLI assistant/reply output strips ANSI, controls, bidi formatting and variation selectors like the terminal dashboard. The terminal source retains a bounded visible-event tail independent of large suppressed agent_message bodies; disabled runs retain the original byte-tail selection. Scripted intermediate messages describe the next tool; the question scenario answers directly.
+
+## Lead mode (additive v1)
+
+Contract version remains **1**. `execution.lead` defaults to false (CLI `--lead` / `--no-lead`, environment `SCRANTON_LEAD=1|0`). Only enabled runs record `run_started.execution.lead:true`; disabled runs omit the key and emit nothing described here. Lead mode rejects `noPlan`; standalone agent commands never use it. Consumers must tolerate the absent fields in older journals.
+
+In a lead run the Planner is one agent workflow for the whole run (instance `michael`, invocation key `run/cycle-0/michael/lead/attempt-N`; a new attempt continues the same session after a nudge or a failure). It steers through five host-executed tools, which appear as `agent_tool {agent:"michael", tool, detail}`:
+
+| tool | detail | effect on the journal |
+|---|---|---|
+| `plan_set` | empty | `plan_ready`; a revision adds `revision: 1..10` (the first plan omits it) |
+| `delegate` | instance IDs of its tasks (`dwight-m1, angela-m2`) | per task the normal `hive_write` → `instance_started` → … → `agent_finished` sequence; `milestone_started` before a milestone's first Developer task |
+| `milestone_finish` | `<milestone> <status>` | `milestone_integrated` (worktree mode, `passed`), `cycle_result passed`, `milestone_finished` |
+| `ask_human` | the question, cut to 140 characters | `hitl_request` / `hitl_response` with the normal options |
+| `team_status` | empty | none |
+
+- **Plan revisions.** A `plan_ready` with `revision >= 1` replaces the milestone list but never changes a started or finished milestone: reducers keep the existing entry (status, cycle, failedCycles) of every ID that persists, add new IDs as pending and drop removed ones. `michael/plan.json` and `plan.md` are rewritten.
+- **Roles and prompt.** `run_started.roles` lists `michael` with keywords `REPORT_READY`, `ANSWER_READY`; its effective tools include the five above, so its `definitionHash` differs from a normal run. The staged Planner prompt is the resolved prompt plus `agents/michael/LEAD.md`, and `run_started.prompts.michael.sha256` covers that text. The conversation-mode prompt section is not added.
+- **Mail.** The orchestrator's first message is `hive_write {from:"human",to:"michael",kind:"plan_request"}`. Nudges and continuation after a failure are `{from:"michael",to:"michael",kind:"progress"}`; human feedback to the orchestrator is `{from:"human",to:"michael",kind:"feedback"}`. Developer tasks are `{from:"michael",to:"dwight"}` with kind `task` on cycle 1 and `bug_report` afterwards, or `{from:"human",kind:"feedback"}` when a human answered the circuit breaker with feedback. Gate tasks are `{from:"dwight",kind:"handoff"}`; a gate task without a milestone is `{from:"michael",kind:"handoff",milestoneId:null,cycle:null}`.
+- **Cycles.** A cycle is one Developer task of a milestone plus the gate runs on its delivery; `cycle` counts Developer tasks, including blocked and failed invocations. `cycle_result failed` is emitted at most once per cycle: when a gate fails (one failing gate: `<Subject> reported [<KEYWORD>]: <summary>`; several in one call: `Gates failed: <Name> [<KEYWORD>], ...`) or the Developer ends without `[TASK_COMPLETE]`. `cycle_result passed` uses `All gates passed: <Name> [<KEYWORD>], ...`.
+- **Gates.** `gate_result` is emitted for every gate run on a milestone, also under the default `[["angela"]]` workflow; `stage` reports the gate's configured stage, but stage order is not enforced. A gate task without a milestone emits no `gate_result`. A pass counts only for the delivery it ran on; `milestone_finish passed` requires every configured gate to have passed on the latest delivery.
+- **Progress and breaker.** `progress_check` appears only with `source:"rule"` (`no_change`, `repeat`); there is no Planner progress invocation. `circuit_breaker tripped` (same causes and fields) is checked before each Developer task and followed by the normal human question; `skip` yields `milestone_finished {status:"skipped", reason}`.
+- **`milestone_finished.reason`** is set for `skipped` and `failed` (the orchestrator's reason, at most 300 characters, or the harness's reason when it closes leftovers). `failed` is a status the orchestrator can choose; `aborted` closes active milestones on abort.
+- **Planner status.** `michael` stays `thinking`/`working` for the whole run and becomes `done` only when the run has been led to its end. An orchestrator that ends with open milestones is continued at most twice; leftovers are then closed as `skipped`.
+- **Result.** `run_finished` is computed from the milestone statuses as in a normal run. `[ANSWER_READY]` without a plan gives `success` / `Answered by the Planner`. No plan and no answer gives `failed`. In conversation mode the final text ending in `REPORT_READY` (all milestones closed) or `ANSWER_READY` (no plan) is published as `run_reply` (`kind:"report"` or `"answer"`) and suppressed as the final `agent_message`; otherwise the system summary is used. No separate report invocation and no automatic integration check run.
+- **Sessions.** `instance_started.sessionId` stays the same while an instance's session is continued and changes when a task starts a fresh one. Developer tasks continue by default; gate tasks start fresh by default. The workflow result adds `contextTokens`, `contextWindow` and `turns` (not journal fields).
 
 ## Live activity and usage (additive v1)
 

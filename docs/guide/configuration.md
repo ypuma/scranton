@@ -15,12 +15,13 @@ Flags take precedence over environment variables, then `scranton.config.json`, t
     "isolation": "worktree",
     "sandbox": { "mode": "scranton", "network": "allow" },
     "persistentSessions": true,
-    "maxReplans": 0
+    "maxReplans": 0,
+    "lead": false
   }
 }
 ```
 
-Dynamic Team replanning is not implemented: the published dependency graph is immutable, and effective `maxReplans` is `0`. Role models come from [agent defaults or run overrides](team-roles-gates.md#custom-agents-and-models). LLM access stays on the host. Docker `none` blocks only tool networking; `allow` (alias `bridge`) permits egress.
+`lead` turns on [lead mode](team-roles-gates.md#lead-mode), where the Planner steers the whole run as one session (`--lead`, `SCRANTON_LEAD=1`). `persistentSessions` applies to lead mode only: when it is `false`, every task the orchestrator delegates starts a fresh agent conversation. Outside lead mode the published dependency graph is immutable and effective `maxReplans` is `0`; in lead mode the orchestrator can revise milestones that have not started. Role models come from [agent defaults or run overrides](team-roles-gates.md#custom-agents-and-models). LLM access stays on the host. Docker `none` blocks only tool networking; `allow` (alias `bridge`) permits egress.
 
 ## Legacy settings and gate tools
 

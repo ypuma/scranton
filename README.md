@@ -37,6 +37,8 @@ Scranton is an open-source harness for running AI coding agents against a local 
 
 The Team engine defaults to the QA Tester as its verification gate. You can add the Code Reviewer, the Security Auditor, or custom reviewers and configure which gates run in parallel.
 
+With `--lead`, the Planner stays in charge for the whole run as the main orchestrator: it plans, delegates each task, reads every report, continues or restarts agent sessions, and can revise the plan. Gates, worktree integration, and the human pauses stay enforced by the harness. [See lead mode](docs/guide/team-roles-gates.md#lead-mode).
+
 ## Highlights
 
 | Capability | What you can do |
@@ -115,6 +117,8 @@ Replace the workspace path with your own project. Back it up first: verified Tea
 node bin/scranton.js doctor --workspace ~/projects/my-app --hive .scranton-hive
 node bin/scranton.js run "Add a small feature with tests" --workspace ~/projects/my-app --hive .scranton-hive --sandbox scranton
 ```
+
+Or open `node bin/scranton.js` with no arguments in your project folder for an interactive full-screen session: type a request, answer approvals in the same box, and keep chatting in one chat (see the [CLI reference](docs/guide/cli-reference.md#interactive-session)).
 
 From a second terminal in the same checkout, open the terminal dashboard or start the read-only web dashboard at `http://127.0.0.1:1725`:
 

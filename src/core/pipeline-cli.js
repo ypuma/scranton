@@ -131,15 +131,21 @@ export function explicitChecks(values = []) {
   });
 }
 
-/** The project whose workspace holds `dir`, else `dir` registered as a new project. */
-export function workspaceProject(registry, dir, stdout) {
+/** The project whose workspace holds `dir` (the innermost one), else null; `ws` is the folder's real path. */
+export function findWorkspaceProject(registry, dir) {
   const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
   let ws;
   try { ws = fs.realpathSync(dir); } catch { throw new PipelineUsageError(`Workspace not found: ${clean(dir)}`); }
   if (!fs.statSync(ws).isDirectory()) throw new PipelineUsageError(`Workspace is not a folder: ${clean(ws)}`);
   const holds = (root) => { const rel = path.relative(root, ws); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
   const known = registry.listProjects().map((p) => ({ p, root: real(p.workspace) })).filter(({ root }) => holds(root)).sort((a, b) => b.root.length - a.root.length)[0];
-  if (known) return known.p;
+  return { project: known?.p ?? null, ws };
+}
+
+/** The project whose workspace holds `dir`, else `dir` registered as a new project. */
+export function workspaceProject(registry, dir, stdout) {
+  const { project: known, ws } = findWorkspaceProject(registry, dir);
+  if (known) return known;
   try {
     const project = registry.addProject({ name: path.basename(ws) || 'project', workspace: ws });
     stdout.write(`Registered ${clean(ws)} as project ${project.id}\n`);
@@ -152,6 +158,8 @@ export function workspaceProject(registry, dir, stdout) {
 
 /** `scranton pipeline "<task>"`: one Pipeline run in a Registry project, with terminal approvals. */
 export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, cwd = process.cwd(), supervisorFactory = createPipelineSupervisor, auth, pollMs = 400 }) {
+  // Set by the interactive session (session.js), which already shows the project and chat and continues them itself.
+  const inSession = env.SCRANTON_SESSION === '1';
   if (!task.trim()) throw new PipelineUsageError('pipeline needs a task, e.g. scranton pipeline "Fix the failing test" [--workspace DIR]');
   if (!config.dataDir) throw new PipelineUsageError('pipeline runs in a Registry project: --data DIR --project ID, or --workspace DIR');
   if (values.hive) throw new PipelineUsageError('Pipeline runs use the project workspace; --hive is not valid here');
@@ -195,7 +203,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       try { ({ checks = [], setup = [] } = await supervisor.detect(project, {})); }
       catch (err) { stderr.write(`Check detection unavailable (${clean(err.message)}); running without checks.\n`); }
     }
-    stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
+    if (!inSession) stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
     stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}${m.thinking ? ` (${m.thinking})` : ''}`).join(', ')}\n`);
     stdout.write(`Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`);
     if (sandbox === 'host') stdout.write('Sandbox: none. Checks run directly on this machine (--trusted-host).\n');
@@ -209,7 +217,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       return 1;
     }
     runId = result.runId;
-    stdout.write(`Project: ${project.id}; chat: ${chat.id}; run: ${runId}\n`);
+    if (!inSession) stdout.write(`Project: ${project.id}; chat: ${chat.id}; run: ${runId}\n`);
     if (result.dreamingWarning) stderr.write(`${clean(result.dreamingWarning)}\n`);
 
     let after = 0, view, lastDecided = null;
@@ -261,7 +269,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     if (body.delivery === 'patch' && status.artifacts?.diff) stdout.write(`Patch: ${quotePathArgument(status.artifacts.diff)}\n`);
     stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
     if (usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
-    stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
+    if (!inSession) stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
     const code = status.status === 'succeeded' ? 0 : 1;
     // close() aborts learner cycles, so wait for the one this run started; learning never changes the exit code.
     // SIGTERM and SIGHUP stop the learner like Ctrl-C; the learner's parent guard covers a hard kill.

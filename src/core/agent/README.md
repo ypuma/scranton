@@ -51,6 +51,15 @@ agent_state at its last phase; terminal workflow status is authoritative. `kill(
 reports `interrupted`; `abort()` reports `aborted`. Compaction failures are warnings, not
 failed answers; history is retained and overflow trimming still retries.
 
+The result also reports `contextTokens` (tokens of the last model request, the number the
+compaction check uses), `contextWindow` and `turns`. To continue an earlier conversation, pass
+`messages`: that invocation's `readAgentHistory` plus one new user message, with the same
+`sessionId`. Lead mode (`src/core/lead.js`) does this for delegated agents, and passes
+`onOrchestrate(name, args)`, which executes the orchestration tools (`plan_set`, `delegate`,
+`milestone_finish`, `ask_human`, `team_status`) on the host. That callback must not run its
+work in the calling step's async context: a child workflow started there counts as nested and
+is refused. `createCommandQueue` in `lead.js` shows the hand-off.
+
 ## Workflow identity and hive scope
 
 `agentHiveScopePrefix(hiveDir)` is the shared server/runner helper. It returns

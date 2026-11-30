@@ -813,7 +813,8 @@ function eventSegments(e, st, ctx) {
       return [['run started', 'bold'], ['  ' + sanitize(e.request), null]];
     case 'plan_ready': {
       const list = Array.isArray(e.milestones) ? e.milestones.filter((m) => m && typeof m === 'object') : [];
-      return [['plan ready', 'bold'], [`  ${list.length} milestone${list.length === 1 ? '' : 's'}: `, null],
+      // lead mode: later plans carry revision 1, 2, ...
+      return [[e.revision >= 1 ? 'plan revised' : 'plan ready', 'bold'], [`  ${list.length} milestone${list.length === 1 ? '' : 's'}: `, null],
         [list.map((m) => sanitize(m.title) || sanitize(m.id)).join(', '), MUTED]];
     }
     case 'milestone_started':

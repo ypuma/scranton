@@ -67,3 +67,26 @@ test('summaries and context are bounded and trimming keeps newest complete lines
   assert.equal(formatThreadContext([], {}), '');
   assert.ok(formatThreadContext(runs).indexOf('Run old') < formatThreadContext(runs).indexOf('Run new'));
 });
+
+test('a lead-mode run reads like a classic one: the last plan revision, kept outcomes and the report', (t) => {
+  const root = fixture(t);
+  const runId = 'lead';
+  const lines = [
+    { runId, type: 'run_started', ts: '2026-11-30T09:00:00Z', request: 'Build a todo CLI', execution: { lead: true } },
+    { runId, type: 'plan_ready', milestones: [{ id: 'm1', title: 'Storage' }, { id: 'm2', title: 'CLI' }, { id: 'm3', title: 'Docs' }] },
+    { runId, type: 'agent_tool', agent: 'michael', tool: 'delegate', detail: 'dwight-m1' },
+    { runId, type: 'milestone_started', milestoneId: 'm1', index: 0, total: 3, title: 'Storage' },
+    { runId, type: 'milestone_finished', milestoneId: 'm1', status: 'passed' },
+    { runId, type: 'plan_ready', revision: 1, milestones: [{ id: 'm1', title: 'Storage' }, { id: 'm2', title: 'CLI (revised)' }] },
+    { runId, type: 'milestone_started', milestoneId: 'm2', index: 1, total: 2, title: 'CLI (revised)' },
+    { runId, type: 'milestone_finished', milestoneId: 'm2', status: 'skipped', reason: 'Not needed' },
+    { runId, type: 'run_reply', from: 'michael', kind: 'report', text: 'Storage done; the CLI was skipped.' },
+    { runId, type: 'run_finished', ts: '2026-11-30T09:05:00Z', status: 'partial', summary: '1 of 2 milestones passed' }
+  ];
+  // an archived run keeps no plan.json and here no state.json: the journal alone must say it
+  write(root, `runs/${runId}/events.jsonl`, lines.map(JSON.stringify).join('\n') + '\n');
+  const [run] = listRuns(root);
+  assert.equal(run.summary, 'Outcome: partial — 1 of 2 milestones passed\n- Storage: passed\n- CLI (revised): skipped');
+  assert.deepEqual(run.reply, { kind: 'report', text: 'Storage done; the CLI was skipped.' });
+  assert.match(formatThreadContext([run]), /Reply \(report\): Storage done; the CLI was skipped\./);
+});

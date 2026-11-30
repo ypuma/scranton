@@ -88,6 +88,15 @@ export function reduce(state, event) {
       s.outsideWrites.push({ instanceId: event.instanceId, path: event.path });
       break;
     case 'plan_ready':
+      if (event.revision >= 1) {
+        // A lead-mode revision never changes started or finished milestones; keep their progress.
+        const previous = new Map(s.milestones.map((m) => [m.id, m]));
+        s.milestones = event.milestones.map((m) => previous.has(m.id)
+          ? { ...previous.get(m.id), title: m.title, dependsOn: m.dependsOn ?? [] }
+          : { id: m.id, title: m.title, dependsOn: m.dependsOn ?? [], status: 'pending', cycle: 0, failedCycles: 0 });
+        if (s.status === 'planning') s.status = 'running';
+        break;
+      }
       s.milestones = event.milestones.map((m) => ({ id: m.id, title: m.title, dependsOn: m.dependsOn ?? [], status: 'pending', cycle: 0, failedCycles: 0 }));
       s.status = 'running';
       break;

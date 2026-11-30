@@ -409,7 +409,7 @@ function intIn(raw, min, max) {
   return n >= min && n <= max ? { value: n } : { bad: true };
 }
 
-// form: { request, workspace, maxCycles, maxStalledCycles, milestoneTokenBudget, noPlan, demo, scenario, delayMs, maxParallel,
+// form: { request, workspace, maxCycles, maxStalledCycles, milestoneTokenBudget, noPlan, lead, demo, scenario, delayMs, maxParallel,
 //         sandbox: 'scranton' | 'docker' | 'host', trustedHost, sandboxImage, sandboxNetwork: 'allow' | 'none',
 //         approveShell, approveFiles, approvalTimeout, permissions: 'ask' | 'auto' | 'bypass' } as read from the inputs,
 //         models: { role: { provider, model } } already checked against the catalog (accounts.js buildModels),
@@ -440,7 +440,10 @@ export function buildRunRequest(form, control = DISABLED) {
   const budget = intIn(form.milestoneTokenBudget, 0, TOKEN_BUDGET_MAX);
   if (budget.bad) return { error: `The token budget must be a whole number from 0 (off) to ${TOKEN_BUDGET_MAX}.`, field: 'milestoneTokenBudget' };
   if (!budget.empty) body.milestoneTokenBudget = budget.value;
+  // lead mode is the Planner leading the whole run: there is no run without a plan to lead
+  if (form.noPlan && form.lead) return { error: 'Orchestrator leads the run needs the Planner: turn off Skip planning or this option.', field: 'lead' };
   if (form.noPlan) body.noPlan = true;
+  if (form.lead) body.lead = true;
 
   const parallel = intIn(form.maxParallel, 1, PARALLEL_MAX);
   if (parallel.bad) return { error: `Parallel milestones must be a whole number from 1 to ${PARALLEL_MAX}.`, field: 'maxParallel' };
@@ -699,7 +702,7 @@ const ERROR_FIELDS = {
   request: 'request', workspace: 'workspace', maxcycles: 'maxCycles', maxstalledcycles: 'maxStalledCycles',
   milestonetokenbudget: 'milestoneTokenBudget', scenario: 'scenario', delayms: 'delayMs',
   maxparallel: 'maxParallel', trustedhost: 'trustedHost', sandboximage: 'sandboxImage', sandboxnetwork: 'sandboxNetwork', sandbox: 'sandbox',
-  models: 'models', workflow: 'workflow', gates: 'workflow', approvals: 'approvals', permissions: 'permissions',
+  models: 'models', workflow: 'workflow', gates: 'workflow', approvals: 'approvals', permissions: 'permissions', lead: 'lead',
 };
 
 // "... requires an explicit provider and model for dwight, angela; ..." -> ['dwight', 'angela'].
@@ -717,7 +720,7 @@ export function errorField(message, roles = MODEL_ROLES) {
   if (role && roles.includes(role[1].toLowerCase())) return `models.${role[1].toLowerCase()}`;
   // "approvals.timeoutSeconds ..." is about the wait, not the boxes
   if (/\btimeoutseconds\b/i.test(text)) return 'approvalTimeout';
-  const m = /\b(request|workspace|maxcycles|maxstalledcycles|milestonetokenbudget|scenario|delayms|maxparallel|trustedhost|sandboximage|sandboxnetwork|sandbox|models|workflow|gates|approvals|permissions)\b/i.exec(text);
+  const m = /\b(request|workspace|maxcycles|maxstalledcycles|milestonetokenbudget|scenario|delayms|maxparallel|trustedhost|sandboximage|sandboxnetwork|sandbox|models|workflow|gates|approvals|permissions|lead)\b/i.exec(text);
   return m ? ERROR_FIELDS[m[1].toLowerCase()] : null;
 }
 

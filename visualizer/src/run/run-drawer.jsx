@@ -164,6 +164,8 @@ function Advanced({ s, form }) {
         <TextInput id="f-cycles" label="Cycle limit (safety)" value={f.cycles} placeholder="12" onChange={(v) => form.set('cycles', v)} inputMode="numeric"
           description="Failed cycles after which a milestone asks you even while it makes progress (1-50)." status={bad(inv.has('maxCycles'))} />
         <CheckboxInput id="f-noplan" label="Skip planning" description="one milestone for the whole request" value={f.noPlan} onChange={(on) => form.set('noPlan', on)} />
+        <CheckboxInput id="f-lead" label="Orchestrator leads the run" value={f.lead} onChange={(on) => form.set('lead', on)} status={bad(inv.has('lead'))}
+          description="The Planner stays in charge for the whole run: it plans, delegates, reads every report and decides the next step. Uses more Planner tokens." />
         {s.demoOffered ? (
           <>
             <CheckboxInput id="f-demo" label="Demo (scripted model)" description="scripted agents, no model or API key" value={f.demo} onChange={(on) => form.set('demo', on)} />

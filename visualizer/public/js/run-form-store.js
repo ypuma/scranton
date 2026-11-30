@@ -21,7 +21,7 @@ const DEMO_NOTE = 'A demo runs a scripted model on this computer. It is simulate
 export const FIELD_IDS = {
   request: 'f-request', workspace: 'f-workspace', maxCycles: 'f-cycles', maxStalledCycles: 'f-stalled', milestoneTokenBudget: 'f-budget',
   scenario: 'f-scenario', delayMs: 'f-delay', maxParallel: 'f-parallel', sandbox: 'f-sandbox-scranton', trustedHost: 'f-trusted', sandboxImage: 'f-image',
-  sandboxNetwork: 'f-network', approvals: 'f-approve-shell', approvalTimeout: 'f-approve-timeout', permissions: 'f-permissions-ask',
+  sandboxNetwork: 'f-network', approvals: 'f-approve-shell', approvalTimeout: 'f-approve-timeout', permissions: 'f-permissions-ask', lead: 'f-lead',
 };
 
 // getControl(): the control document of the chat; models: the model picker store (model-picker-store.js)
@@ -31,7 +31,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
   let shown = false;
   let control = getControl();
   let f = {
-    request: '', workspace: '', cycles: '', stalled: '', budget: '', noPlan: false, demo: false, scenario: '', delay: '250',
+    request: '', workspace: '', cycles: '', stalled: '', budget: '', noPlan: false, lead: false, demo: false, scenario: '', delay: '250',
     parallel: '', sandbox: 'scranton', trusted: false, image: '', network: false, approveShell: false, approveFiles: false,
     approvalTimeout: '600', permissions: 'ask',
   };
@@ -130,7 +130,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
     const ask = [f.approveShell && 'commands', f.approveFiles && 'file changes'].filter(Boolean).join(' and ');
     return [
       gatesText, SANDBOX_TEXT[f.sandbox], f.sandbox !== 'host' && f.network && 'no network', PERMISSIONS_TEXT[f.permissions], ask && `asks before ${ask}`,
-      n > 1 ? `up to ${n} milestones at once` : 'one milestone at a time', f.noPlan && 'no planning',
+      n > 1 ? `up to ${n} milestones at once` : 'one milestone at a time', f.noPlan && 'no planning', f.lead && 'orchestrator leads',
     ].filter(Boolean).join(' · ');
   }
 
@@ -238,7 +238,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
 
   // the field a message is about, as the drawer knows it
   const FOCUS = FIELD_IDS;
-  const ADVANCED = new Set(['maxCycles', 'maxStalledCycles', 'milestoneTokenBudget', 'scenario', 'delayMs']);
+  const ADVANCED = new Set(['maxCycles', 'maxStalledCycles', 'milestoneTokenBudget', 'scenario', 'delayMs', 'lead']);
   const DISABLED = (field) => (field === 'scenario' || field === 'delayMs' ? !f.demo : field === 'sandboxImage' ? f.demo || f.sandbox !== 'docker' : field === 'sandboxNetwork' ? f.demo || f.sandbox === 'host' : false);
 
   syncGateRows();
@@ -292,7 +292,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
     // The execution choices as the drawer holds them; a follow-up starts with the same ones.
     executionForm: () => ({
       maxCycles: f.cycles, maxStalledCycles: f.stalled, milestoneTokenBudget: f.budget,
-      noPlan: f.noPlan, maxParallel: f.parallel,
+      noPlan: f.noPlan, lead: f.lead, maxParallel: f.parallel,
       sandbox: f.sandbox, trustedHost: f.trusted,
       sandboxImage: f.image, sandboxNetwork: f.network ? 'none' : 'allow', workflow: workflowChoice(),
       approveShell: f.approveShell, approveFiles: f.approveFiles, approvalTimeout: f.approvalTimeout,
@@ -347,6 +347,10 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
       if (name === 'permissions') permissionsTouched = true;
       if (name === 'network') networkTouched = true;
       f = { ...f, [name]: value };
+      // a lead needs a plan: ticking one of the two clears the other
+      if (value === true && name === 'lead') f = { ...f, noPlan: false };
+      if (value === true && name === 'noPlan') f = { ...f, lead: false };
+      if (name === 'noPlan') invalid.delete('lead');
       invalid.delete({ cycles: 'maxCycles', stalled: 'maxStalledCycles', budget: 'milestoneTokenBudget', delay: 'delayMs', parallel: 'maxParallel', image: 'sandboxImage', approvalTimeout: 'approvalTimeout' }[name] ?? name);
       if (name === 'trusted') invalid.delete('trustedHost');
       changed();

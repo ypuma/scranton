@@ -10,7 +10,7 @@ import { ROLE_NAMES, roleInSentence } from '../workflow.js';
 export function scriptedSettings(value, env = process.env) {
   if (value === undefined && (env.SCRANTON_FAKE_MODE !== '1' || !env.SCRANTON_FAKE_SCENARIO)) return null;
   const settings = {};
-  for (const [key, suffix] of Object.entries({ scenario: 'SCENARIO', delayMs: 'DELAY_MS', log: 'LOG', fail: 'FAIL', failRole: 'FAIL_ROLE', plan: 'PLAN', keyword: 'KEYWORD', keywordRole: 'KEYWORD_ROLE', missingKeywordRole: 'MISSING_KEYWORD_ROLE', longText: 'LONG_TEXT', reportFail: 'REPORT_FAIL', expectPrompt: 'EXPECT_PROMPT', deterministic: 'DETERMINISTIC' })) {
+  for (const [key, suffix] of Object.entries({ scenario: 'SCENARIO', delayMs: 'DELAY_MS', log: 'LOG', fail: 'FAIL', failRole: 'FAIL_ROLE', plan: 'PLAN', keyword: 'KEYWORD', keywordRole: 'KEYWORD_ROLE', missingKeywordRole: 'MISSING_KEYWORD_ROLE', longText: 'LONG_TEXT', reportFail: 'REPORT_FAIL', expectPrompt: 'EXPECT_PROMPT', deterministic: 'DETERMINISTIC', leadPlan: 'LEAD_PLAN', leadEndAfter: 'LEAD_END_AFTER', leadAsk: 'LEAD_ASK', leadFinishEarly: 'LEAD_FINISH_EARLY', leadRevise: 'LEAD_REVISE', leadSession: 'LEAD_SESSION' })) {
     if (env[`SCRANTON_FAKE_${suffix}`] !== undefined) settings[key] = env[`SCRANTON_FAKE_${suffix}`];
   }
   return { scenario: 'happy', ...settings, ...(typeof value === 'string' ? { scenario: value } : value) };
@@ -85,7 +85,7 @@ test('format renders a checkbox per item', () => {
 
 const README_MD = (rev) => `# Todo CLI\n\n${rev}\n\n    node cli.js add "buy milk"\n    node cli.js list\n    node cli.js done 1\n\nRun the tests with \`node --test\`.\n`;
 
-const PLAN = (request) => ({
+const PLAN = (request, layout) => ({
   milestones: [
     {
       id: 'm1',
@@ -105,8 +105,121 @@ const PLAN = (request) => ({
       description: 'Add node:test tests for todo.js and a README with usage.',
       acceptanceCriteria: ['`node --test` passes', 'README documents add, list and done']
     }
-  ]
+  ].map((m, i) => layout === 'parallel' ? { ...m, dependsOn: i < 2 ? [] : ['m1', 'm2'] } : m)
 });
+
+const textOf = (content) => typeof content === 'string' ? content : (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('');
+const CLOSED = new Set(['passed', 'skipped', 'failed']);
+
+// Rebuilds what the lead knows from its own tool results, so a continued session picks up where it stopped.
+function leadView(messages) {
+  const view = { plan: null, ms: new Map(), revision: 0, rejectedRevisions: 0, asked: 0, listed: false, calls: 0 };
+  const entry = (id) => {
+    if (!view.ms.has(id)) view.ms.set(id, { status: 'pending', deliveries: 0, delivered: false, gates: new Set(), fix: null, blocked: null, feedback: null, skip: false, attempts: 0, refusals: 0 });
+    return view.ms.get(id);
+  };
+  const calls = new Map();
+  for (const message of messages) {
+    if (message.role === 'assistant') for (const block of message.content ?? []) if (block.type === 'toolCall') { calls.set(block.id, block); view.calls++; }
+    if (message.role !== 'toolResult') continue;
+    const call = calls.get(message.toolCallId);
+    if (!call) continue;
+    let data = null;
+    try { data = JSON.parse(textOf(message.content)); } catch { /* plain-text results carry no state */ }
+    if (call.name === 'ls') view.listed = true;
+    if (call.name === 'plan_set') {
+      if (message.isError) { view.rejectedRevisions++; continue; }
+      view.plan = data.milestones; view.revision = data.revision;
+      for (const m of view.plan) entry(m.id);
+      for (const id of [...view.ms.keys()]) if (!view.plan.some((m) => m.id === id)) view.ms.delete(id);
+    } else if (call.name === 'delegate' && !message.isError) {
+      for (const r of data.results) {
+        if (!r.milestone) continue;
+        const e = entry(r.milestone);
+        if (r.agent === 'dwight') {
+          e.attempts++; e.feedback = null;
+          if (r.skipped) e.status = 'skipped';
+          else if (r.keyword === 'TASK_COMPLETE') Object.assign(e, { status: 'active', delivered: true, deliveries: e.deliveries + 1, gates: new Set(), fix: null, blocked: null });
+          else if (r.keyword === 'BLOCKED' || r.error) Object.assign(e, { status: 'active', blocked: r.error ?? r.report });
+          else Object.assign(e, { status: 'active', fix: r.report });
+        } else if (r.ok) e.gates.add(r.agent);
+        else if (r.keyword === 'BLOCKED' || r.error) e.blocked = r.error ?? r.report;
+        else { e.gates.delete(r.agent); e.fix = r.report; }
+      }
+    } else if (call.name === 'milestone_finish') {
+      const e = entry(call.arguments.milestone);
+      if (message.isError) e.refusals++;
+      else e.status = data.status;
+    } else if (call.name === 'ask_human' && !message.isError) {
+      view.asked++;
+      const e = call.arguments.milestone ? entry(call.arguments.milestone) : null;
+      if (e?.blocked) Object.assign(e, { blocked: null, feedback: data.decision === 'feedback' ? data.feedback : 'Try again.', skip: data.decision === 'skip' });
+    }
+  }
+  return view;
+}
+
+/** The next step of the scripted lead-mode orchestrator, chosen from its latest tool results. */
+function leadTurn(messages, settings, request) {
+  const view = leadView(messages);
+  const id = `lead-${messages.length}`;
+  const call = (name, args) => ({ text: `Using ${name}.`, toolCalls: [{ id, name, arguments: args }] });
+  const first = textOf(messages.find((m) => m.role === 'user')?.content);
+  const block = (name) => {
+    const at = first.indexOf(`\n## ${name}\n`);
+    if (at < 0) return '';
+    const rest = first.slice(at + name.length + 5);
+    const end = rest.indexOf('\n## ');
+    return (end < 0 ? rest : rest.slice(0, end)).trim();
+  };
+  const team = block('Team');
+  request = block('Request') || request;
+  const gates = [...team.matchAll(/^- `([^`]+)` .*\(gate/gm)].map((m) => m[1]);
+  if (!view.plan) {
+    if (settings.scenario === 'question') return { text: `The Team orchestrator asks ${roleInSentence('michael')} to plan the request, ${roleInSentence('dwight')} to implement each milestone, and ${roleInSentence('angela')} to verify it. Failed checks return to ${roleInSentence('dwight')}; repeated failures pause for a human.\n[ANSWER_READY]` };
+    if (!view.listed) return call('ls', { path: '.' });
+    return call('plan_set', { milestones: PLAN(request, settings.leadPlan).milestones });
+  }
+  const status = (mid) => view.ms.get(mid)?.status;
+  const plan = view.plan;
+  const done = plan.filter((m) => status(m.id) === 'passed').length;
+  const report = { text: `Completed the run: ${done} of ${plan.length} milestones passed. Every passed milestone was verified by its gates.\n[REPORT_READY]` };
+  if (settings.leadRevise && status('m1') === 'passed' && view.revision === 0) {
+    const kept = plan.map((m) => ({ title: m.title, description: m.description, acceptanceCriteria: m.acceptanceCriteria, dependsOn: m.dependsOn }));
+    if (!view.rejectedRevisions) return call('plan_set', { milestones: [{ ...kept[0], title: `${kept[0].title} (renamed)` }, ...kept.slice(1)] });
+    return call('plan_set', { milestones: [kept[0], { ...kept[1], title: `${kept[1].title} (revised)` }] });
+  }
+  if ((settings.leadAsk === true || settings.leadAsk === '1') && !view.asked) return call('ask_human', { question: 'Should the CLI also support a "remove" command?' });
+  const open = plan.filter((m) => !CLOSED.has(status(m.id)));
+  if (!open.length) return report;
+  if (settings.leadEndAfter !== undefined && done >= Number(settings.leadEndAfter)) return report;
+  for (const m of open) {
+    const e = view.ms.get(m.id);
+    if (e.skip) return call('milestone_finish', { milestone: m.id, status: 'skipped', reason: 'The human skipped it' });
+    const failed = (m.dependsOn ?? []).find((d) => CLOSED.has(status(d)) && status(d) !== 'passed');
+    if (failed) return call('milestone_finish', { milestone: m.id, status: 'skipped', reason: `Prerequisite ${failed} did not pass` });
+  }
+  const passedAll = (e) => gates.every((g) => e.gates.has(g));
+  const early = (settings.leadFinishEarly === true || settings.leadFinishEarly === '1') ? view.ms.get(plan[0].id) : null;
+  if (early && !CLOSED.has(early.status) && early.delivered && !early.fix) {
+    if (early.deliveries === 1 && !passedAll(early) && early.refusals === 0) return call('milestone_finish', { milestone: plan[0].id, status: 'passed' });
+    if (early.deliveries === 1 && passedAll(early)) return call('delegate', { tasks: [{ agent: 'dwight', milestone: plan[0].id, message: 'Add a one-line comment at the top of the file, then deliver again.' }] });
+    if (early.deliveries === 2 && !passedAll(early) && early.refusals === 1) return call('milestone_finish', { milestone: plan[0].id, status: 'passed' });
+  }
+  const finish = open.find((m) => { const e = view.ms.get(m.id); return e.delivered && !e.fix && passedAll(e); });
+  if (finish) return call('milestone_finish', { milestone: finish.id, status: 'passed' });
+  const blocked = open.find((m) => view.ms.get(m.id).blocked);
+  if (blocked) return call('ask_human', { question: `${blocked.id} is blocked: ${String(view.ms.get(blocked.id).blocked).split('\n')[0]}`, milestone: blocked.id });
+  const check = open.filter((m) => { const e = view.ms.get(m.id); return e.delivered && !e.fix && !passedAll(e); });
+  if (check.length) return call('delegate', { tasks: check.flatMap((m) => gates.map((agent) => ({ agent, milestone: m.id, message: `Check ${m.id} against its acceptance criteria.` }))) });
+  const ready = open.filter((m) => { const e = view.ms.get(m.id); return (!e.delivered || e.fix || e.feedback) && (m.dependsOn ?? []).every((d) => status(d) === 'passed'); });
+  if (ready.length) return call('delegate', { tasks: ready.map((m) => {
+    const e = view.ms.get(m.id);
+    const message = e.feedback ? `## Human feedback\n\n${e.feedback}` : e.fix ? `The gates failed on your last delivery. Fix this, then deliver again:\n\n${String(e.fix).slice(0, 1500)}` : `Implement ${m.title}. Keep the change small and run the tests.`;
+    return { agent: 'dwight', milestone: m.id, message, ...(e.attempts ? { session: settings.leadSession === 'fresh' ? 'fresh' : 'continue' } : {}) };
+  }) });
+  return report;
+}
 
 
 export async function createAgentScript(value, options) {
@@ -121,7 +234,7 @@ export async function createAgentScript(value, options) {
   const delayMs = Number(settings[`${role}DelayMs`] ?? options.env[`SCRANTON_FAKE_${role.toUpperCase()}_DELAY_MS`] ?? settings.delayMs ?? 0);
   if (!Number.isFinite(delayMs) || delayMs < 0) throw new Error('Invalid scripted delay');
   if (settings.log) await fs.appendFile(settings.log, JSON.stringify({ role, cwd: options.cwd, milestone, cycle, kind, scenario,
-    instanceId: options.instanceId, runId: options.runId, agentConfig: options.agentConfig,
+    instanceId: options.instanceId, runId: options.runId, agentConfig: options.agentConfig, sessionId: options.sessionId, invocationKey: options.invocationKey,
     message: options.message, messages: options.messages, systemPrompt: options.systemPrompt, systemPromptFile: options.systemPromptFile,
     scranton: Object.fromEntries(Object.entries(options.env).filter(([key]) => /^SCRANTON_(?:AGENT|RUN_ID|MILESTONE|CYCLE|CONVERSATION|ROLE_KIND|PASS_KEYWORD|FAIL_KEYWORD|INSTANCE_ID)$/.test(key))) }) + '\n');
   const conversation = options.env.SCRANTON_CONVERSATION === '1';
@@ -131,7 +244,9 @@ export async function createAgentScript(value, options) {
   let call = 0;
   const tool = (name, args) => turns.push({ text: `Using ${name}.`, toolCalls: [{ id: `scenario-${++call}`, name, arguments: args }] });
   let answer;
-  if (role === 'michael') {
+  const lead = role === 'michael' && options.agentConfig?.tools?.includes('delegate');
+  if (lead) answer = null;
+  else if (role === 'michael') {
     if (kind === 'progress') answer = settings.progressAnswer ?? (scenario === 'breaker' || scenario === 'security_issues' ? '[STALLED]\nThe underlying problem keeps returning.' : '[PROGRESS]\nThe failure has narrowed.');
     else if (conversation && kind === 'report_request') answer = settings.reportFail === 'missing' ? 'Report without a keyword.' : 'Completed the requested work. The milestone checks passed.\n[REPORT_READY]';
     else if (conversation && scenario === 'question') answer = `The Team orchestrator asks ${roleInSentence('michael')} to plan the request, ${roleInSentence('dwight')} to implement each milestone, and ${roleInSentence('angela')} to verify it. Failed checks return to ${roleInSentence('dwight')}; repeated failures pause for a human.\n[ANSWER_READY]`;
@@ -160,7 +275,7 @@ export async function createAgentScript(value, options) {
     answer = 'Inspected the requested outside path.\n[TASK_COMPLETE]';
   } else {
     tool('ls', { path: '.' });
-    if (scenario === 'blocked' && milestone === 'm2' && kind !== 'feedback') answer = 'I need a human decision before I write the CLI.\n[BLOCKED]';
+    if (scenario === 'blocked' && milestone === 'm2' && kind !== 'feedback' && !/^## Human feedback/m.test(inbox.body)) answer = 'I need a human decision before I write the CLI.\n[BLOCKED]';
     else {
       const rev = `revision for cycle ${cycle} (${kind || 'task'})`;
       const files = milestone === 'm1' ? [['todo.js', TODO_JS(rev)]] : milestone === 'm2' ? [['cli.js', CLI_JS(rev)]] : milestone === 'm3' ? [['test/todo.test.js', TEST_JS(rev)], ['README.md', README_MD(rev)]] : [[`${milestone || 'work'}.md`, `# ${milestone || 'work'}\n\n${rev}\n`]];
@@ -169,12 +284,26 @@ export async function createAgentScript(value, options) {
       answer = `Implemented ${milestone || 'the task'} (cycle ${cycle}).\nFiles: ${files.map(([file]) => file).join(', ')}\n${kind === 'feedback' ? 'Applied the human feedback: ' + section('Human feedback').split('\n')[0] : kind === 'bug_report' ? `Fixed the failures from ${roleInSentence('angela')}'s report.` : ''}\nTest command: node --test\n[TASK_COMPLETE]`;
     }
   }
-  if (settings.keyword && settings.keywordRole === role) answer = answer.replace(/\[[A-Z_]+\](?=\s*$)/, `[${settings.keyword}]`);
-  if (settings.missingKeywordRole === role) answer = answer.replace(/\[[A-Z_]+\](?=\s*$)/, '');
-  if (conversation && (settings.longText === true || settings.longText === '1')) answer = 'x'.repeat(17000) + '\n' + answer;
-  turns.push({ text: answer });
-  for (const turn of turns) Object.assign(turn, { delayMs, thinking: 'Checking the request and choosing the next safe step.', usage: { input: 800, output: 120 }, chunkSize: 60 });
-  const provider = createScriptedProvider(turns);
+  const decorate = (turn) => Object.assign(turn, { delayMs, thinking: 'Checking the request and choosing the next safe step.', usage: { input: 800, output: 120 }, chunkSize: 60 });
+  let provider;
+  if (lead) {
+    // Reactive: each request picks the next step from the latest tool results, not from a fixed list.
+    const request = section('Request') || 'the request';
+    const calls = [];
+    provider = { calls, stream: (model, context, requestOptions) => {
+      const one = createScriptedProvider([decorate(leadTurn(context.messages, settings, request))]);
+      const stream = one.stream(model, context, requestOptions);
+      calls.push(...one.calls);
+      return stream;
+    } };
+  } else {
+    if (settings.keyword && settings.keywordRole === role) answer = answer.replace(/\[[A-Z_]+\](?=\s*$)/, `[${settings.keyword}]`);
+    if (settings.missingKeywordRole === role) answer = answer.replace(/\[[A-Z_]+\](?=\s*$)/, '');
+    if (conversation && (settings.longText === true || settings.longText === '1')) answer = 'x'.repeat(17000) + '\n' + answer;
+    turns.push({ text: answer });
+    for (const turn of turns) decorate(turn);
+    provider = createScriptedProvider(turns);
+  }
   const llm = { calls: provider.calls, stream(model, context, requestOptions) {
     const stream = provider.stream(model, context, requestOptions);
     if (!failure || failure === 'missing') return stream;

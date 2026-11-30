@@ -37,3 +37,16 @@ test('mail lines can be hidden and progress checks read as one line with role na
   assert.match(text, /check {3}m2 cycle 1: progress - Narrowed\. \(Planner; stalled 0\/2; 9,200\/500,000 tokens\)\n$/);
   assert.doesNotMatch(text, /michael/);
 });
+
+test('lead mode: a plan revision prints "Plan revised", orchestration tools without detail print no trailing space, finishes say why', () => {
+  const ts = '2025-07-01T20:55:04.000Z';
+  const milestones = [{ id: 'm1', title: 'Storage' }, { id: 'm2', title: 'CLI (revised)' }];
+  const first = logLine({ type: 'plan_ready', ts, milestones });
+  const revised = logLine({ type: 'plan_ready', ts, revision: 1, milestones });
+  assert.match(first, / Plan: 2 milestones\n/);
+  assert.match(revised, / Plan revised: 2 milestones\n.*  m1  Storage\n.*  m2  CLI \(revised\)\n$/);
+  assert.match(logLine({ type: 'agent_tool', ts, agent: 'michael', tool: 'plan_set', detail: '' }), / plan_set\n$/);
+  assert.match(logLine({ type: 'agent_tool', ts, agent: 'michael', tool: 'delegate', detail: 'dwight-m1' }), / delegate dwight-m1\n$/);
+  assert.match(logLine({ type: 'milestone_finished', ts, milestoneId: 'm3', status: 'skipped', reason: 'Prerequisite m2 did not pass' }), / m3 skipped - Prerequisite m2 did not pass\n$/);
+  assert.match(logLine({ type: 'milestone_finished', ts, milestoneId: 'm1', status: 'passed' }), / m1 passed\n$/);
+});

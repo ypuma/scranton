@@ -4,7 +4,7 @@ Scranton is an open-source multi-agent harness with its own tools, LLM clients a
 
 ## Module map
 
-- `bin/scranton.js`: CLI. `src/core/`: orchestrator, config, Hive and workflows.
+- `bin/scranton.js`: CLI. `src/core/`: orchestrator, config, Hive and workflows. `src/core/lead.js`: opt-in lead mode (`--lead`), where the Planner steers the run as one session through orchestration tools; gates, integration and the circuit breaker stay enforced there in code (`agents/michael/LEAD.md` is its prompt section; see "Lead mode" in `docs/EVENTS.md`).
 - `src/core/tools/`: deterministic tools, path containment, central truncation and JSON schemas. Path checks are not an OS sandbox.
 - `src/core/llm/`: own provider clients and offline model catalogue. `src/core/credentials/`: own OAuth/API-key store and one-time Pi-login import.
 - `src/core/durable/`: own `node:sqlite` engine at `<hive>/dbos.sqlite` by default; optional DBOS/Postgres only through `DBOS_SYSTEM_DATABASE_URL` or `DBOS_DATABASE_URL`. `DATABASE_URL` is deliberately ignored; SDK loading is lazy.
@@ -13,7 +13,8 @@ Scranton is an open-source multi-agent harness with its own tools, LLM clients a
 - `src/server/`: visualizer HTTP/SSE and control API. `src/dashboard/`: terminal dashboard. `visualizer/public/`: browser UI, served as is: a shell page and DOM-free stores in `visualizer/public/js/`, whose panels are React/Astryx islands in `visualizer/src/`, bundled by `npm run ui:build` into git-ignored `visualizer/public/app/` (read `visualizer/AGENTS.md` first). `src-tauri/`: Tauri v2 desktop shell.
 - `agents/<agent>/SKILL.md`: role prompts. `hive/`: runtime mailboxes, not test fixtures.
 - `engine/`: separate Python/LangGraph Pipeline engine (`scranton_pipeline`), with its own pinned dependencies and plan/delivery gates. See `docs/PIPELINE.md`, `engine/README.md` and `engine/docs/ARCHITECTURE.md` before changing it or its integration. `engine/src/scranton_pipeline/skills/` is the per-project skill library that learns from finished runs: trial arms pinned per run, promotion and retirement from recorded outcomes, journal and rollback; read `docs/SKILLS.md` before changing it, the after-run hook or the `skills` config, events and CLI.
-- `test/core/`, `test/server/`, `test/dashboard/`, `test/visualizer/`: Node tests.
+- `src/session/`: full-screen terminal front end of `scranton` with no arguments (editor, transcript, pure `renderFrame`, terminal loop); its core, without terminal code, is `src/core/session.js`. Commands run in process with virtual TTY streams and `SCRANTON_SESSION=1`; sign-in commands run as a child outside the alternate screen.
+- `test/core/`, `test/server/`, `test/dashboard/`, `test/session/`, `test/visualizer/`: Node tests.
 
 Read `docs/EVENTS.md` in full before changing event writers/readers, state.json, Hive interfaces, the server or dashboards. It is Contract v1, the canonical UI/orchestrator interface. `docs/CONTROL.md` describes control APIs and human decisions. Read the relevant sandbox README and `docs/ISOLATION.md` before making isolation claims: Windows Low cannot block network and uses PowerShell, never Git Bash/Medium fallback; only Scranton's own credential directory is hardened by integration. macOS Seatbelt and Linux bwrap have platform-specific limits. All sandbox modes fail closed.
 

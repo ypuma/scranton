@@ -10,8 +10,8 @@ import { Orchestrator } from '../../src/core/orchestrator.js';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 process.env.SCRANTON_FAKE_MODE = '1';
 
-export function tempDir(t, prefix = 'scranton-test-') {
-  const root = path.resolve('.scratch/switch-core/tmp'); fs.mkdirSync(root, { recursive: true });
+export function tempDir(t, prefix = 'scranton-test-', scratch = '.scratch/switch-core/tmp') {
+  const root = path.resolve(scratch); fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -46,10 +46,11 @@ export function scriptedConfig(dir, { maxFailedCycles = 3, maxStalledCycles = 2,
 const NO_TTY = { isTTY: false };
 
 /** Runs a full orchestration against the scripted runtime and returns results, events and invocation receipts. */
-export async function runFake(t, { scenario = 'happy', env = {}, request = 'Build a tiny todo CLI', config = {}, beforeRun, ...options } = {}) {
-  const dir = tempDir(t);
+export async function runFake(t, { scenario = 'happy', env = {}, request = 'Build a tiny todo CLI', config = {}, beforeRun, scratch, configure, ...options } = {}) {
+  const dir = tempDir(t, undefined, scratch);
   const logFile = path.join(dir, 'scripted-agent.log');
   const cfg = fakeConfig(dir, config);
+  configure?.(cfg);
   const orchestrator = new Orchestrator({
     config: cfg,
     stdin: NO_TTY,
@@ -82,6 +83,7 @@ const AGENT = oneOf('michael', 'dwight', 'oscar', 'hank', 'angela');
 const EVENT_FIELDS = {
   instance_started: { instanceId: str, agent: AGENT, sessionId: str, worktree: nullable(str), sandbox: str },
   milestone_integrated: { milestoneId: str },
+  gate_result: { milestoneId: str, cycle: num, stage: num, agent: str, instanceId: str, result: oneOf('passed', 'failed', 'blocked', 'error'), keyword: nullable(str) },
   chat_message: { id: str, from: str, to: str, text: str, delivery: oneOf('queued', 'delivered', 'rejected') },
   chat_delivery: { id: str, delivery: oneOf('queued', 'delivered', 'rejected') },
   chat_command_rejected: { delivery: oneOf('rejected'), reason: str },
