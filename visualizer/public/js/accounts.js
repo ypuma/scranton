@@ -4,6 +4,7 @@
 // it. The API never returns token or key values; a key typed here only ever travels in one request body.
 import { stripBidi, formatClock } from './format.js';
 import { AGENT_IDS, LEGACY_GATES, ROLE_ID_RE, own, theName } from './state.js';
+import { newestFirst } from './model-order.js';
 
 export const PROVIDER_LABEL = { anthropic: 'Claude (Pro/Max)', openai: 'ChatGPT', 'google-antigravity': 'Google Antigravity', google: 'Gemini' };
 export const ACCOUNT_STATUSES = ['signed_in', 'signed_out', 'expired', 'error'];
@@ -480,7 +481,8 @@ export function modelGroups(catalog) {
   return (catalog?.providers ?? []).filter((p) => p.models.length).map((p) => ({
     label: p.signedIn ? p.label : `${p.label} (signed out)`,
     disabled: !p.signedIn,
-    options: p.models.map((m) => ({
+    // the newest model first (model-order.js)
+    options: newestFirst(p.models).map((m) => ({
       value: modelKey(p.id, m.id),
       text: m.name,
       title: [`${p.id}/${m.id}`, m.contextWindow && `${Math.round(m.contextWindow / 1000)}k context`, m.reasoning && 'reasoning'].filter(Boolean).join(' · '),

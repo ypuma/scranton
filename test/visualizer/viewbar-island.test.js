@@ -67,3 +67,9 @@ test('the bar keeps its column and its phone tab bar, and a closed sidebar leave
   // no inline size on the buttons: it would win over the phone layout
   assert.doesNotMatch(readFileSync(new URL('../../visualizer/src/viewbar/viewbar.jsx', import.meta.url), 'utf8'), /style=\{/);
 });
+
+test('the view bar centres each icon over its label, whatever the label\'s width', () => {
+  const app = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
+  assert.match(app, /\.viewbar \.bar-btn svg \{ margin-inline: auto; \}/);
+  assert.match(app, /\.viewbar \.bar-label \{ display: block; text-align: center; \}/);
+});

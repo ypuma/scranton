@@ -141,7 +141,7 @@ test('what a run hands over can be copied: the reply, an agent\'s final message 
   assert.equal(copied.at(-1), report);
   assert.equal(last.dataset.state, 'copied');
   const css = read('styles.css');
-  assert.match(css, /\.chat-body:not\(\.md\), \.chat-body > :is\(p, ul, ol, h3, h4, h5\) \{ max-width: 72ch; \}/, 'prose keeps a readable line when the conversation has the whole width');
+  assert.doesNotMatch(css, /\.chat-body[^{]*\{[^}]*max-width/, 'a message uses the width of the conversation');
   assert.match(css, /\.md pre \{[^}]*padding: var\(--s3\) var\(--s4\);/);
 });
 
@@ -571,4 +571,10 @@ test('Pipeline pending question opens Details through one button without duplica
   const main = read('js/main.js');
   assert.match(main, /label: 'Review and decide',[\s\S]*?viewMode\.set\('dashboard', \{ remember: false \}\);\s*pipelineView\.review\(\)/);
   assert.doesNotMatch(main, /viewMode\.offer\(.*pipeline/);
+});
+
+test('every time in the transcript ends in the same column: a copy button stands in a slot of its own', () => {
+  const css = read('styles.css');
+  assert.match(css, /\.chatview-list :is\(\.chat-head, \.chat-entry\[data-kind="activity"\]\) \{ position: relative; padding-right: 2rem; \}/);
+  assert.match(css, /\.chat-head > \.copy-btn \{ position: absolute; right: 0; top: 50%; translate: 0 -50%; \}/);
 });

@@ -69,11 +69,14 @@ function Budget({ b, store }) {
           <VStack style={{ flex: '1 1 14rem' }}>
             <Selector id="context-budget-mode" label="Measured as" options={MODES} value={b.mode} isDisabled={b.disabled} onChange={(v) => v && store.setBudget('mode', v)} />
           </VStack>
-          <TextInput id="context-budget-value" label="Value" description={b.range} value={String(b.value ?? '')} onChange={(v) => store.setBudget('value', v)}
-            inputMode="numeric" autoComplete="off" isDisabled={b.disabled} status={b.invalid ? { type: 'error' } : undefined}
-            containerStyle={{ flex: '1 1 10rem' }} aria-describedby="context-budget-range context-budget-preview" />
+          {/* the range goes under the input: as the field's description it sits above it and pushes it below the selector */}
+          <VStack gap={1} style={{ flex: '1 1 10rem' }}>
+            <TextInput id="context-budget-value" label="Value" value={String(b.value ?? '')} onChange={(v) => store.setBudget('value', v)}
+              inputMode="numeric" autoComplete="off" isDisabled={b.disabled} status={b.invalid ? { type: 'error' } : undefined}
+              aria-describedby="context-budget-range context-budget-preview" />
+            <Text type="supporting" display="block" id="context-budget-range">{b.range}</Text>
+          </VStack>
         </HStack>
-        <span id="context-budget-range" hidden>{b.range}</span>
         {b.onlyLabel && (
           <CheckboxInput id="context-budget-only" label={b.onlyLabel} description="Other models keep the project rule." value={b.only} isDisabled={b.disabled}
             onChange={(v) => store.setBudget('only', v)} />

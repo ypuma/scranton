@@ -77,6 +77,9 @@
    phone the bar is a tab bar along the bottom edge, its buttons sharing the width (public/styles.css keeps the
    names for screen readers there). */
 @layer astryx-theme {
+  /* the icon over its label, both centred: Astryx's label box is as wide as the text and its reset makes the icon a block */
+  .viewbar .bar-btn svg { margin-inline: auto; }
+  .viewbar .bar-label { display: block; text-align: center; }
   .viewbar .bar-btn { position: relative; flex-direction: column; width: 4.75rem; height: auto; min-height: 3rem; gap: var(--spacing-1); padding: var(--spacing-2); }
   @media (max-width: 600px) {
     .viewbar .bar-btn { flex: 1 1 0; width: auto; min-width: 0; height: 100%; min-height: 2.5rem; padding: var(--spacing-1); }

@@ -207,3 +207,12 @@ test('a crowded row gives its cards room: the strip\'s padding from four columns
     assert.ok(inside(width, columns) >= 85, `${name}: ${inside(width, columns).toFixed(1)}px inside a card where the row begins`);
   }
 });
+
+test('cards of a row line up: below 10rem every card sets its status under the name and keeps two lines for its role', () => {
+  const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.agent \{ container: agent \/ inline-size; \}/, 'each card decides by its own width; the cards of a row are equally wide');
+  const narrow = css.match(/@container agent \(max-width: 10rem\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.match(narrow, /\.agent-head \{ flex-direction: column; align-items: flex-start;/);
+  assert.match(narrow, /\.agent \.role \{ min-height: 2lh; \}/, 'room for two lines; the role still wraps and is never cut');
+  assert.match(narrow, /\.agent \.role-lanes \{ display: none; \}/);
+});

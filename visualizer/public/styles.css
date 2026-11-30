@@ -48,7 +48,7 @@
   --radius: 0.625rem;
   --radius-s: 0.4375rem;
   --topbar-h: 3rem;
-  --read: 48rem; /* the reading column of the Chat view: the transcript and what is docked under it */
+  --read: none; /* the Chat view uses the whole main column: the transcript and what is docked under it */
   --rail-w: 22rem; /* the run rail beside it */
   --win-control-w: 2.875rem; /* 46 px, a Windows caption button */
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
@@ -580,10 +580,12 @@ body[data-view="dashboard"] .main { position: relative; height: calc(100dvh - va
 body[data-view="dashboard"] .main > * { flex-shrink: 0; }
 /* the run line is the head of the Dashboard: one surface with the state and the figures that matter */
 body[data-view="dashboard"] .runline { margin: var(--s4) var(--gutter) 0; padding: var(--s3) var(--s4); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
-body[data-view="dashboard"] .alert { margin-top: var(--s3); }
+/* as wide as what it says, up to the composer's measure: two words do not need a bar across the window */
+body[data-view="dashboard"] .alert { margin-top: var(--s3); width: fit-content; max-width: 56rem; }
+body[data-view="dashboard"] .alert-detail:empty { display: none; }
 /* a closed breaker with no failed cycle says nothing; it shows from the first failure (or progress check) on */
 body[data-view="dashboard"] #kpi-breaker-tile:not([data-critical="true"]):not([data-progress="true"]):not(:has(i[data-fill="full"])) { display: none; }
-body[data-view="dashboard"][data-run="yes"] .followup { max-width: none; margin-top: var(--s3); gap: var(--s1); }
+body[data-view="dashboard"][data-run="yes"] .followup { margin-top: var(--s3); gap: var(--s1); }
 body[data-view="dashboard"][data-run="yes"] .followup:not([data-off="true"]) textarea { height: 3.25rem; min-height: 3.25rem; }
 body[data-view="dashboard"][data-run="yes"] #followup-count { display: none; }
 body[data-view="dashboard"][data-run="yes"] .followup:focus-within #followup-count { display: inline; }
@@ -695,6 +697,16 @@ body[data-view="dashboard"][data-run="yes"] .followup:focus-within #followup-cou
 
 /* the status goes under a name it does not fit beside: squeezed into one row, the name would break inside a word */
 .agent-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--s2); min-width: 0; }
+/* The cards of a row are equally wide. Where a name and its status may not share a line, every card sets the status
+   under the name, so the lines below line up across the cards instead of one card dropping a line. */
+.agent { container: agent / inline-size; }
+@container agent (max-width: 10rem) {
+  .agent-head { flex-direction: column; align-items: flex-start; gap: var(--s1); }
+  /* what the agent does keeps two lines' room in every card (it wraps, never cut), so one that needs a single line
+     leaves the next line where the others have it; the lane count is in the lanes list */
+  .agent .role { min-height: 2lh; }
+  .agent .role-lanes { display: none; }
+}
 /* A name of two words ("Security Auditor") takes a second line in a narrow card. The name is as wide as its text and
    narrower only alone on a line the card is too narrow for (min-width: 0): there, and nowhere else, one word wider
    than the card breaks at the edge. break-word, not "anywhere", which makes one letter the name's smallest size. */
@@ -1963,8 +1975,10 @@ body[data-scope="none"] #chat-view { display: none; }
 .chat-time { margin-left: auto; padding-left: var(--s2); font-size: var(--fs-s); color: var(--text-3); white-space: nowrap; }
 .chat-body { margin-top: var(--s1); line-height: 1.6; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 /* prose keeps to a line that can be read, however wide the conversation is; code and the plan take the room */
-.chat-body:not(.md), .chat-body > :is(p, ul, ol, h3, h4, h5) { max-width: 72ch; }
-.chat-head > .copy-btn { align-self: center; }
+/* a copy button stands in a slot of its own at the right edge, so every time in the transcript ends in the same
+   column, whether its entry can be copied or not */
+.chatview-list :is(.chat-head, .chat-entry[data-kind="activity"]) { position: relative; padding-right: 2rem; }
+.chat-head > .copy-btn { position: absolute; right: 0; top: 50%; translate: 0 -50%; }
 .chat-note { margin: var(--s1) 0 0; font-size: var(--fs-s); color: var(--text-3); }
 /* a long message shows about twelve lines and fades out; Show more opens it */
 .chat-entry[data-long="true"]:not([data-open]) .chat-body {
@@ -2055,9 +2069,7 @@ body[data-scope="none"] #chat-view { display: none; }
 
 /* the composer that messages a running agent stands where the run composer does */
 /* in Chat mode everything docked under the transcript keeps to its column */
-/* with the run rail put away (closed, or in its drawer) the conversation takes the room the rail left */
-body[data-view="chat"]:is([data-rail="closed"], [data-rail="overlay"], [data-side]) { --read: none; }
-body[data-view="chat"] .followup { margin-top: var(--s3); }
+body[data-view="chat"] .followup { margin-top: var(--s3); max-width: var(--read); }
 body[data-view="chat"][data-run="none"] .followup:not([data-off="true"]) { margin-top: var(--s5); }
 /* the conversation arrives with a short fade when its view is picked */
 @media (prefers-reduced-motion: no-preference) {

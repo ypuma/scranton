@@ -129,7 +129,7 @@ test('Dashboard mode keeps today\'s page: every Chat rule waits for Chat mode or
   }
   assert.match(css, /body\[data-view="chat"\] \.main \{ position: relative; height: auto; min-height: 0; overflow-y: auto;/, 'the transcript, not the page, takes the rest of the window');
   assert.match(css, /\.md pre \{[^}]*overflow-x: auto;/, 'a code block scrolls inside itself');
-  assert.match(css, /--read: 48rem;/);
+  assert.match(css, /--read: none;/, 'the conversation uses the whole main column');
   // The narrow HUD reflow is deliberately Dashboard-only; the transcript keeps its own docked layout.
   const rest = css.replace(section, '').replace(/body\[data-view="dashboard"\][^{]+\{[^}]*\}/g, '');
   assert.doesNotMatch(rest, /chat-view|chatview|data-view/);

@@ -2,6 +2,7 @@
 // routes, status and phase mapping, the stepper, poll timing, unified diff lines and the request bodies. No DOM.
 import { stripBidi, formatTokens, formatCost } from './format.js';
 import { clip } from './control.js';
+import { newestFirst } from './model-order.js';
 
 export const TASK_MAX_BYTES = 32768;
 export const CHECKS_MAX = 12;
@@ -303,7 +304,8 @@ export function modelGroups(providers) {
     disabled: !p.supported,
     // an empty group still shows its provider and reason
     options: p.models.length
-      ? p.models.map((m) => ({ value: JSON.stringify([p.provider, m.id]), text: m.label, disabled: !p.supported }))
+      // the newest model first (model-order.js)
+      ? newestFirst(p.models).map((m) => ({ value: JSON.stringify([p.provider, m.id]), text: m.label, disabled: !p.supported }))
       : [{ value: JSON.stringify([p.provider, '']), text: 'no models listed', disabled: true }],
   }));
 }
