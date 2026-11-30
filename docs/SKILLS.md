@@ -368,6 +368,12 @@ two real-model experiments are reported separately further down
   toward the trial cap. Only the pinned seed shows every rare transition; one seed in twelve still
   promotes a cost-moving skill. These are properties of the decision code in a made-up world, not
   measurements of a model.
+- Packaging: the full staging gate was not run (the machine it was developed on has no Rust
+  toolchain for the native sandbox helper). Checked instead: the staging filter drops nothing from
+  the engine package but bytecode, the skill code imports only the standard library and `pydantic`
+  (in the runtime lock), the complete lifecycle through the public commands passes when the engine
+  is loaded from a copy made with that filter (including the built-in `core` gate), and the
+  packaging tests that need no staged app pass under Node 24 (97 passed, 18 skipped).
 - Two independent reviews of the first committed version (engine; Node and browser) found eleven
   defects, nine of them reproduced with scripts before they were fixed. The larger ones: runs from
   an `observe` period could retire a trial that was never shown; a revision could retire an
