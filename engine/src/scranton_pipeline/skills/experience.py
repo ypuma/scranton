@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from scranton_pipeline.observability import _append, _redact, _rows
-from scranton_pipeline.skills.store import locked, records
+from scranton_pipeline.skills.store import locked
 from scranton_pipeline.tools.fs import write_bytes_atomic
 from scranton_pipeline.tools.secrets import Redactor
 
@@ -209,14 +209,20 @@ def extract(run_dir: Path) -> dict[str, Any] | None:
 
 def ingest(run_dir: Path, library_dir: Path) -> bool:
     record = extract(Path(run_dir))
-    if record is None:
-        return False
+    return record is not None and append(record, library_dir)
+
+
+def append(record: dict[str, Any], library_dir: Path) -> bool:
+    """Add one extracted record under the library lock: deduplicated by run id, numbered by seq, pruned to the newest."""
+    record = dict(record)
     with locked(library_dir) as root:
-        existing = records(root)
+        path = root / "experience.jsonl"
+        rows = _rows(path)
+        # The same rows store.records returns, without reading the file twice.
+        existing = [r for r in rows if r.get("schema") == 1]
         if any(r.get("run_id") == record["run_id"] for r in existing):
             return False
-        path = root / "experience.jsonl"
-        record["seq"] = max((int(r.get("seq", 0)) for r in _rows(path)), default=0) + 1
+        record["seq"] = max((int(r.get("seq", 0)) for r in rows), default=0) + 1
         if len(existing) + 1 > KEEP_RECORDS:
             kept = [*existing, record][-KEEP_RECORDS:]
             write_bytes_atomic(path, b"".join((json.dumps(r, ensure_ascii=True, separators=(",", ":")) + "\n").encode() for r in kept))

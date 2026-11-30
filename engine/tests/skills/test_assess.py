@@ -299,12 +299,15 @@ def test_default_policy_operating_characteristics():
     assert measured["breaks_runs"][0] < 0.12 and measured["breaks_runs"][1] > 0.60, measured
 
 
-def calls_rows(n_t, clean_t, calls_t, n_c, clean_c, calls_c, *, signal="next:implement.context", tokens=None):
-    """Interleaved arms with a fixed number of model calls per run in each arm."""
+def calls_rows(n_t, clean_t, calls_t, n_c, clean_c, calls_c, *, signal="next:implement.context", tokens=None, rounds=None):
+    """Interleaved arms with fixed model calls and context rounds ({arm: (planner, implementer)}) per run in each arm."""
     rows = []
     for arm, n, clean, calls in (("treatment", n_t, clean_t, calls_t), ("control", n_c, clean_c, calls_c)):
         for index in range(n):
             row = make_record(f"{arm[0]}{index:05d}", arms={SKILL: arm}, hit=index >= clean, signal=signal, llm_calls=calls)
+            planner, implementer = (rounds or {}).get(arm, (0, 0))
+            row["calls"] += [{"role": "planner", "situation": "plan.context", "signals": []}] * planner
+            row["calls"] += [{"role": "implementer", "situation": "implement.context", "signals": []}] * implementer
             if tokens is not None:
                 row["tokens"] = tokens[arm]
             rows.append(row)
@@ -313,37 +316,57 @@ def calls_rows(n_t, clean_t, calls_t, n_c, clean_c, calls_c, *, signal="next:imp
     return rows
 
 
-def test_efficiency_skill_needs_fewer_model_calls_to_be_promoted():
+SAVES = {"treatment": (1, 0), "control": (1, 1)}
+MOVES = {"treatment": (2, 0), "control": (1, 1)}
+
+
+def test_efficiency_skill_needs_fewer_context_rounds_to_be_promoted():
     assert assess.EFFICIENCY == {"next:implement.context", "next:plan.context"}
     for signal in sorted(assess.EFFICIENCY):
         skill = make_skill(situation="plan.start", signal=signal)
-        # The proxy moved (5 of 5 clean against 0 of 5), the calls it stands for did not: the trial goes on.
-        for calls_t in (5, 6):
-            assert decide(skill, calls_rows(5, 5, calls_t, 5, 0, 5, signal=signal))[:2] == ("keep", ""), (signal, calls_t)
-        assert decide(skill, calls_rows(5, 5, 4, 5, 0, 5, signal=signal))[:2] == ("promote", "better")
+        # The proxy moved (5 of 5 clean against 0 of 5) but the round moved to the planner: the trial goes on, whatever
+        # the total model calls say (they also count unrelated repairs and failed checks).
+        for calls_t in (3, 5, 6):
+            rows = calls_rows(5, 5, calls_t, 5, 0, 5, signal=signal, rounds=MOVES)
+            assert decide(skill, rows)[:2] == ("keep", ""), (signal, calls_t)
+        no_rounds = calls_rows(5, 5, 4, 5, 0, 5, signal=signal)
+        assert decide(skill, no_rounds)[:2] == ("keep", "")
+        # Fewer rounds over all roles promote, even with more model calls in total.
+        for calls_t in (4, 7):
+            assert decide(skill, calls_rows(5, 5, calls_t, 5, 0, 5, signal=signal, rounds=SAVES))[:2] == ("promote", "better")
         # Worse is judged before the saving.
-        assert decide(skill, calls_rows(5, 0, 6, 5, 5, 5, signal=signal))[:2] == ("retire", "worse")
+        assert decide(skill, calls_rows(5, 0, 6, 5, 5, 5, signal=signal, rounds=SAVES))[:2] == ("retire", "worse")
     # The same tallies for a failure or violation signal promote as before.
     for signal in ("violation:unseen_target", "next:plan.repair", "fail:checks_failed"):
-        assert decide(make_skill(signal=signal), calls_rows(5, 5, 5, 5, 0, 5, signal=signal))[:2] == ("promote", "better")
-    # Tallies without calls still work for other signals.
+        assert decide(make_skill(signal=signal), calls_rows(5, 5, 5, 5, 0, 5, signal=signal, rounds=MOVES))[:2] == ("promote", "better")
+    # Tallies without rounds still work for other signals.
     assert assess.verdict({"n": 5, "clean": 5, "ok": 5}, {"n": 5, "clean": 0, "ok": 5}, "improve") == ("promote", "better")
-    assert assess.verdict({"n": 5, "clean": 5, "ok": 5, "calls": 20}, {"n": 5, "clean": 0, "ok": 5, "calls": 25}, "improve",
+    assert assess.verdict({"n": 5, "clean": 5, "ok": 5, "rounds": 5}, {"n": 5, "clean": 0, "ok": 5, "rounds": 10}, "improve",
                           efficiency=True) == ("promote", "better")
+    assert assess.verdict({"n": 5, "clean": 5, "ok": 5, "rounds": 10, "calls": 20}, {"n": 5, "clean": 0, "ok": 5, "rounds": 10,
+                          "calls": 40}, "improve", efficiency=True) == ("keep", "")
 
 
 def test_efficiency_trial_without_a_saving_retires_at_max_trial():
     skill = make_skill(situation="plan.start", signal="next:plan.context")
     policy = Policy(max_trial=12, look_every=5)
-    # 6 of 6 clean against 0 of 6 at the forced last look, with equal calls: no saving.
-    assert decide(skill, calls_rows(6, 6, 5, 6, 0, 5, signal="next:plan.context"), policy)[:2] == ("retire", "no_saving")
-    assert decide(skill, calls_rows(6, 6, 4, 6, 0, 5, signal="next:plan.context"), policy)[:2] == ("promote", "better")
+    # 6 of 6 clean against 0 of 6 at the forced last look, with equal rounds: no saving, though fewer calls.
+    assert decide(skill, calls_rows(6, 6, 4, 6, 0, 5, signal="next:plan.context", rounds=MOVES), policy)[:2] == ("retire", "no_saving")
+    assert decide(skill, calls_rows(6, 6, 5, 6, 0, 5, signal="next:plan.context", rounds=SAVES), policy)[:2] == ("promote", "better")
     # Without a credible effect the reason is unchanged.
-    assert decide(skill, calls_rows(6, 3, 5, 6, 3, 5, signal="next:plan.context"), policy)[:2] == ("retire", "no_measurable_effect")
+    assert decide(skill, calls_rows(6, 3, 5, 6, 3, 5, signal="next:plan.context", rounds=SAVES), policy)[:2] == ("retire", "no_measurable_effect")
+
+
+def test_evidence_reports_mean_rounds_per_arm():
+    _, _, evidence = decide(make_skill(signal="next:implement.context"), calls_rows(5, 5, 4, 5, 0, 5, rounds=SAVES))
+    assert (evidence["rounds_t"], evidence["rounds_c"]) == (1, 2) and (evidence["calls_t"], evidence["calls_c"]) == (4, 5)
+    empty = assess.evidence(make_skill(), [], ("treatment", "control"))
+    assert empty["rounds_t"] is None and empty["rounds_c"] is None
+    assert assess.rounds({"calls": [{"situation": "plan.context"}, {"situation": "implement.context"}, {"situation": "plan.start"}]}) == 2
 
 
 def test_evidence_reports_mean_tokens_per_arm():
-    rows = calls_rows(5, 5, 4, 5, 0, 5, tokens={"treatment": 1000, "control": 1500})
+    rows = calls_rows(5, 5, 4, 5, 0, 5, tokens={"treatment": 1000, "control": 1500}, rounds=SAVES)
     rows[0].pop("tokens")
     _, _, evidence = decide(make_skill(signal="next:implement.context"), rows)
     assert (evidence["tokens_t"], evidence["tokens_c"]) == (800, 1500)

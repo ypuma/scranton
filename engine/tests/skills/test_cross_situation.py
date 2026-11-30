@@ -226,8 +226,9 @@ def test_library_written_before_measured_in_loads_pins_and_assesses_identically(
                     "run-b": "09ea680298ed45f02d9f25a97e45725946cf11b4447807dd90b18c59905ea876"}
     rows = legacy_records()
     decisions = {s.id: decide(s, rows) for s in library.skills}
-    # tokens_t/tokens_c were added to the evidence later and are reported only; everything recorded before is unchanged.
-    recorded = {i: (d, r, {k: v for k, v in ev.items() if k not in {"tokens_t", "tokens_c"}}) for i, (d, r, ev) in decisions.items()}
+    # tokens_t/tokens_c and rounds_t/rounds_c were added to the evidence later; everything recorded before is unchanged.
+    later = {"tokens_t", "tokens_c", "rounds_t", "rounds_c"}
+    recorded = {i: (d, r, {k: v for k, v in ev.items() if k not in later}) for i, (d, r, ev) in decisions.items()}
     assert digest(recorded) == "ab1b59106dff424bc157b39c2dac1d39f628c49b614d108a600a1bd546cd448e"
     found = assess.gaps(library, rows)
     assert [(g["kind"], g["situation"], g["signal"], g["runs"], g["hits"]) for g in found] == [

@@ -68,7 +68,7 @@ directory through the engine CLI):
 
 | File | Content |
 |---|---|
-| `library.json` | Current skills (including retired ones, which are the rejection memory), `revision`, `settings.mode` |
+| `library.json` | Current skills (including the newest 200 retired ones, which are the rejection memory), `revision`, `settings.mode` |
 | `revisions/<n>.json` | The library at revision `n`; the newest 50 are kept |
 | `journal.jsonl` | One row per change: admit, promote, retire, approve, lock, configure, rollback, rejected proposals, skipped cycles |
 | `experience.jsonl` | One record per ingested run; the newest 500 are kept |
@@ -163,10 +163,11 @@ independent Beta(1 + clean, 1 + n − clean) posteriors (closed form, no samplin
 | Skill | Rule (defaults) | Result |
 |---|---|---|
 | trial | both arms ≥ 5 opportunities and P(run success lower with the skill) ≥ 0.97 | retired `harmful` |
-| trial | both arms ≥ 5 and P ≥ 0.95 (for a context-round signal also: fewer model calls per run with the skill than without) | promoted to `active`; skills it supersedes are retired |
+| trial | both arms ≥ 5 and P ≥ 0.95 (for a context-round signal also: fewer context rounds per run, over all roles, with the skill than without) | promoted to `active`; skills it supersedes are retired |
 | trial | both arms ≥ 5 and P ≤ 0.05 | retired `worse` |
-| trial | 40 opportunities without a decision | retired `no_measurable_effect` (a consolidation is promoted when P ≥ 0.4; a context-round skill with P ≥ 0.95 but no fewer calls is retired `no_saving`) |
+| trial | 40 opportunities without a decision | retired `no_measurable_effect` (a consolidation is promoted when P ≥ 0.4; a context-round skill with P ≥ 0.95 but no fewer context rounds is retired `no_saving`) |
 | trial | 400 recorded runs since it started without a decision | retired `too_rare` (a consolidation with both arms ≥ 5 is promoted when P ≥ 0.4) |
+| active | newest 60 opportunities, both arms ≥ 5, P(run success lower when shown than in the hold-out) ≥ 0.97 | retired `harmful` |
 | active | newest 60 opportunities, both arms ≥ 5, P(shown cleaner than hold-out) ≤ 0.1 | retired `decayed` |
 
 A trial is only evaluated at every fifth opportunity. Looking after every run and stopping at the
@@ -187,12 +188,14 @@ with a small real effect will often be closed as unproven. That is the intended 
 skill costs prompt space in every later run.
 
 The context-round signals (`next:implement.context`, `next:plan.context`) stand for a wasted model
-call, so a skill measured on one of them must also show a lower mean number of model calls per run
-in its treatment arm than in its control arm, over the same runs P is computed on. Otherwise the
-trial continues: a skill can remove the implementer's question by making the planner read more, and
-that moves the cost without saving it. The comparison is of two means, not a test, and task mix
-affects it. Evidence also reports mean tokens per run for both arms (`tokens_t`, `tokens_c`); they
-are shown, not decided on.
+call, so a skill measured on one of them must also show fewer context rounds per run in its
+treatment arm than in its control arm, counted over all roles and over the same runs P is computed
+on. Otherwise the trial continues: a skill can remove the implementer's question by making the
+planner ask more, and that moves the cost without saving it. Total model calls would be the more
+direct measure, but they vary too much for other reasons: in simulation, comparing total calls
+promoted such a cost-moving skill in 27% of trials and rejected 4.5% of real savers, comparing
+context rounds 4.5% and none. Evidence reports mean context rounds, model calls and tokens per run
+for both arms (`rounds_*`, `calls_*`, `tokens_*`); only the rounds are decided on.
 
 Runs recorded while the library was in `observe` mode never count as opportunities: nothing was
 shown in them, so they say nothing about a skill, and counting them would mix another period into
@@ -210,7 +213,8 @@ least 3 runs and in at least 20% of the runs with that situation. Not raised: a 
 has a proposed or trial skill; a situation that a trial or proposed skill is shown in or measured in; a target in
 **cooldown** (fewer than 10 new opportunities since its last rejected proposal or retired skill).
 Library caps, checked at load and again at admission: at most one trial skill per shown situation,
-at most one per target and at most three in total, so trials do not confound each other. A proposed
+at most one per target and at most three in total (proposals waiting for approval count as the
+trials they would become), so trials do not confound each other. A proposed
 skill waiting for approval holds its situation and target in the same way, so a second proposal
 there is refused instead of becoming one that could never be approved.
 
@@ -348,6 +352,22 @@ two real-model experiments are reported separately further down
   policy after 10 runs (5 of 5 clean with the skill, 0 of 5 without, P = 0.999); treatment runs use 4
   model calls and control runs 5, and the runs after promotion use 4 instead of 5.
 - The promotion rule's error rates above are asserted by a seeded simulation test.
+- A seeded long-run simulation (`test_longrun.py`, 2,000 simulated runs through the real library
+  code, about 75 seconds) gives every proposed skill a hidden true effect — strongly or weakly
+  helpful, useless, worse, harmful to run success, helpful and later decaying, or moving a context
+  round to another role — and lets the loop run alone, with a scripted human switching modes,
+  approving, locking, disabling and rolling back along the way. Invariants are checked after every
+  run (caps, record and revision limits, no trial older than 400 runs, nothing shown or decided in
+  observe or off stretches) and held in all 12 seeds tried. In the pinned seed every transition
+  occurs, including those not seen with a real model: 3 active skills retired `decayed`, 2 merges
+  promoted and 2 retired, 2 `no_saving`, 1 `too_rare`. Signal hits per run fall from 3.06 in the
+  first 500 runs to 0.96 in the last 500 (4.00 in the same world with learning off), run success
+  rises from 0.75 to 0.89 (0.86), and model calls fall from 7.5 to 6.2 (7.9). No skill that breaks
+  runs is active at the end. The simulation found two defects, since fixed: an active
+  skill that lowers run success was never retired, and proposals waiting for approval did not count
+  toward the trial cap. Only the pinned seed shows every rare transition; one seed in twelve still
+  promotes a cost-moving skill. These are properties of the decision code in a made-up world, not
+  measurements of a model.
 - Two independent reviews of the first committed version (engine; Node and browser) found eleven
   defects, nine of them reproduced with scripts before they were fixed. The larger ones: runs from
   an `observe` period could retire a trial that was never shown; a revision could retire an
@@ -430,8 +450,9 @@ How much that is worth:
 - P = 0.959 is just above the 0.95 threshold, reached at the last of six looks, under a rule that
   promotes a skill without any effect in about 13% of trials. This is one trial on four tasks; it
   is weak evidence for a small effect on the measured signal and no evidence for a cost saving.
-- This trial is the reason for the calls requirement in [Decisions](#decisions). The promotion
-  stands under it only by a hair (8.43 < 8.44).
+- This trial is the reason for the extra requirement on context-round skills in
+  [Decisions](#decisions). Under the rule as it is now (fewer context rounds in total) the
+  promotion stands: 1.86 rounds per run with the skill against 2.06 without.
 - Stage means are not a before/after measure: the stage without a skill between the trials had 8.5
   calls per run, the same as the trial stages. Only the comparison of arms within a trial counts.
 
@@ -542,6 +563,10 @@ decision; this checks the wiring, not the benefit.
   event records what was actually shown.
 - `next:` signals blame the previous call of the same role; `next:implement.review_changes` blames
   the last implementer call before the review.
+- The hold-out checks (`decayed`, `harmful`) look again after every run, so now and then they
+  retire a skill that works (seen in the simulation for a strong skill in two of twelve seeds). The gap then
+  reappears and the learner can propose again in other words.
+- A proposed skill waits until a human approves or rejects it and holds its situation meanwhile.
 - The hold-out check of an active skill needs five hold-out opportunities among the kept records.
   In a situation that occurs rarely it may never have them, and the skill then stays active
   unchecked.

@@ -16,6 +16,8 @@ from scranton_pipeline.tools.fs import write_bytes_atomic
 from scranton_pipeline.tools.secrets import Redactor
 
 KEEP_REVISIONS = 50
+# Retired skills are the rejection memory; the oldest beyond this are dropped (journal and snapshots keep them).
+KEEP_RETIRED = 200
 Change = dict[str, Any]
 
 
@@ -97,12 +99,25 @@ def _prune(directory: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _drop_retired(library: Library) -> None:
+    retired = sorted((s for s in library.skills if s.status == "retired" and not s.locked), key=lambda s: (s.changed_at, s.id))
+    dropped = {s.id for s in retired[:max(0, len(retired) - KEEP_RETIRED)]}
+    if not dropped:
+        return
+    library.skills = [s for s in library.skills if s.id not in dropped]
+    for skill in library.skills:
+        # A retired skill is never suppressed or retired again, so a reference to a dropped one carries no behaviour.
+        if any(i in dropped for i in skill.supersedes):
+            skill.supersedes = [i for i in skill.supersedes if i not in dropped]
+
+
 def mutate(directory: Path, fn: Callable[[Library], list[Change] | None], *, action: str, by: str) -> Library:
     """Apply fn to a private copy; only status/text/settings changes create a revision and journal rows."""
     with locked(directory) as root:
         before = read(root)
         after = before.model_copy(deep=True)
         changes = fn(after) or []
+        _drop_retired(after)
         if after.dump() == before.dump() and not changes:
             return before
         if _without_evidence(after) == _without_evidence(before) and not changes:

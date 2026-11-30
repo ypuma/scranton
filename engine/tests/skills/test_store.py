@@ -224,3 +224,30 @@ def test_concurrent_mutations_are_serialized(tmp_path):
     final = store.load(library)
     assert final.revision == 20 and len({s.id for s in final.skills}) == 20
     assert sorted(r["revision"] for r in store.journal(library)) == list(range(1, 21))
+
+
+def test_only_the_newest_retired_skills_are_kept(tmp_path):
+    from .conftest import make_record, seed
+    from .test_assess import write_records
+    library = tmp_path / "lib"
+    keep = store.KEEP_RETIRED
+    old = [make_skill(f"old-skill-{i:03d}", status="retired", changed_at=i + 1, body=f"Old advice {i}.") for i in range(keep)]
+    locked = make_skill("locked-skill", status="retired", changed_at=0, locked=True, body="Locked advice.")
+    # A live merge names the oldest retired skill, which is dropped all the same.
+    merge = make_skill("live-merge", status="active", situation="review.start", supersedes=["old-skill-000"], body="Merged.")
+    trials = [make_skill(f"trial-{i}", situation=s, body=f"Trial {i}.") for i, s in enumerate(("plan.start", "plan.context"))]
+    seed(library, *old, locked, merge, *trials)
+    assert store.load(library).revision == 1
+    # Status changes are stamped with the experience sequence: these retirements are the newest.
+    write_records(library, [make_record(f"run{i:05d}", seq=i) for i in range(1, keep + 10)])
+    for trial in trials:
+        store.disable(library, trial.id)
+    current = store.load(library)
+    retired = [s for s in current.skills if s.status == "retired" and not s.locked]
+    assert len(retired) == keep and {"old-skill-000", "old-skill-001"}.isdisjoint(s.id for s in current.skills)
+    assert current.get("locked-skill") is not None and current.get("trial-0").status == "retired"
+    assert current.get("live-merge").supersedes == [] and problems(current) == []
+    # The journal and the older snapshot still have them, and the next change keeps working.
+    assert store.snapshot(library, 1).get("old-skill-000") is not None
+    assert any(r.get("skill") == "trial-1" for r in store.journal(library))
+    assert store.configure(library, "observe").settings.mode == "observe"

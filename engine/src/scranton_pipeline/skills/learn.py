@@ -280,6 +280,11 @@ def _check(library: Library, gap: dict[str, Any], proposal: SkillProposal, rejec
     for status in {skill.status, "trial"}:
         # Also as trial: a proposal held for approval must still be approvable and testable by the gate.
         candidate = library.model_copy(deep=True)
+        if status == "trial":
+            # Proposals already held count as the trials they become on approval, so the total cap holds as well.
+            for other in candidate.skills:
+                if other.status == "proposed":
+                    other.status = "trial"
         candidate.skills.append(skill.model_copy(update={"status": status}))
         caps = problems(candidate)
         if caps:
@@ -370,7 +375,8 @@ def learn(library_dir: Path, *, run_dirs: Iterable[Path] = (), propose: Propose 
                          if (g["situation"], g["signal"], g["kind"]) not in tried]
             if not open_gaps:
                 break
-            if current.settings.mode == "auto" and sum(s.status == "trial" for s in current.skills) >= MAX_TRIAL:
+            # A proposed skill holds a trial place until a human decides it.
+            if sum(s.status in {"trial", "proposed"} for s in current.skills) >= MAX_TRIAL:
                 skipped = "trial cap"
                 break
             gap = open_gaps[0]

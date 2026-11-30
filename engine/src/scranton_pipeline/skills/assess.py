@@ -38,7 +38,7 @@ class Policy:
 DEFAULT = Policy()
 # The age is counted over kept records, so it must end a trial before its start is pruned away.
 assert DEFAULT.max_trial_age < experience.KEEP_RECORDS
-# Avoidable context rounds stand for extra model calls: a skill judged on one must also save calls.
+# Avoidable context rounds stand for extra model calls: a skill judged on one must lower context rounds over all roles.
 EFFICIENCY = frozenset({"next:implement.context", "next:plan.context"})
 
 
@@ -64,11 +64,16 @@ def hit(record: Record, situation: str, signal: str) -> bool:
     return any(c.get("situation") == situation and signal in c.get("signals", []) for c in record.get("calls", []))
 
 
+def rounds(record: Record) -> int:
+    """Context rounds of every role in one run (the structural first planner round is in both arms alike)."""
+    return sum(str(c.get("situation", "")).endswith(".context") for c in record.get("calls", []))
+
+
 def _tally(rows: Iterable[Record], skill: Skill) -> dict[str, Any]:
     rows = list(rows)
     return {"n": len(rows), "clean": sum(not hit(r, *skill.target) for r in rows),
             "ok": sum(r.get("status") == "succeeded" for r in rows), "calls": sum(int(r.get("llm_calls", 0)) for r in rows),
-            "tokens": sum(int(r.get("tokens") or 0) for r in rows)}
+            "tokens": sum(int(r.get("tokens") or 0) for r in rows), "rounds": sum(rounds(r) for r in rows)}
 
 
 def opportunities(skill: Skill, records: Sequence[Record], arms: tuple[str, str]) -> list[Record]:
@@ -91,6 +96,8 @@ def evidence(skill: Skill, records: Sequence[Record], arms: tuple[str, str], win
             "p_harm": round(prob_better(c["ok"], c["n"], t["ok"], t["n"]), 6),
             "calls_t": round(t["calls"] / t["n"], 3) if t["n"] else None,
             "calls_c": round(c["calls"] / c["n"], 3) if c["n"] else None,
+            "rounds_t": round(t["rounds"] / t["n"], 3) if t["n"] else None,
+            "rounds_c": round(c["rounds"] / c["n"], 3) if c["n"] else None,
             "tokens_t": round(t["tokens"] / t["n"], 3) if t["n"] else None,
             "tokens_c": round(c["tokens"] / c["n"], 3) if c["n"] else None}
 
@@ -99,7 +106,8 @@ def verdict(t: dict[str, int], c: dict[str, int], goal: str, policy: Policy = DE
             efficiency: bool = False) -> tuple[str, str]:
     """Trial decision over arm tallies {n, clean, ok} of a looked-at prefix; harm is checked before benefit.
 
-    With efficiency, the tallies also carry calls: the treatment arm must use fewer model calls per run to be promoted.
+    With efficiency, the tallies also carry rounds: the treatment arm must need fewer context rounds per run, summed over
+    roles, to be promoted. Total model calls vary with unrelated repairs and check failures; rounds do not.
     """
     unsaved = False
     if t["n"] >= policy.min_arm and c["n"] >= policy.min_arm:
@@ -107,8 +115,8 @@ def verdict(t: dict[str, int], c: dict[str, int], goal: str, policy: Policy = DE
             return "retire", "harmful"
         p_better = prob_better(t["clean"], t["n"], c["clean"], c["n"])
         if p_better >= policy.promote:
-            # A proxy that moves while the calls it stands for do not is no saving (means compared without rounding).
-            if not efficiency or t["calls"] * c["n"] < c["calls"] * t["n"]:
+            # A round moved from one role to another is no saving (means compared without rounding).
+            if not efficiency or t["rounds"] * c["n"] < c["rounds"] * t["n"]:
                 return "promote", "better"
             unsaved = True
         elif p_better <= policy.reject:
@@ -148,8 +156,12 @@ def decide(skill: Skill, records: Sequence[Record], policy: Policy = DEFAULT) ->
     elif skill.status == "active":
         ev = evidence(skill, records, ("shown", "holdout"), policy.window)
         decision, reason = "keep", ""
-        if (min(ev["treatment"]["n"], ev["control"]["n"]) >= policy.min_arm and ev["p_better"] <= policy.decay):
-            decision, reason = "retire", "decayed"
+        if min(ev["treatment"]["n"], ev["control"]["n"]) >= policy.min_arm:
+            # A skill that breaks runs can be promoted by chance; the hold-out is the only check left after that.
+            if ev["p_harm"] >= policy.harm:
+                decision, reason = "retire", "harmful"
+            elif ev["p_better"] <= policy.decay:
+                decision, reason = "retire", "decayed"
     else:
         return "keep", "", dict(skill.evidence)
     if decision == "retire" and skill.locked:
