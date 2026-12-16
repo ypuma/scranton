@@ -57,7 +57,7 @@ With `--lead`, the Planner stays in charge for the whole run as the main orchest
 
 ### Pipeline mode
 
-Pipeline uses a separate Python/LangGraph engine. It runs bounded plan, edit, check, and review steps in a private snapshot. Independent steps can run in parallel, and revised plans require approval. Applying the final diff to your project requires a separate delivery decision. New chats use the Pipeline when it is installed: in our benchmarks it matched Team's results at about a third of the cost. [Read the Pipeline guide](docs/guide/pipeline.md), including when to choose Team.
+Pipeline uses a separate Python/LangGraph engine. It runs bounded plan, edit, check, and review steps in a private snapshot. Independent steps can run in parallel, and revised plans require approval. Applying the final diff to your project requires a separate delivery decision. Scranton chooses an engine for each project message. Ordinary edits use Pipeline when available. Requests for parallel milestones, custom gates or agent coordination use Team. Follow-ups can switch engines in the same chat. [Read the Pipeline guide](docs/guide/pipeline.md), including when to choose Team.
 
 <img src=".github/assets/screenshot-pipeline.png" alt="Scranton dashboard showing a Pipeline plan waiting for approval" width="100%">
 
@@ -97,47 +97,63 @@ Open Scranton, register a project folder, and connect your model provider under 
 
 ## Quick start
 
-From a Scranton checkout, use **Node.js 24**, npm, and Git. The default OS sandbox must be available before a real run: Windows requires the [native helper](native/sandbox-helper/README.md), macOS uses `sandbox-exec`, and Linux needs usable `bwrap`. See the [source setup guide](docs/guide/getting-started.md) for prerequisites, or use a [desktop package](#install).
+### Try the Team workflow offline
+
+From a Scranton checkout, use **Node.js 24**, npm and Git. On Windows, use `npm.cmd` and replace Unix paths with local paths. The demo builds a tiny todo CLI in a disposable folder. It needs no account.
 
 ```sh
 npm ci
+node bin/scranton.js demo --scenario flaky --delay 0 --workspace .scratch/quick-start/work --hive .scratch/quick-start/hive
+node bin/scranton.js dashboard --once --hive .scratch/quick-start/hive
+node --test .scratch/quick-start/work/test/todo.test.js
+```
+
+Look for a failed check on milestone `m2`, a second attempt, then **3/3 milestones passed**. The demo scripts the model and shell responses. The last command runs the two generated tests with Node. See [getting started](docs/guide/getting-started.md) for setup and more scenarios.
+
+### Work on a project
+
+Real runs need a [model account](docs/guide/providers-and-models.md#sign-in) and consume quota or incur charges. The default Team sandbox needs the [Windows helper](native/sandbox-helper/README.md), macOS `sandbox-exec` or usable Linux `bwrap`. Back up your project first. Team writes each verified milestone back as it passes.
+
+```sh
 node bin/scranton.js login chatgpt
 node bin/scranton.js accounts
+node bin/scranton.js doctor --workspace ~/projects/my-app --hive ~/scranton-hive
+node bin/scranton.js run "Add a small feature with tests" --workspace ~/projects/my-app --hive ~/scranton-hive
 ```
 
-On Windows, use `npm.cmd` instead of `npm`. Choose a different [sign-in method](docs/guide/providers-and-models.md#sign-in) if you do not use ChatGPT. Team roles use Automatic unless configured. To pin a role model, for example:
+In a second terminal, point either dashboard at that same Hive. For the browser dashboard, first [build the UI](docs/guide/development.md) with `npm run ui:install` and `npm run ui:build`, then use `visualize` and visit `http://127.0.0.1:1725`.
 
 ```sh
-node bin/scranton.js agent set-model dwight --provider openai --model gpt-6.2-sol --hive .scranton-hive
+node bin/scranton.js dashboard --hive ~/scranton-hive
+node bin/scranton.js visualize --hive ~/scranton-hive
 ```
 
-Replace the workspace path with your own project. Back it up first: verified Team changes are written back as each milestone passes, and real runs use model quota or incur charges.
+### Save an objective across attempts
+
+[Goal mode](docs/guide/cli-reference.md#goal-mode) uses a dedicated Team chat in the project registry. Give QA an outcome it can verify on the integrated project. Use the same data folder for setup, status and any later resume.
 
 ```sh
-node bin/scranton.js doctor --workspace ~/projects/my-app --hive .scranton-hive
-node bin/scranton.js run "Add a small feature with tests" --workspace ~/projects/my-app --hive .scranton-hive --sandbox scranton
+node bin/scranton.js doctor --data ~/scranton-data --workspace ~/projects/my-app
+node bin/scranton.js goal start "Preserve quoted fields in CSV exports and add regression tests" --data ~/scranton-data --workspace ~/projects/my-app --goal-tokens 250000
+node bin/scranton.js goal status --data ~/scranton-data --workspace ~/projects/my-app
+node bin/scranton.js goal undo-preview --data ~/scranton-data --workspace ~/projects/my-app
 ```
 
-Or open `node bin/scranton.js` with no arguments in your project folder for an interactive full-screen session: type a request, answer approvals in the same box, and keep chatting in one chat (see the [CLI reference](docs/guide/cli-reference.md#interactive-session)).
+To require a particular Node test, add `--expect-test "quotes=exports quoted fields"` when you start the goal. The final QA check must link that exact passing title to its test command. On the local desktop or web dashboard, **View goal** shows the attempts, unresolved checks and recovery instructions. [Preview undo](docs/guide/restore-points.md#preview-a-goal) checks for later edits before you change any files.
 
-From a second terminal in the same checkout, open the terminal dashboard or start the read-only web dashboard at `http://127.0.0.1:1725`:
-
-```sh
-node bin/scranton.js dashboard --hive .scranton-hive
-node bin/scranton.js visualize --hive .scranton-hive
-```
-
-Want to try it without a model call? Run `node bin/scranton.js demo --hive .scranton-hive` instead. It uses scripted responses and is not a sandbox test.
+For an [interactive session](docs/guide/cli-reference.md#interactive-session), run `node bin/scranton.js --data ~/scranton-data --workspace ~/projects/my-app`. Use `/doctor` to check setup, `/model` to choose role models and `/goal status` to inspect the saved goal. Team roles use Automatic by default.
 
 ## Documentation
 
 | Guide | Covers |
 | --- | --- |
+| [Scranton review](docs/SCRANTON-REVIEW.md) | Strengths, distinctive features, workflow choices and improvement priorities |
 | [Getting started](docs/guide/getting-started.md) | Source prerequisites, first run, demos, and troubleshooting |
 | [Providers and models](docs/guide/providers-and-models.md) | Sign-in, Automatic, custom providers, and credential storage |
 | [Projects, chats, and context](docs/guide/projects-chats-context.md) | Registry, follow-ups, context budgets, and repository instructions |
 | [Team roles and gates](docs/guide/team-roles-gates.md) | Integration, custom roles, prompts, and human decisions |
 | [Pipeline](docs/guide/pipeline.md) | Plans, check evidence, and delivery |
+| [Tasks without a project](docs/guide/tasks.md) | Check, troubleshoot, or configure the computer with the Assistant |
 | [Sandboxes and approvals](docs/guide/sandbox-and-approvals.md) | Execution modes, external file access, and tool approvals |
 | [Dreaming](docs/guide/memory-dreaming.md) | Local project memory and optional reviewed reflection |
 | [Pipeline skills](docs/guide/skills.md) | Per-project instructions learned and tested from past Pipeline runs |
@@ -162,7 +178,7 @@ Want to try it without a model call? Run `node bin/scranton.js demo --hive .scra
 
 ## Status and limits
 
-- **macOS and Linux packages have automated CI verification only:** native builds, sandbox tests, and packaged app-server and Pipeline smoke tests. They have not been installed and tested on real machines. Installation, Linux desktop GUI behavior, and the macOS and Linux update flows are unverified.
+- **Desktop verification.** The Linux x64 AppImage passed a project run, automatic update from 0.9.0 to 0.10.0 and removal on Arch Linux. APT installed, upgraded and removed the DEB in isolated Ubuntu environments on x64 and emulated arm64. Full lifecycle checks on native macOS and Linux arm64 remain open. See [results by package](docs/DESKTOP-VERIFICATION.md).
 - **Dictation** is Windows-only. **Pipeline's Scranton sandbox** runs on Windows and Linux (bubblewrap); on macOS, Pipeline needs Docker or explicit trusted host execution. Team uses Seatbelt on macOS and needs `bwrap` on Linux. See the [isolation limits](docs/ISOLATION.md); Windows Low mode does not block network access.
 
 ## Development

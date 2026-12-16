@@ -140,7 +140,7 @@ test('request-file byte boundary is 262144, including whitespace outside JSON', 
 // Regression anchors: runCli positional conflict and non-run refusal.
 test('request-file cannot be combined with a positional and cannot be used on other commands', async (t) => {
   const f = fixture(t), raw = JSON.stringify({ v: 1, request: 'Goal' });
-  for (const args of [['run', 'Positional'], ['run', ''], ['agent', 'dwight'], ['demo'], ['context', 'show']]) {
+  for (const args of [['run', 'Positional'], ['run', ''], ['agent', 'dwight', 'Positional'], ['demo'], ['context', 'show']]) {
     const result = await f.invoke(raw, args); assert.equal(result.code, 2); assert.doesNotMatch(result.output, /Invalid request file/);
   }
   assert.deepEqual(f.calls, []);

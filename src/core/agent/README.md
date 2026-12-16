@@ -51,6 +51,22 @@ agent_state at its last phase; terminal workflow status is authoritative. `kill(
 reports `interrupted`; `abort()` reports `aborted`. Compaction failures are warnings, not
 failed answers; history is retained and overflow trimming still retries.
 
+`onToolEnd` receives the tool name, `isError` and `uncertain`. For shell tools it also
+receives a numeric `exitCode` when the executor has one. Denial before launch and
+interruption can leave that field absent. A single consistent Node spec or TAP
+summary supplies optional `tests` counts (total, passed, failed, cancelled, skipped
+and todo). The callback omits command text and output.
+
+For final goal QA only, the callback can also supply `testHashes` for passing
+Node test titles in spec or TAP output. When the shell output is clipped, the
+callback supplies `truncated: true` and omits the hashes. The verifier compares
+hashes in memory to `testName` and `--expect-test`. The goal checkpoint keeps
+the cited title and match result. It omits the hashes and other observed titles.
+
+Final goal verification sets `numberShellRequests`. Its shell tool results in
+model context and durable history start with `[shell #1]`, `[shell #2]` and so
+on, including denials. Other tool results and ordinary runs keep their format.
+
 The result also reports `contextTokens` (tokens of the last model request, the number the
 compaction check uses), `contextWindow` and `turns`. To continue an earlier conversation, pass
 `messages`: that invocation's `readAgentHistory` plus one new user message, with the same

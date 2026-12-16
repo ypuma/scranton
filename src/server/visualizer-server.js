@@ -17,6 +17,8 @@ const DEFAULT_PORT = 1725;
 const DEFAULT_HOST = '127.0.0.1';
 const POLL_MS = 300;
 const PING_MS = 15000;
+// WebKit can buffer the last read and still be rendering at the first heartbeat.
+const QUIET_PING_MS = 900;
 const READ_CHUNK = 1024 * 1024;
 const HEAD_BYTES = 64;
 const IDLE_STATE = { v: 1, status: 'idle' };
@@ -220,7 +222,7 @@ export function createHiveContext({ hive, control }) {
   const eventsFile = path.join(hive, 'events.jsonl');
   const stateFile = path.join(hive, 'state.json');
   const controller = control ? createControl({ hive, ...control }) : null;
-  const clients = new Set(); // { res, tail, ping }
+  const clients = new Set(); // { res, tail, ping, quietPing }
   let watcher = null;
   let pollTimer = null;
   let closed = false;
@@ -263,6 +265,7 @@ export function createHiveContext({ hive, control }) {
     if (!clients.delete(c)) return;
     c.tail.closed = true;
     clearInterval(c.ping);
+    clearTimeout(c.quietPing);
     if (clients.size === 0) stopWatching();
   }
 
@@ -276,11 +279,23 @@ export function createHiveContext({ hive, control }) {
     if (req.method === 'HEAD') return res.end();
     res.socket?.setNoDelay(true);
     res.write('retry: 2000\n\n');
+    const ping = () => {
+      if (res.writable && !res.writableNeedDrain) res.write(': ping\n\n');
+    };
+    let remaining = 0;
+    const quietPing = () => {
+      ping();
+      if (--remaining > 0 && !tail.closed) c.quietPing.refresh();
+    };
     const tail = new EventTail(eventsFile, (line, obj) => {
+      if (tail.closed) return;
       const id = Number.isFinite(obj.seq) ? `id: ${obj.seq}\n` : '';
       res.write(`${id}data: ${line}\n\n`);
+      remaining = 2;
+      if (c.quietPing) c.quietPing.refresh();
+      else c.quietPing = setTimeout(quietPing, QUIET_PING_MS);
     });
-    const c = { res, tail, ping: setInterval(() => res.write(': ping\n\n'), PING_MS) };
+    const c = { res, tail, ping: setInterval(ping, PING_MS), quietPing: null };
     clients.add(c);
     const done = () => removeClient(c);
     res.on('close', done);

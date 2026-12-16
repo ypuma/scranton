@@ -1,5 +1,8 @@
 import { emptyUsage, foldUsage, amount } from './usage.js';
 export const AGENT_IDS = ['michael', 'dwight', 'oscar', 'hank', 'angela'];
+// The Assistant runs task chats alone; it is built in but never part of a Team or Pipeline run.
+export const ASSISTANT_ID = 'pam';
+export const BUILTIN_AGENT_IDS = [...AGENT_IDS, ASSISTANT_ID];
 
 export function emptyAgents(now = new Date().toISOString()) {
   return Object.fromEntries(

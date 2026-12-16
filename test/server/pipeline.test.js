@@ -86,13 +86,38 @@ test('Pipeline HTTP happy path, exact gates, summaries, artifacts, incremental e
   assert.equal(fs.existsSync(path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline')), false);
 });
 
-test('Pipeline wrong-engine guards and nested validation fail before execution', async (t) => {
+test('a project chat admits either engine and a pending Pipeline gate blocks Team', async (t) => {
   const f = await setup(t);
-  for (const suffix of ['/runs', '/chat', '/hitl', '/stop', '/release', '/runs/stop', '/runs/release']) {
+  for (const suffix of ['/chat', '/hitl', '/stop', '/release', '/runs/stop', '/runs/release']) {
     const r = await f.req(f.route() + suffix, {}); assert.equal(r.code, 409); assert.equal(r.value.error, 'This chat uses the pipeline engine');
   }
-  assert.equal((await f.req(f.route(2) + '/pipeline')).value.error, 'This chat does not use the pipeline engine');
-  assert.equal((await f.req(f.route(2) + '/pipeline/runs', { task: 'demo', demo: true })).code, 409);
+  assert.deepEqual((await f.req(f.route(2) + '/pipeline')).value.runs, []);
+  const id = await f.start({ task: 'demo', demo: true }, 2);
+  const gate = await f.wait(id, 'awaiting_approval', 2);
+  const team = { request: 'Coordinate multiple agents', demo: { scenario: 'happy', delayMs: 1 }, sandbox: 'host', trustedHost: true };
+  const blocked = await f.req(f.route(2) + '/runs', team);
+  assert.equal(blocked.code, 409, JSON.stringify(blocked));
+  assert.match(blocked.value.error, /non-terminal Pipeline run/);
+  const reject = await f.req(f.runRoute(id, 2) + '/decision', { gate: 'plan', digest: gate.status.pending.digest, decision: 'reject' });
+  assert.equal(reject.code, 202);
+  await f.wait(id, 'rejected', 2);
+  const started = await f.req(f.route(2) + '/runs', team);
+  assert.equal(started.code, 202, JSON.stringify(started));
+  const chat = f.registry.getChat(f.project.id, f.chats[2].id);
+  assert.equal(chat.engine, undefined);
+  assert.equal(chat.mixed, true);
+  assert.equal((await f.req(`${f.route(2)}/pipeline/runs`, { task: 'while Team runs', demo: true })).code, 409);
+  assert.equal((await f.req(`/api/projects/${f.project.id}/chats/remove`, { id: chat.id })).code, 409);
+  assert.equal((await f.req(f.runRoute(id, 2))).value.status.status, 'rejected');
+  const deadline = Date.now() + 30000;
+  while ((await f.req(f.route(2) + '/control')).value.run && Date.now() < deadline) await sleep(30);
+  const teamRuns = (await f.req(f.route(2) + '/runs')).value.runs;
+  assert.equal(teamRuns.length, 1);
+  const followup = await f.start({ task: 'Fix the parser test', demo: true }, 2);
+  await f.wait(followup, 'awaiting_approval', 2);
+  const summary = (await f.req('/api/projects')).value.projects[0].chats.find(row => row.id === chat.id);
+  assert.deepEqual([summary.engine, summary.mixed, summary.runs], ['pipeline', true, 3]);
+  assert.equal((await f.req(f.route(2) + '/runs')).value.runs[0].runId, teamRuns[0].runId);
   for (const body of [{ task: '', demo: true }, { task: 'x', nope: 1 }, { task: 'x', sandbox: { mode: 'host', trustHost: false } }, { task: 'x', sandbox: { mode: 'docker', nope: true } }, { task: 'x', checks: [{ id: 't', kind: 'test', command: 'node', key }] }, { task: 'x', checks: [{ id: 't', kind: 'invalid', command: 'node' }] }]) assert.ok([400, 409].includes((await f.req(f.route() + '/pipeline/runs', body)).code));
 });
 

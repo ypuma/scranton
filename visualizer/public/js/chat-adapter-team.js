@@ -298,15 +298,16 @@ function detail(runId, events, { state, listed, outbox }) {
   return out;
 }
 
-// One run of the run list as it reads before its events are loaded: what was asked and what came back.
-function digest(run) {
+// One run of the run list as it reads before its events are loaded: what was asked and what came back. from: who
+// writes a chat's replies (the Planner; the Assistant in a task chat), as the run list does not say it.
+function digest(run, from = 'michael') {
   const out = [{ id: `req-${run.runId}`, runId: run.runId, kind: 'request', ts: run.startedAt ?? '', who: YOU, ...cleanText(run.goal, REQUEST_TEXT_MAX) }];
   const kind = REPLY_KINDS.includes(run.reply?.kind) ? run.reply.kind : 'summary';
   const body = cleanText(run.reply ? run.reply.text : run.summary || (OUTCOME[run.status] ? `Run ${run.status}` : ''));
   if (!body.text.trim()) return out;
   out.push({
     id: `rep-${run.runId}`, runId: run.runId, kind: 'reply', ts: run.endedAt ?? run.startedAt ?? '',
-    who: kind === 'summary' ? SYSTEM : sender('michael', null), context: OUTCOME[run.status] ?? '',
+    who: kind === 'summary' ? SYSTEM : sender(from, null), context: OUTCOME[run.status] ?? '',
     text: body.text, truncated: body.truncated || run.reply?.truncated === true,
     tone: OUTCOME[run.status] ? (run.status === 'success' ? 'ok' : 'fail') : null, replyKind: kind,
   });
@@ -316,8 +317,9 @@ function digest(run) {
 // events: Contract v1 events of any number of runs (the run on screen, earlier runs whose events were loaded).
 // state: the reducer state of the run on screen. runs: the chat's run list (scope.js parseRuns), oldest first.
 // outbox: messages this page sent that the stream has not echoed yet ([{ id, runId, to, text, delivery, ts, stale }]).
+// replyFrom: who writes the replies of a listed run without events ('pam' in a task chat).
 // -> Entry[] of the whole conversation, oldest first. A listed run without events is its request and its reply.
-export function teamChatAdapter({ events = [], state = null, runs = [], outbox = [] } = {}) {
+export function teamChatAdapter({ events = [], state = null, runs = [], outbox = [], replyFrom = 'michael' } = {}) {
   const byRun = new Map();
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || typeof e !== 'object' || typeof e.type !== 'string' || typeof e.runId !== 'string' || !e.runId) continue;
@@ -329,5 +331,5 @@ export function teamChatAdapter({ events = [], state = null, runs = [], outbox =
   const pending = Array.isArray(outbox) ? outbox : [];
   return order.flatMap((runId) => (byRun.has(runId)
     ? detail(runId, byRun.get(runId), { state, listed: listed.get(runId) ?? null, outbox: pending })
-    : digest(listed.get(runId))));
+    : digest(listed.get(runId), replyFrom)));
 }

@@ -199,6 +199,81 @@ test('Pi options and legacy execution callbacks fail explicitly without launchin
   assert.equal(result.ok, false); assert.match(result.failure.message, /Pi settings/); assert.equal(s.llm.calls.length, 0);
 });
 
+test('shell completion callbacks give the observed exit code without the command or its output', async t => {
+  const shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  const results = [];
+  const s = await setup(t, [
+    { toolCalls: [call(shell, { command: 'check it' }), call(shell, { command: 'check again' }, 'c2')] },
+    { text: 'Recorded the results. [TASK_COMPLETE]' }
+  ], {
+    agentConfig: { tools: [shell] },
+    onToolEnd: result => results.push(result),
+    spawn() {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      queueMicrotask(() => { child.stdout.end('private output'); child.stderr.end(); child.emit('close', results.length ? 0 : 7); });
+      return child;
+    },
+  });
+  assert.equal((await s.start().done).ok, true);
+  assert.deepEqual(results, [
+    { tool: shell, isError: true, uncertain: false, exitCode: 7 },
+    { tool: shell, isError: false, uncertain: false, exitCode: 0 }
+  ]);
+  assert.equal(s.llm.calls[1].context.messages.at(-1).content, 'private output');
+});
+
+test('final QA can cite shell numbers across turns without counting other tools', async t => {
+  const shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  const s = await setup(t, [
+    { toolCalls: [call(shell, { command: 'first' })] },
+    { toolCalls: [call('ls', { path: '.' }, 'scan'), call(shell, { command: 'second' }, 'last')] },
+    { text: 'Recorded. [TASK_COMPLETE]' }
+  ], {
+    agentConfig: { tools: [shell, 'ls'] }, numberShellRequests: true,
+    approvals: { tools: [shell], timeoutSeconds: 0.01 }
+  });
+  const runner = s.start();
+  assert.equal((await runner.done).ok, true);
+  const outputs = s.llm.calls[2].context.messages.filter(m => m.role === 'toolResult');
+  assert.match(outputs[0].content, /^\[shell #1\]\nTool approval denied/);
+  assert.doesNotMatch(outputs[1].content, /\[shell #/);
+  assert.match(outputs[2].content, /^\[shell #2\]\nTool approval denied/);
+  assert.deepEqual((await readAgentHistory(s.runtime, runner.workflowId)).filter(m => m.role === 'toolResult'), outputs);
+});
+
+test('observed test counts need one consistent Node summary and omit all raw output', async t => {
+  const shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  const tap = '# tests 0\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n';
+  const spec = ['tests 3', 'suites 0', 'pass 2', 'fail 0', 'cancelled 0', 'skipped 1', 'todo 0', 'duration_ms 0.1']
+    .map(line => '\x1b[34mℹ ' + line + '\x1b[0m\r\n').join('');
+  const output = [tap, spec, tap + spec, '# tests 3\n# pass 2\n# fail 0\n', 'tests 34', '# tests 2\n# pass 1\n# fail 1\n'];
+  const results = [];
+  const s = await setup(t, [
+    { toolCalls: output.map((_, i) => call(shell, { command: 'check' }, 'check' + i)) },
+    { text: 'Recorded. [TASK_COMPLETE]' }
+  ], {
+    agentConfig: { tools: [shell] },
+    onToolEnd: result => results.push(result),
+    spawn() {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end('private output\n' + output[results.length]);
+        child.stderr.end(); child.emit('close', results.length === output.length - 1 ? 1 : 0);
+      });
+      return child;
+    },
+  });
+  assert.equal((await s.start().done).ok, true);
+  const zero = { total: 0, passed: 0, failed: 0, cancelled: 0, skipped: 0, todo: 0 };
+  assert.deepEqual(results.map(r => r.tests), [
+    zero, { ...zero, total: 3, passed: 2, skipped: 1 }, undefined, undefined, undefined,
+    { ...zero, total: 2, passed: 1, failed: 1 }
+  ]);
+  assert.doesNotMatch(JSON.stringify(results), /private output|# tests|duration_ms/);
+});
+
 test('shell spawn receives the workspace and sanitized environment', async t => {
   const shell = process.platform === 'win32' ? 'powershell' : 'bash';
   let launches = 0;

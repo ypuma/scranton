@@ -3,7 +3,7 @@
 import { stripBidi, formatWhen } from './format.js';
 import {
   normalizeExecution, normalizeWorkflow, workflowText, displayName, roleTitle, theName, AGENT_IDS, GATE_ROLES, LEGACY_GATES, ROLE_ID_RE,
-  breakerTitle,
+  breakerTitle, ASSISTANT_ID,
 } from './state.js';
 import { PERMISSIONS, PERMISSION_DEFAULT, permissionOf } from './access.js';
 
@@ -166,15 +166,17 @@ function parseAgentList(v) {
   const out = [];
   for (const a of v) {
     if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !ROLE_ID_RE.test(a.id) || out.some((x) => x.id === a.id)) continue;
-    const builtin = AGENT_IDS.includes(a.id);
+    // the Assistant of task chats is built in too, and never a gate of a Team run whatever the server sends
+    const assistant = a.id === ASSISTANT_ID;
+    const builtin = AGENT_IDS.includes(a.id) || assistant;
     out.push({
       id: a.id,
       // a built-in agent is called what the table says, whatever the server sends
       name: builtin ? displayName(a.id) : str(a.name) || a.id,
       title: builtin ? roleTitle(a.id) : str(a.title),
-      kind: ['planner', 'developer', 'gate'].includes(a.kind) ? a.kind : GATE_ROLES.includes(a.id) || !builtin ? 'gate' : a.id === 'michael' ? 'planner' : 'developer',
+      kind: assistant ? 'assistant' : ['planner', 'developer', 'gate'].includes(a.kind) ? a.kind : GATE_ROLES.includes(a.id) || !builtin ? 'gate' : a.id === 'michael' ? 'planner' : 'developer',
       builtin,
-      gate: builtin ? GATE_ROLES.includes(a.id) : a.gate !== false,
+      gate: assistant ? false : builtin ? GATE_ROLES.includes(a.id) : a.gate !== false,
       passKeyword: str(a.passKeyword) || null,
       failKeyword: str(a.failKeyword) || null,
     });
@@ -242,9 +244,9 @@ export function parseControl(doc) {
     exitCode: le.exitCode,
     finishedAt: str(le.finishedAt) || null,
     outputTail: str(le.outputTail),
-    // not in Control API v1 yet: used when the server sends them
     runId: str(le.runId) || null,
     startedAt: str(le.startedAt) || null,
+    finishedSeq: Number.isSafeInteger(le.finishedSeq) && le.finishedSeq > 0 ? le.finishedSeq : null,
   } : null;
   const ph = doc.pendingHuman;
   const pendingHuman = run && ph && typeof ph === 'object' && Number.isInteger(ph.requestSeq) ? {
@@ -616,10 +618,14 @@ export function runGone(control, state) {
   return exitOwner(control.lastExit, state) === 'run';
 }
 
-// runGone once a run_finished still on its way over the event stream has had time to arrive, so the
-// header only says "exited" for a run that really ended without one.
+// The saved run can be ahead of the event stream even after the exit grace period.
+function awaitingFinish(exit, state) {
+  return Boolean(exit?.runId && exit.finishedSeq && (!state?.runId ||
+    (exit.runId === state.runId && exit.finishedSeq > state.lastSeq)));
+}
+
 export function runInterrupted(control, state, now = Date.now()) {
-  return runGone(control, state) && exitSettleLeft(control.lastExit, now) === 0;
+  return runGone(control, state) && !awaitingFinish(control.lastExit, state) && exitSettleLeft(control.lastExit, now) === 0;
 }
 
 // The child exited non-zero without a run_finished of its own: its output tail explains why.
@@ -627,7 +633,7 @@ export function exitToShow(control, state, dismissedKey = null, now = Date.now()
   const le = control?.lastExit;
   if (!control?.enabled || control.run || !le || le.exitCode === 0 || !le.outputTail.trim()) return null;
   if (exitKey(le) === dismissedKey) return null;
-  if (exitSettleLeft(le, now) > 0) return null;
+  if (exitSettleLeft(le, now) > 0 || awaitingFinish(le, state)) return null;
   const owner = exitOwner(le, state);
   if (owner === 'earlier') return null;
   if (owner === 'run' && state.result) {

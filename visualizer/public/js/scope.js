@@ -3,7 +3,9 @@
 // replay of an archived run, when the follow-up composer may start a run, and the request bodies. No DOM.
 import { stripBidi } from './format.js';
 import { reduceAll } from './state.js';
-import { buildRunRequest, isAbsolutePath, responseError, clip } from './control.js';
+import { buildRunRequest, isAbsolutePath, responseError, clip, REQUEST_MAX } from './control.js';
+import { PERMISSIONS } from './access.js';
+import { ASSISTANT_ID } from './state.js';
 
 // The contract's project id; chat ids are left a little looser, but never contain "/" or start with a dot.
 export const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -25,6 +27,12 @@ export const CHAT_STATUS = {
 };
 // A chat in one of these has a live run: it cannot be removed and takes no follow-up.
 export const ALIVE_STATUSES = new Set(['running', 'needs_human']);
+// The reserved scope of task chats (docs/CONTROL.md "Task chats"): they belong to no project. Their chat routes are
+// /api/projects/tasks/chats/...; the page never shows them as a project.
+export const TASKS_ID = 'tasks';
+export const isTaskScope = (scope) => scope?.project === TASKS_ID;
+// what the sidebar says when there is no task chat yet
+export const TASKS_EMPTY = 'One instruction for this computer: troubleshooting, setup, a thorough check. No project needed.';
 
 // The unscoped routes of a server without /api/projects (and of the single hive it serves).
 const LEGACY = {
@@ -46,8 +54,14 @@ function decode(part) {
   }
 }
 
-// '#/p/<project>/c/<chat>' or '#/p/<project>' -> { project, chat } (chat null), anything else -> null
+// '#/p/<project>/c/<chat>' or '#/p/<project>' -> { project, chat } (chat null), '#/t/<chat>' -> a task chat
+// { project: 'tasks', chat }, anything else -> null
 export function parseHash(hash) {
+  const t = /^#?\/t\/([^/?#]+)\/?$/.exec(typeof hash === 'string' ? hash : '');
+  if (t) {
+    const chat = decode(t[1]);
+    return chat && CHAT_ID_RE.test(chat) ? { project: TASKS_ID, chat } : null;
+  }
   const m = /^#?\/p\/([^/?#]+)(?:\/c\/([^/?#]+))?\/?$/.exec(typeof hash === 'string' ? hash : '');
   if (!m) return null;
   const project = decode(m[1]);
@@ -59,6 +73,7 @@ export function parseHash(hash) {
 
 export function hashFor(scope) {
   if (!scope?.project) return '';
+  if (isTaskScope(scope)) return scope.chat ? `#/t/${enc(scope.chat)}` : '';
   return scope.chat ? `#/p/${enc(scope.project)}/c/${enc(scope.chat)}` : `#/p/${enc(scope.project)}`;
 }
 
@@ -115,11 +130,18 @@ function parseChat(c) {
     status: CHAT_STATUSES.includes(c.status) ? c.status : 'idle',
     updatedAt: str(c.updatedAt) || null,
     runs: count(c.runs),
+    ...(c.mixed === true ? { mixed: true } : {}),
     // absent = the agent team; the server already maps a pipeline chat's status (pipeline-contract section 9)
     ...(c.engine === 'pipeline' ? { engine: 'pipeline' } : {}),
   };
 }
 
+function parseChats(list) {
+  const ids = new Set();
+  return (Array.isArray(list) ? list : []).map(parseChat).filter((c) => c && !ids.has(c.id) && ids.add(c.id));
+}
+
+// A task chat runs on the team's event stream and chat routes, so its engine is the team's; isTaskScope tells it apart.
 export const chatEngine = (doc, scope) => (findChat(doc, scope)?.engine === 'pipeline' ? 'pipeline' : 'team');
 
 // -> { mode, maxConcurrentRuns, running, projects } or null when the answer is not a projects document
@@ -130,18 +152,25 @@ export function parseProjects(doc) {
   const seen = new Set();
   const projects = [];
   for (const p of doc.projects) {
-    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !PROJECT_ID_RE.test(p.id) || seen.has(p.id)) continue;
+    // the reserved task scope is never a project, whatever a server lists
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !PROJECT_ID_RE.test(p.id) || p.id === TASKS_ID || seen.has(p.id)) continue;
     seen.add(p.id);
-    const ids = new Set();
-    const chats = (Array.isArray(p.chats) ? p.chats : []).map(parseChat).filter((c) => c && !ids.has(c.id) && ids.add(c.id));
-    projects.push({ id: p.id, name: str(p.name).trim() || p.id, workspace: str(p.workspace), chats });
+    const chats = parseChats(p.chats);
+    const goal = mode === 'registry' && chats.some(c => c.id === p.goalChatId) ? { goalChatId: p.goalChatId } : {};
+    projects.push({ id: p.id, name: str(p.name).trim() || p.id, workspace: str(p.workspace), chats, ...goal });
   }
+  // Registry only; null: no task chats on this server (Single mode, or a server from before them)
+  const t = doc.tasks;
+  const tasks = mode === 'registry' && t && typeof t === 'object' && Array.isArray(t.chats)
+    ? { chats: parseChats(t.chats).map((c) => ({ ...c, engine: 'task' })) } : null;
   return {
     mode,
     maxConcurrentRuns: Number.isInteger(doc.maxConcurrentRuns) && doc.maxConcurrentRuns > 0 ? doc.maxConcurrentRuns : null,
     running: count(doc.running),
     projects,
+    tasks,
     // where a project without a folder of its own is created; a server from before it sends none
+    git: doc.git === true,
     projectsRoot: typeof doc.projectsRoot === 'string' && doc.projectsRoot.length <= 1024 && isAbsolutePath(str(doc.projectsRoot)) ? str(doc.projectsRoot) : null,
   };
 }
@@ -151,7 +180,8 @@ export function findProject(doc, id) {
 }
 
 export function findChat(doc, scope) {
-  return findProject(doc, scope?.project)?.chats.find((c) => c.id === scope?.chat) ?? null;
+  const chats = isTaskScope(scope) ? doc?.tasks?.chats : findProject(doc, scope?.project)?.chats;
+  return chats?.find((c) => c.id === scope?.chat) ?? null;
 }
 
 const recency = (c) => Date.parse(c.updatedAt ?? '') || 0;
@@ -161,9 +191,12 @@ function latestChat(chats) {
 }
 
 // The scope to show for what the hash asks for: that chat when it exists, else the project's most recent chat,
-// else the most recent chat anywhere. -> { project, chat } (chat null for a project without chats) or null
+// else the most recent chat anywhere, task chats included. -> { project, chat } (chat null for a project without
+// chats) or null
 export function pickScope(doc, wanted = null) {
-  if (!doc?.projects.length) return null;
+  const tasks = doc?.tasks?.chats ?? [];
+  if (!doc || (!doc.projects.length && !tasks.length)) return null;
+  if (isTaskScope(wanted) && findChat(doc, wanted)) return { project: TASKS_ID, chat: wanted.chat };
   const project = findProject(doc, wanted?.project);
   if (project) {
     if (wanted.chat && project.chats.some((c) => c.id === wanted.chat)) return { project: project.id, chat: wanted.chat };
@@ -171,7 +204,7 @@ export function pickScope(doc, wanted = null) {
     return { project: project.id, chat: c?.id ?? null };
   }
   let best = null;
-  for (const p of doc.projects) {
+  for (const p of [...doc.projects, { id: TASKS_ID, chats: tasks }]) {
     const c = latestChat(p.chats);
     if (c && (!best || recency(c) > recency(best.c))) best = { p, c };
   }
@@ -182,7 +215,8 @@ export function pickScope(doc, wanted = null) {
 // moves the page. A project shown without a chat stays put when a chat appears in it, e.g. one being created.
 export function scopeGone(doc, s) {
   if (!doc) return false;
-  if (!s?.project) return doc.projects.length > 0;
+  if (!s?.project) return doc.projects.length > 0 || Boolean(doc.tasks?.chats.length);
+  if (isTaskScope(s)) return !findChat(doc, s);
   const project = findProject(doc, s.project);
   return !project || (Boolean(s.chat) && !project.chats.some((c) => c.id === s.chat));
 }
@@ -216,13 +250,22 @@ export function sidebarModel(doc, current = null, { collapsed = new Set() } = {}
     attention += waiting;
     return {
       id: p.id, name: p.name, workspace: p.workspace, chats, waiting, running,
+      ...(p.goalChatId ? { goalChatId: p.goalChatId } : {}),
       current: current?.project === p.id,
       expanded: !collapsed.has(p.id),
       removeBlock: removeBlock(single, running > 0),
     };
   });
+  // task chats: their own list, never a project row
+  const tasks = doc.tasks ? doc.tasks.chats.map((c) => {
+    const here = isTaskScope(current) && current.chat === c.id;
+    const alive = ALIVE_STATUSES.has(c.status);
+    const needs = c.status === 'needs_human' && !here;
+    if (needs) attention += 1;
+    return { ...c, ...CHAT_STATUS[c.status], current: here, attention: needs, alive, removeBlock: removeBlock(false, alive) };
+  }) : null;
   return {
-    mode: doc.mode, single, canCreate: !single, projects, attention,
+    mode: doc.mode, single, canCreate: !single, projects, tasks, attention,
     running: doc.running, maxConcurrentRuns: doc.maxConcurrentRuns,
   };
 }
@@ -339,6 +382,29 @@ export function composerGate({ scoped, enabled, mode, replaying, chatStatus = 'i
 // A chat's workspace is its project's, so a follow-up never sends one.
 export function buildFollowUp({ goal, models = {}, execution = {} } = {}, control) {
   return buildRunRequest({ ...execution, request: goal, workspace: '', demo: false, models }, control);
+}
+
+// POST /api/projects/tasks/chats/:c/runs takes only request, models.pam, permissions and the sandbox fields
+// (docs/CONTROL.md "Task chats"): no workspace, workflow, plan, lead or demo. Sandboxed is the server's default, so
+// only host execution is sent, and only with the acknowledgement.
+// form: { request, model: { provider, model } | null, permissions, host, trusted } -> { body } or { error, field }
+export const HOST_ACK_ERROR = 'Confirm that the Assistant may run commands directly on this computer, or turn off Run on this computer.';
+export function buildTaskRun({ request, model = null, permissions, host = false, trusted = false } = {}) {
+  const r = raw(request).trim();
+  if (!r) return { error: 'Write the instruction for the Assistant.', field: 'request' };
+  if (r.length > REQUEST_MAX) return { error: `The instruction is ${r.length} characters; the limit is ${REQUEST_MAX}.`, field: 'request' };
+  const body = { request: r };
+  if (model?.provider && model?.model) body.models = { [ASSISTANT_ID]: { provider: model.provider, model: model.model } };
+  if (permissions !== undefined) {
+    if (!PERMISSIONS.includes(permissions)) return { error: 'Pick Ask, Auto-approve or Bypass for the permissions.', field: 'permissions' };
+    body.permissions = permissions;
+  }
+  if (host) {
+    if (trusted !== true) return { error: HOST_ACK_ERROR, field: 'trustedHost' };
+    body.sandbox = 'host';
+    body.trustedHost = true;
+  }
+  return { body };
 }
 
 // POST /api/projects -> { body } or { error, field }

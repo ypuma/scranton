@@ -12,11 +12,13 @@ Choose your package from the [latest release](https://github.com/ypuma/scranton/
 - **macOS 13.5 or later (Apple Silicon only; no Intel build):** Open `Scranton_<version>_aarch64.dmg` and copy Scranton to Applications before launching. The app is ad-hoc signed, not notarized, so Gatekeeper may block or warn. For a verified official download, after a blocked launch use **System Settings → Privacy & Security → Open Anyway** if offered and permitted. Alternatively, remove quarantine from only the installed copy with `xattr -dr com.apple.quarantine /Applications/Scranton.app`. This does not fix a corrupt download or an invalid signature.
 - **Linux x64 or arm64:** On Debian-based distributions, install `Scranton_<version>_amd64.deb` (x64) or `Scranton_<version>_arm64.deb` (arm64) with your package manager. Alternatively, download `Scranton_<version>_amd64.AppImage` (x64) or `Scranton_<version>_aarch64.AppImage` (arm64), make it executable (`chmod +x`), and run it. The AppImage needs FUSE; if FUSE is unavailable, launch the file with `--appimage-extract-and-run`.
 
-macOS and Linux packages have only been verified in automated CI: native builds, sandbox tests, and packaged app-server and Pipeline smoke tests. They have not been installed and tested on real machines. Installation, Linux desktop GUI behavior, and the macOS and Linux update flows are unverified.
+The Linux x64 AppImage passed a project run, automatic update from 0.9.0 to 0.10.0 and removal on Arch Linux. APT installed, upgraded and removed the DEB in isolated Ubuntu environments on x64 and emulated arm64. The arm64 AppImage passed a headless manual upgrade under emulation. The full lifecycle on native Apple Silicon and Linux arm64 is still open. See [results by package](../DESKTOP-VERIFICATION.md).
+
+On Linux, versions 0.9.0 and 0.10.0 can report **Scranton startup failed** with **unknown path** if the desktop has no XDG Documents setting. Check `XDG_DOCUMENTS_DIR` in your desktop’s `user-dirs.dirs` file. Creating the folder alone did not resolve this in testing. The development launcher now uses `~/Documents` when the setting is unavailable.
 
 Keep Git available. Team uses Seatbelt on macOS and requires an installed, usable `bwrap` on Linux; the [Pipeline Scranton sandbox](pipeline.md#check-and-setup-sandboxes) also uses `bwrap` on Linux. [Dictation](voice.md) is Windows-only, and Pipeline runs on macOS need Docker or explicit trusted host execution. Host execution is not OS isolation.
 
-If the window lags on Linux, for example with a delay on the first keystroke, start the app with `WEBKIT_DISABLE_DMABUF_RENDERER=1` (add it to the `Exec=` line of its `.desktop` file, as `env WEBKIT_DISABLE_DMABUF_RENDERER=1 scranton`, to keep it). WebKitGTK's DMABUF renderer is the usual cause of this lag on NVIDIA's proprietary driver. If that does not help, try `WEBKIT_DISABLE_COMPOSITING_MODE=1` and report which one does.
+If the Linux window lags or exits after a “Failed to create GBM buffer” error, try `WEBKIT_DISABLE_DMABUF_RENDERER=1` before the launch command. For example, run `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Scranton_0.10.0_amd64.AppImage` from the directory containing that file. For a desktop entry, prefix the existing command in its `Exec=` line with `env WEBKIT_DISABLE_DMABUF_RENDERER=1`. If that does not help, try `WEBKIT_DISABLE_COMPOSITING_MODE=1` and report which setting worked.
 
 ## Dashboards
 
@@ -27,7 +29,7 @@ node bin/scranton.js visualize
 node bin/scranton.js visualize --control --workspace workspace
 ```
 
-The terminal and web dashboards use a dark, monochrome design. For a nondefault Hive, pass the same `--hive` used for the run. In Single mode, the HTTP server is read-only without `--control`; `--data` enables the project registry and control. Control requires a real loopback connection and a local Host header. POSTs require JSON and `X-Scranton-Client: 1`; scoped routes also enforce the client header on reads. CORS is not enabled. Do not expose the dashboard directly to a network. See [Events](../EVENTS.md) and the [Control API](../CONTROL.md) for event data, run/chat/approval controls, and recovery blockers.
+The web and desktop dashboards use a dark ink palette. Lilac marks the selected view and apricot marks primary actions. Turn off **Status colors** in Settings to use neutral status indicators. For a nondefault Hive, pass the same `--hive` used for the run. In Single mode, the HTTP server is read-only without `--control`; `--data` enables the project registry and control. Control requires a real loopback connection and a local Host header. POSTs require JSON and `X-Scranton-Client: 1`; scoped routes also enforce the client header on reads. CORS is not enabled. Do not expose the dashboard directly to a network. See [Events](../EVENTS.md) and the [Control API](../CONTROL.md) for event data, run/chat/approval controls, and recovery blockers.
 
 ## Phone relay
 

@@ -33,7 +33,7 @@ test('custom CRUD, deterministic starter, prompt reset, instructions and hardene
     assert.equal(fs.existsSync(path.join(settings, 'prompts', 'seclint.md')), false);
     assert.equal((await call('/api/agents', 'POST', definition)).status, 409);
     let catalog = (await call('/api/agents')).body;
-    assert.deepEqual(catalog.roles.map((r) => r.id), ['michael', 'dwight', 'oscar', 'hank', 'angela', 'seclint']);
+    assert.deepEqual(catalog.roles.map((r) => r.id), ['michael', 'dwight', 'oscar', 'hank', 'angela', 'pam', 'seclint']);
     assert.deepEqual(catalog.roles.at(-1).prompt.missingKeywords, []);
     assert.equal(catalog.roles.at(-1).prompt.source, 'builtin');
     assert.equal((await call('/api/agents/seclint', 'PATCH', { name: 'Updated', model: { provider: 'fake', model: 'saved' }, thinking: 'minimal' })).status, 200);

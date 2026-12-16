@@ -35,6 +35,20 @@ test('reset/restore hides both engines from own and sibling packs without hiding
   (await c.restore(p.id, team.id)); (await c.restore(p.id, pipe.id));
   assert.match(c.forTeam(p.id, empty.id).text, /TEAM-OLD/); assert.match(JSON.stringify(c.forPipeline(p.id, pipe.id)), /PIPE-OLD/);
 });
+test('a mixed chat supplies both histories to each engine with sibling sharing off', async (t) => {
+  const { registry, context, p, team, teamRun, pipelineRun } = fixture(t);
+  await context.configure(p.id, { crossChat: false });
+  teamRun(team, 'team1', 'Implement the milestone');
+  registry.updateChat(p.id, team.id, { engine: 'pipeline' });
+  assert.match(context.forPipeline(p.id, team.id).context.earlier.join(' '), /Implement the milestone/);
+  pipelineRun(team, 'pipe0001', 'Fix the parser', '2026-01-03T00:00:00Z');
+  registry.updateChat(p.id, team.id, { engine: 'team' });
+  const pack = context.forTeam(p.id, team.id).text;
+  assert.match(pack, /Implement the milestone/);
+  assert.match(pack, /Fix the parser/);
+  assert.equal((await context.status(p.id)).chats.find(c => c.id === team.id).turns, 2);
+  assert.equal(context.forPipeline(p.id, team.id).runs[0].task, 'Fix the parser');
+});
 test('crossChat off prevents receiving/providing siblings; other projects and removed chats never appear', async (t) => {
   const f = fixture(t), c = f.context; f.teamRun(f.team, 'run1', 'SAME-PROJECT'); f.teamRun(f.other, 'run2', 'FOREIGN-PROJECT');
   assert.match(c.forTeam(f.p.id, f.empty.id).text, /SAME-PROJECT/); assert.doesNotMatch(c.forTeam(f.p.id, f.empty.id).text, /FOREIGN-PROJECT/);

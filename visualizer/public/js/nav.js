@@ -6,7 +6,7 @@ import { CLIENT_HEADERS, isAbsolutePath, clip } from './control.js';
 import { postJson, store } from './control-panel.js';
 import {
   PROJECTS_POLL_MS, parseProjects, sidebarModel, capacityText, findProject, findChat, scopedUrl,
-  buildProject, buildRename, buildRemove, projectError, projectErrorField, titleFromGoal, CHAT_STATUS,
+  buildProject, buildRename, buildRemove, projectError, projectErrorField, titleFromGoal, CHAT_STATUS, TASKS_ID, TASKS_EMPTY, isTaskScope,
 } from './scope.js';
 import { createTopbarStore } from './topbar-store.js';
 
@@ -39,17 +39,22 @@ async function getDoc(url) {
   }
 }
 
+// The reserved scope of task chats as the dialogs below read a project: it has no name of its own and no folder.
+const TASK_SCOPE = Object.freeze({ id: TASKS_ID, name: '', workspace: '' });
+
 // getScope(): the scope on screen. navigate(scope, { replace }) shows another one. openRun(opts): the New run drawer.
 // openDreams(projectId): the project's Dreams drawer; it leaves the chat on screen as it is. openSkills(projectId): its
 // Pipeline skills drawer, offered only by a Registry server. topbar: the top bar
-// (topbar-store.js), whose projects toggle this fills and answers.
-export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, openSkills = null, topbar = createTopbarStore() }) {
+// (topbar-store.js), whose projects toggle this fills and answers. taskHost: the per-chat choice to run a task chat
+// on this computer (task-host.js), kept for a chat whose first run started that way.
+export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, openSkills = null, openGit = null, openGoal = null, topbar = createTopbarStore(), taskHost = null }) {
   const e = { scrim: $('nav-scrim'), main: $('main-col') };
   // The sidebar as the island draws it (visualizer/src/nav/sidebar.jsx): shown, the projects and chats of the model,
   // the "..." rows that are open, the status line, and focus requests ('current': the chat on screen, else the first
   // control of the list).
   const viewListeners = new Set();
-  let view = { shown: false, single: false, canCreate: false, capacity: '', status: { text: '', tone: '' }, projects: [], open: [], dreams: Boolean(openDreams), skills: Boolean(openSkills), focus: { to: null, seq: 0 } };
+  // tasks: the task chats ({ chats, empty }), null on a server without them (Single mode, or one from before them)
+  let view = { shown: false, single: false, canCreate: false, capacity: '', status: { text: '', tone: '' }, projects: [], tasks: null, open: [], dreams: Boolean(openDreams), skills: Boolean(openSkills), focus: { to: null, seq: 0 } };
   const setView = (patch) => {
     const next = { ...view, ...patch };
     if (JSON.stringify(next) === JSON.stringify(view)) return;
@@ -169,13 +174,14 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   function tellNews(next) {
     const now = new Map();
     const here = getScope();
-    for (const p of next.projects) {
+    const task = { id: TASKS_ID, chats: next.tasks?.chats ?? [] };
+    for (const p of [...next.projects, task]) {
       for (const c of p.chats) {
         const id = `${p.id}/${c.id}`;
         now.set(id, c.status);
         const was = statuses.get(id);
         if (doc && was !== undefined && was !== 'needs_human' && c.status === 'needs_human' && !(here?.project === p.id && here?.chat === c.id)) {
-          announce?.(`${c.title} in ${p.name} needs you`);
+          announce?.(p === task ? `Task ${c.title} needs you` : `${c.title} in ${p.name} needs you`);
         }
       }
     }
@@ -183,16 +189,18 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   }
 
   // ------------------------------------------------------------ rendering
+  const newest = (chats) => [...chats].sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0));
   function render() {
     model = sidebarModel(doc, getScope(), { collapsed });
     syncOpen();
     if (!model) return;
     setView({
-      single: model.single, canCreate: model.canCreate, capacity: capacityText(doc),
+      single: model.single, git: Boolean(openGit && doc.git), canCreate: model.canCreate, capacity: capacityText(doc),
       // why Dreams cannot open here: said beside the action
       dreamsBlock: model.single ? SINGLE_DREAMS : '',
       // newest first within a project, as the list has always been read
-      projects: model.projects.map((p) => ({ ...p, chats: [...p.chats].sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0)) })),
+      projects: model.projects.map((p) => ({ ...p, chats: newest(p.chats) })),
+      tasks: model.tasks && { chats: newest(model.tasks), empty: TASKS_EMPTY },
       open: [...openActions],
     });
   }
@@ -211,12 +219,15 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       render();
     },
     newChat: (projectId) => newChat(projectId),
+    goal: openGoal,
     newProject: () => newProject(),
+    newTask: () => newTask(),
     // name: 'rename' | 'remove' | 'dreams' | 'skills'; block: why it cannot be done, said in the status line instead
     row(name, kind, target, block = '') {
       if (block) return status(block, 'error');
       if (name === 'rename') return rename(kind, target);
       if (name === 'dreams') return openDreams?.(target.project);
+      if (name === 'git') return openGit?.(target.project);
       if (name === 'skills') return openSkills?.(target.project);
       return remove(kind, target);
     },
@@ -316,12 +327,15 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     }, 'name');
   }
 
+  // the project a chat belongs to as the dialogs read it; a task chat's scope has no name and no folder
+  const scopeOf = (id) => (id === TASKS_ID && doc?.tasks ? TASK_SCOPE : findProject(doc, id));
+
   function rename(kind, target) {
-    const p = findProject(doc, target.project);
+    const p = kind === 'chat' ? scopeOf(target.project) : findProject(doc, target.project);
     const c = kind === 'chat' ? findChat(doc, target) : null;
     if (!p || (kind === 'chat' && !c) || doc.mode === 'single') return;
     openDialog({
-      kind: 'rename', title: kind === 'project' ? 'Rename project' : 'Rename chat', submitLabel: 'Rename',
+      kind: 'rename', title: kind === 'project' ? 'Rename project' : p === TASK_SCOPE ? 'Rename task' : 'Rename chat', submitLabel: 'Rename',
       label: kind === 'project' ? 'Name' : 'Title', limits: { value: kind === 'project' ? 80 : 120 },
       fields: { value: kind === 'project' ? p.name : c.title },
     }, async (f) => {
@@ -338,17 +352,20 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   }
 
   function remove(kind, target) {
-    const p = findProject(doc, target.project);
+    const p = kind === 'chat' ? scopeOf(target.project) : findProject(doc, target.project);
     const c = kind === 'chat' ? findChat(doc, target) : null;
     if (!p || (kind === 'chat' && !c) || model.single) return;
-    const block = kind === 'project' ? model.projects.find((x) => x.id === p.id)?.removeBlock : model.projects.find((x) => x.id === p.id)?.chats.find((x) => x.id === c.id)?.removeBlock;
+    const task = p === TASK_SCOPE;
+    const block = kind === 'project' ? model.projects.find((x) => x.id === p.id)?.removeBlock
+      : (task ? model.tasks : model.projects.find((x) => x.id === p.id)?.chats)?.find((x) => x.id === c.id)?.removeBlock;
     if (block) return status(block, 'error');
     openDialog({
-      kind: 'remove', title: kind === 'project' ? `Remove project ${p.name}?` : `Remove chat ${c.title}?`,
+      kind: 'remove', title: kind === 'project' ? `Remove project ${p.name}?` : task ? `Remove task ${c.title}?` : `Remove chat ${c.title}?`,
       detail: kind === 'project'
         ? `${p.name} leaves the project list. Its folder${p.workspace ? ` ${p.workspace}` : ''} and every file in it stay exactly as they are.`
-        : 'The chat and its run history leave this project. Files the agents wrote into the project folder stay as they are.',
-      submitLabel: kind === 'project' ? 'Remove project' : 'Remove chat',
+        : task ? 'The task leaves the list with its private folder. What the Assistant changed on this computer stays as it is.'
+          : 'The chat and its run history leave this project. Files the agents wrote into the project folder stay as they are.',
+      submitLabel: kind === 'project' ? 'Remove project' : task ? 'Remove task' : 'Remove chat',
       fields: kind === 'project' ? { history: false } : {},
     }, async (f) => {
       const built = buildRemove(kind, { id: kind === 'project' ? p.id : c.id, deleteHistory: Boolean(f.history) });
@@ -358,9 +375,9 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
         refresh();
         return { error: projectError(r.status, r.data) };
       }
-      dialog.close(model?.canCreate ? { hidden: false, focus: () => want('project-new') } : topbar.target('nav'));
+      dialog.close(model?.canCreate ? { hidden: false, focus: () => want(task ? 'task-new' : 'project-new') } : topbar.target('nav'));
       openActions.clear();
-      announce?.(kind === 'project' ? `Project ${p.name} removed` : `Chat ${c.title} removed`);
+      announce?.(kind === 'project' ? `Project ${p.name} removed` : task ? `Task ${c.title} removed` : `Chat ${c.title} removed`);
       await refresh();
       return {};
     }, 'cancel');
@@ -372,8 +389,6 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     const p = findProject(doc, projectId);
     if (!p || !model?.canCreate) return;
     let chatId = null;
-    // a chat's engine is fixed when it is created: 'team' | 'pipeline'
-    let chatEngine = null;
     let ran = false;
     // the answer to the last run POST, and the submit still on its way
     let last = null;
@@ -407,12 +422,6 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     });
 
     async function startIn(engine, body) {
-      // refused in one engine, then started in the other: the empty chat of the first one goes
-      if (chatId && chatEngine !== engine) {
-        await dropRefused();
-        chatId = null;
-        last = null;
-      }
       if (!chatId) {
         const title = engine === 'pipeline'
           ? titleFromGoal(body.task ?? '') || 'Pipeline run'
@@ -421,7 +430,6 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
         if (!c.ok) return { ...c, error: projectError(c.status, c.data) };
         chatId = typeof c.data?.chat?.id === 'string' ? c.data.chat.id : null;
         if (!chatId) return { ok: false, status: 0, error: 'The server did not return the new chat.' };
-        chatEngine = engine;
       }
       const r = await postJson(scopedUrl({ project: p.id, chat: chatId }, engine === 'pipeline' ? 'pipeline/runs' : 'runs'), body);
       last = r;
@@ -434,6 +442,84 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       }
       return r;
     }
+  }
+
+  // + New task: the run drawer in its task form; the task chat is made on the first submit, then its run starts and
+  // the chat is shown, as + New chat does it. A chat whose run the server refused is removed again when the drawer
+  // closes.
+  function newTask() {
+    if (!doc?.tasks || !model?.canCreate) return;
+    let chatId = null;
+    let ran = false;
+    let last = null;
+    let pending = null;
+    async function dropRefused() {
+      if (!chatId || ran || !last || last.ok || last.status < 400 || last.status >= 500) return;
+      const fresh = await getDoc('/api/projects');
+      const c = findChat(parseProjects(fresh.doc), { project: TASKS_ID, chat: chatId });
+      if (c && c.runs === 0 && c.status === 'idle') await postJson(`/api/projects/${TASKS_ID}/chats/remove`, { id: chatId });
+    }
+    async function start(body) {
+      if (!chatId) {
+        const c = await postJson(`/api/projects/${TASKS_ID}/chats`, { title: titleFromGoal(body.request ?? '') || 'New task' });
+        if (!c.ok) return { ...c, error: projectError(c.status, c.data) };
+        chatId = typeof c.data?.chat?.id === 'string' ? c.data.chat.id : null;
+        if (!chatId) return { ok: false, status: 0, error: 'The server did not return the new task.' };
+      }
+      const scope = { project: TASKS_ID, chat: chatId };
+      const r = await postJson(scopedUrl(scope, 'runs'), body);
+      last = r;
+      if (!r.ok) return r;
+      ran = true;
+      // the chat keeps running on this computer while its first run did
+      if (body.sandbox === 'host') taskHost?.set(`${TASKS_ID}/${chatId}`, true);
+      await refresh();
+      navigate(scope);
+      return { ...r, chat: scope };
+    }
+    openRun({
+      taskRun: { host: false },
+      target: {
+        title: 'New task',
+        workspace: null,
+        start(body) {
+          const a = start(body);
+          pending = a;
+          return a.finally(() => { if (pending === a) pending = null; });
+        },
+        async cancel() {
+          await pending;
+          await dropRefused();
+          refresh();
+        },
+      },
+    });
+  }
+
+  // The task form for the task chat on screen (New run, or the composer's Options): its run starts in that chat.
+  // request: the composer's text; onStarted: what the composer does once it started.
+  function openTask(scope, { request = '', onStarted = null } = {}) {
+    if (!isTaskScope(scope) || !findChat(doc, scope)) return;
+    const key = `${TASKS_ID}/${scope.chat}`;
+    const hostEnabled = () => Boolean(taskHost?.get(key));
+    openRun({
+      request, onStarted,
+      taskRun: { host: hostEnabled(), hostEnabled, submitLabel: 'Start' },
+      target: {
+        title: `Task: ${findChat(doc, scope).title}`,
+        workspace: null,
+        async start(body) {
+          const host = body.sandbox === 'host';
+          const changed = host !== hostEnabled();
+          const r = await postJson(scopedUrl(scope, 'runs'), body);
+          if (r.ok) {
+            if (changed) taskHost?.set(key, host);
+            refresh();
+          }
+          return r;
+        },
+      },
+    });
   }
 
   // ------------------------------------------------------------ api
@@ -462,6 +548,10 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     doc: () => doc,
     newProject,
     newChat,
+    newTask,
+    openTask,
+    // task chats are offered: a Registry server that lists them
+    hasTasks: () => Boolean(doc?.tasks) && Boolean(model?.canCreate),
     rename,
     // the form dialogs, for the island that draws them; browse() is its Browse button
     dialog,

@@ -24,7 +24,8 @@ test('registry CLI ignores agent-writable configuration even when invoked in wor
   let observed;
   t.mock.method(Orchestrator.prototype, 'run', async function () { observed = this.config; return { status: 'success' }; });
   assert.equal(await runCli(['run', '--data', data, '--project', project.id, 'goal'], io(ws)), 0);
-  const trusted = loadConfig({ cwd: PACKAGE_ROOT, env: modelsEnv });
+  const trusted = loadConfig({ cwd: PACKAGE_ROOT, env: modelsEnv, flags: { data } });
+  assert.equal(observed.settingsDir, data);
   assert.deepEqual(observed.pi, trusted.pi);
   assert.deepEqual(observed.execution, trusted.execution);
 });

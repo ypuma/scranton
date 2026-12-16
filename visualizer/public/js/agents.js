@@ -2,7 +2,7 @@
 // and 6): the roles document, what a row says, the prompt, settings and new-agent requests and their checks.
 // No DOM, so Node can test it. Prompt text only ever lives in the open editor and the request body.
 import { stripBidi } from './format.js';
-import { AGENT_IDS, GATE_ROLES, ROLE_ID_RE, displayName, roleTitle, roleDescription, theName } from './state.js';
+import { AGENT_IDS, GATE_ROLES, ROLE_ID_RE, ASSISTANT_ID, displayName, roleTitle, roleDescription, theName } from './state.js';
 import { modelKey, parseModelKey, AUTOMATIC } from './accounts.js';
 
 export const AGENTS_URL = '/api/agents';
@@ -70,24 +70,26 @@ function parseRole(r) {
   const source = PROMPT_SOURCES.includes(p.source) ? p.source : 'builtin';
   const builtin = typeof r.builtin === 'boolean' ? r.builtin : AGENT_IDS.includes(r.id);
   const gate = r.gate === true;
-  // one of the five built-ins is called what the table says, whatever the server sends
-  const known = AGENT_IDS.includes(r.id);
+  // one of the built-ins is called what the table says, whatever the server sends; the Assistant's row says it
+  // only serves task chats, so it is never read as a Team role
+  const assistant = r.id === ASSISTANT_ID;
+  const known = AGENT_IDS.includes(r.id) || assistant;
   const name = known ? displayName(r.id) : str(r.name) || r.id;
   return {
     id: r.id,
-    name,
+    name: assistant ? `${name} (task chats)` : name,
     // the name inside a sentence: "the Developer"; a custom agent by the name its author gave it
     inText: known ? theName(r.id) : name,
     title: known ? roleTitle(r.id) : str(r.title),
     // what the agent does, in full; a custom agent has none
     description: known ? roleDescription(r.id) : '',
-    kind: Object.hasOwn(KIND_LABEL, r.kind) ? r.kind : gate ? 'gate' : r.id === 'michael' ? 'planner' : r.id === 'dwight' ? 'developer' : null,
-    builtin,
+    kind: assistant ? null : Object.hasOwn(KIND_LABEL, r.kind) ? r.kind : gate ? 'gate' : r.id === 'michael' ? 'planner' : r.id === 'dwight' ? 'developer' : null,
+    builtin: assistant || builtin,
     keywords: list(r.keywords, KEYWORD_RE),
     passKeyword: KEYWORD_RE.test(raw(r.passKeyword)) ? r.passKeyword : null,
     failKeyword: KEYWORD_RE.test(raw(r.failKeyword)) ? r.failKeyword : null,
     tools: list(r.tools, /^[a-z][a-z0-9_-]{0,31}$/),
-    gate,
+    gate: gate && !assistant,
     instruction: raw(r.instruction),
     defaultInstruction: typeof r.defaultInstruction === 'string' ? r.defaultInstruction : null,
     model: setting(r.model, modelValue),

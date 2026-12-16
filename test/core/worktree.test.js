@@ -18,7 +18,7 @@ async function fixture(t, { repository = false, hiveInside = false } = {}) {
   write(workspace, 'base.txt', 'baseline\n');
   if (repository) git(workspace, 'init', '--quiet');
   const hiveDir = hiveInside ? path.join(workspace, 'hive') : path.join(root, 'hive');
-  const manager = new WorktreeManager({ workspace, hiveDir, runId: 'run' });
+  const manager = new WorktreeManager({ workspace, hiveDir, runId: 'run', recoverable: true });
   await manager.init();
   t.after(async () => { await manager.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { root, workspace, manager, hiveDir };
@@ -74,6 +74,55 @@ test('developer immutable snapshot, exact fresh QA retry, binary/deletion/odd fi
   await snapshot(manager, 'm2');
   await manager.integrateToTarget({ milestoneId: 'm2' });
   assert.equal(fs.existsSync(path.join(workspace, 'base.txt')), false);
+});
+
+test('Developer recovery carries snapshot-eligible edits into a fresh checkout and still requires QA', async (t) => {
+  const { workspace, hiveDir, manager } = await fixture(t);
+  const old = await dev(manager);
+  const prior = { runId: 'run', worktree: old.dir, baseRef: old.baseRef };
+  write(old.dir, 'base.txt', 'recovered\n');
+  write(old.dir, 'fresh/content.bin', Buffer.from([0, 255]));
+  write(old.dir, 'already-integrated.txt', 'visible in the fresh baseline');
+  write(workspace, 'already-integrated.txt', 'visible in the fresh baseline');
+  write(old.dir, '.env', 'excluded');
+  write(old.dir, '.git', 'invalid agent-controlled Git pointer');
+  write(path.join(manager.repo, '.git'), 'config', 'invalid retained Git configuration');
+  await manager.close();
+  const resumed = new WorktreeManager({ workspace, hiveDir, runId: 'resumed' });
+  await resumed.init(); t.after(() => resumed.close());
+  await assert.rejects(resumed.recoverDeveloper({ milestoneId: 'm1', prior: { ...prior, runId: 'other' } }), /workspace and Hive/);
+  await assert.rejects(resumed.recoverDeveloper({ milestoneId: 'm1', prior: { ...prior, baseRef: '0'.repeat(40) } }), /base or milestone/);
+  assert.deepEqual(await resumed.recoverDeveloper({ milestoneId: 'm1', prior }), { files: ['base.txt', 'fresh/content.bin'], conflicts: [] });
+  assert.deepEqual(await resumed.recoverDeveloper({ milestoneId: 'm1', prior }), { files: [], conflicts: [] });
+  const fresh = await dev(resumed);
+  assert.notEqual(fresh.dir, old.dir);
+  assert.equal(read(fresh.dir, 'base.txt'), 'recovered\n');
+  assert.deepEqual(fs.readFileSync(path.join(fresh.dir, 'fresh/content.bin')), Buffer.from([0, 255]));
+  assert.equal(fs.existsSync(path.join(fresh.dir, '.env')), false);
+  assert.equal(read(workspace, 'base.txt'), 'baseline\n');
+  await resumed.snapshotWorktree({ agent: 'dwight', milestoneId: 'm1' });
+  await assert.rejects(resumed.integrateToTarget({ milestoneId: 'm1' }), /matching QA checkout/);
+  await resumed.createQaWorktree({ milestoneId: 'm1' });
+  await resumed.integrateToTarget({ milestoneId: 'm1' });
+  assert.equal(read(workspace, 'base.txt'), 'recovered\n');
+});
+
+test('Developer recovery leaves all edits unapplied when the fresh baseline diverges', async (t) => {
+  const { workspace, hiveDir, manager } = await fixture(t);
+  const old = await dev(manager);
+  const prior = { runId: 'run', worktree: old.dir, baseRef: old.baseRef };
+  fs.unlinkSync(path.join(old.dir, 'base.txt'));
+  write(old.dir, 'a-first.txt', 'old Developer work');
+  write(old.dir, 'folder/content', 'old Developer work');
+  await manager.close();
+  write(workspace, 'base.txt', 'user edit');
+  write(workspace, 'folder', 'user file');
+  const resumed = new WorktreeManager({ workspace, hiveDir, runId: 'resumed' });
+  await resumed.init(); t.after(() => resumed.close());
+  assert.deepEqual(await resumed.recoverDeveloper({ milestoneId: 'm1', prior }), { files: [], conflicts: ['base.txt', 'folder/content'] });
+  const fresh = await dev(resumed);
+  assert.equal(read(fresh.dir, 'base.txt'), 'user edit');
+  assert.equal(fs.existsSync(path.join(fresh.dir, 'a-first.txt')), false);
 });
 
 test('dirty index/HEAD untouched; untracked baseline preserved; overlapping user edits conflict before any writes', async (t) => {

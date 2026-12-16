@@ -55,7 +55,7 @@ async function recover(hive, runId, summary, dockerDependencies, automatic, loca
   catch (err) { if (err.code === 'EEXIST') throw conflict('Recovery is already in progress. Try again in a moment.'); throw err; }
   try {
     fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }));
-    if (lease.mode === 'undo') {
+    if (lease.mode === 'undo' || lease.mode === 'pipeline') {
       const currentOwner = runOwnerStatus(hive, lease);
       if (readRunLease(hive)?.token !== lease.token || currentOwner === 'alive' || automatic && (currentOwner !== 'gone' || local && !cliRecoveryStatus(hive, lease).automatic)) throw conflict('Run ownership changed during recovery');
       releaseRunLease(hive, lease.token);

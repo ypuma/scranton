@@ -13,7 +13,7 @@ const samePath = (a, b) => containsPath(a, b) && containsPath(b, a);
 const isBroad = (file, home, realHome) => path.dirname(file) === file || samePath(file, home) || realHome && samePath(file, realHome);
 
 export function canWriteOutside(role) {
-  return role.kind === 'developer' && (role.tools ?? []).some(tool => tool === 'write' || tool === 'edit');
+  return ['developer', 'assistant'].includes(role.kind) && (role.tools ?? []).some(tool => tool === 'write' || tool === 'edit');
 }
 export function accessPath(input, home = os.homedir()) {
   if (typeof input !== 'string' || !input || /[\x00-\x1f\x7f-\x9f]/.test(input)) throw Error('Invalid access path');

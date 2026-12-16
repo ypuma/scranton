@@ -85,12 +85,13 @@ export function createDreamingSources({ dataDir, projectId }) {
   function isBusy() {
     try {
       for (const { rel, meta } of chats(10000)) {
-        if (meta.engine === 'pipeline') {
+        if (meta.mixed || meta.engine === 'pipeline') {
           for (const run of entries(base, rel + '/pipeline/runs', 10000)) {
             const s = json(base, rel + '/pipeline/runs/' + run + '/status.json', { bytes: 256 * 1024 }).value;
             if (!terminal.has(s.status)) return true;
           }
-        } else {
+        }
+        if (meta.mixed || meta.engine !== 'pipeline') {
           if (typeof meta.hiveDir !== 'string' || !path.isAbsolute(meta.hiveDir)) fail();
           const hive = path.resolve(meta.hiveDir);
           if (readRunLease(hive)) return true;
@@ -194,10 +195,10 @@ export function createDreamingSources({ dataDir, projectId }) {
     try { rows = chats(); } catch { note('unsafe, unavailable or over-limit chat inventory'); rows = []; }
     for (const { chatId, rel, meta } of rows) {
       try {
-        if (meta.engine === 'pipeline') for (const runId of entries(base, `${rel}/pipeline/runs`)) {
+        if (meta.mixed || meta.engine === 'pipeline') for (const runId of entries(base, `${rel}/pipeline/runs`)) {
           try { pipeline(chatId, rel, runId); } catch { note('unsafe, malformed, truncated or over-limit Pipeline history'); }
         }
-        else {
+        if (meta.mixed || meta.engine !== 'pipeline') {
           const hive = path.relative(base, path.resolve(meta.hiveDir ?? '')).split(path.sep).join('/');
           if (!hive.startsWith(project + '/')) { note('external Team history excluded'); continue; }
           for (const run of entries(base, `${hive}/runs`)) { try { team(chatId, `${hive}/runs/${run}`); } catch { note('unsafe, malformed, truncated or over-limit Team history'); } }

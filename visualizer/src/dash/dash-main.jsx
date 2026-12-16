@@ -90,7 +90,8 @@ export function DashMain({ stores, actions }) {
         )}>
         <Lanes l={l} onMessage={actions.message} />
       </Fold>
-      <Fold folds={stores.folds} name="board" title="Board" titleId="h-board" className="board-panel"
+      {/* a task run has no plan or milestones: no board to show */}
+      <Fold folds={stores.folds} name="board" title="Board" titleId="h-board" className="board-panel" hidden={b.task}
         head={<>
           <span className="section-aside" id="board-aside" title={b.summary}>{b.summary}</span>
           <button type="button" className="btn btn-small btn-quiet section-action" id="board-plan" aria-controls="side-panel" hidden={!b.plan} onClick={() => actions.openPlan()}>Read the plan</button>

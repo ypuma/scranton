@@ -67,22 +67,25 @@ function run(extra = []) {
   return { e, events, state: reduceAll(events) };
 }
 
+// The Assistant (pam) runs task chats alone; it shares the table with the five Team roles.
 test('the table: the names, short forms, what each agent does and its description, by id', () => {
-  assert.deepEqual(ROLE_NAMES, { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester' });
-  assert.deepEqual(ROLE_SHORT, { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA' });
-  assert.deepEqual(ROLE_TITLES, { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result' });
+  assert.deepEqual(ROLE_NAMES, { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester', pam: 'Assistant' });
+  assert.deepEqual(ROLE_SHORT, { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA', pam: 'Assistant' });
+  assert.deepEqual(ROLE_TITLES, { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result', pam: 'Carries out one instruction' });
   assert.deepEqual(ROLE_DESCRIPTIONS, {
     michael: 'Breaks the request into milestones, judges progress when a milestone fails and, in a chat, writes the final reply.',
     dwight: 'Implements one milestone at a time and fixes what the checks report.',
     oscar: 'Reviews each milestone\'s changes for defects, regressions and test coverage. Never edits the project.',
     hank: 'Audits each milestone\'s changes for exploitable weaknesses. Never edits the project.',
     angela: 'Runs the tests and the program against every acceptance criterion. Never edits the project.',
+    pam: 'Works alone in a task chat: investigates, troubleshoots and configures this computer as one instruction asks. Not part of Team or Pipeline runs.',
   });
-  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES, ROLE_DESCRIPTIONS]) assert.deepEqual(Object.keys(table), AGENT_IDS, 'the ids stay, in pipeline order');
+  const ids = [...AGENT_IDS, 'pam'];
+  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES, ROLE_DESCRIPTIONS]) assert.deepEqual(Object.keys(table), ids, 'the ids stay, in pipeline order, the Assistant last');
   // the event log gives the Source column 15 characters: a short name, the separator and a milestone id up to m99
-  for (const id of AGENT_IDS) assert.ok(`${ROLE_SHORT[id]} ${D} m99`.length <= 15, `${ROLE_SHORT[id]} fits the Source column`);
+  for (const id of ids) assert.ok(`${ROLE_SHORT[id]} ${D} m99`.length <= 15, `${ROLE_SHORT[id]} fits the Source column`);
   // nothing is ambiguous: no two agents share a name or a short form
-  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES]) assert.equal(new Set(Object.values(table)).size, AGENT_IDS.length);
+  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES]) assert.equal(new Set(Object.values(table)).size, ids.length);
 });
 
 test('parity: the browser\'s table is the one of the Node runtime (src/core/workflow.js)', async () => {

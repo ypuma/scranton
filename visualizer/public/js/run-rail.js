@@ -26,10 +26,11 @@ export function railAgents(agents, all = false) {
 // folder(): where the run's changes are, for its outcome (null: the engine keeps them elsewhere). openChanges(): the
 // Changes side panel. earlier(): an earlier run of the chat is on screen, not its last one. undo: the outcome's
 // "Undo these changes" (undo-panel.js), told which run it is under; its point(runId) is the run's restore point.
-// head: the chat header (chat-head-store.js), whose Run toggle this fills and answers.
+// head: the chat header (chat-head-store.js), whose Run toggle this fills and answers. hasBoard(): the chat on screen
+// plans milestones (a task chat does not).
 export function createRunRail({
   viewMode, openBoard, liveOff = () => false, media = matchMedia(RAIL_WIDE), folder = () => null, openChanges = null, earlier = () => false, undo = null,
-  head = createChatHeadStore(),
+  head = createChatHeadStore(), hasBoard = () => true,
 }) {
   const listeners = new Set();
   // the choice lasts across chats and reloads, like the view switch
@@ -68,7 +69,7 @@ export function createRunRail({
       agentsTitle: view?.live ? 'Agents now' : 'Agents', agentsAside: view ? agentsSummary(view.agents) : '',
       liveOff: Boolean(view?.live && liveOff()), liveNote: LIVE_OFF,
       cost: view?.outcome ? usageFigures(view.usage).cost : '', files: filesLine(), canOpenChanges: Boolean(openChanges),
-      board: view ? { summary: boardSummary(view.board), notice: view.board.notice?.text ?? '', loud: Boolean(view.board.notice?.loud) } : null,
+      board: view && hasBoard() ? { summary: boardSummary(view.board), notice: view.board.notice?.text ?? '', loud: Boolean(view.board.notice?.loud) } : null,
       // the cost stays on screen while the rail is not: the toggle carries it, and says which run it is the cost of
       toggle: { label: view?.live || earlier() || !view?.runId ? 'Run' : 'Last run', fig: figs ? `${figs.cost}${figs.chat && !earlier() ? ` · chat ${figs.chat.cost}` : ''}` : '' },
       liveLine: view ? liveLine(view, m) : '',

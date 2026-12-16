@@ -7,7 +7,6 @@ import { useEffect } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { HStack } from '@astryxdesign/core/HStack';
 import { IconButton } from '@astryxdesign/core/IconButton';
-import { Text } from '@astryxdesign/core/Text';
 import { UpdateReady } from '../settings/updates.jsx';
 import { useStore } from '../use-store.js';
 
@@ -58,7 +57,7 @@ export function Topbar({ store, updates }) {
             {nav.alert > 0 && <span className="nav-alert" id="nav-alert" aria-hidden="true">{nav.alert}</span>}
           </span>
         )}
-        <Text weight="semibold" title="Scranton - Agent Orchestration" className="wordmark">SCRANTON</Text>
+        <strong title="Scranton - Agent Orchestration" className="wordmark">Scranton</strong>
       </HStack>
       {updates && <span className="update-ready"><UpdateReady updates={updates} /></span>}
       <HStack gap={2} vAlign="center" style={{ flex: 'none' }} className="top-actions">

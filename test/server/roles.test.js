@@ -19,7 +19,7 @@ test('agent routes enforce client, origin, host, bounds, reset and registry-glob
     t.after(async () => { await srv.close(); fs.rmSync(dir, { recursive: true, force: true }); });
     for (const headers of [{ 'X-Scranton-Client': '' }, { Origin: 'https://evil.test' }, { Host: 'evil.test' }]) assert.equal((await request(srv.url, '/api/agents', 'GET', undefined, headers)).status, 403);
     let catalog = await request(srv.url, '/api/agents'); assert.equal(catalog.status, 200);
-    assert.deepEqual(catalog.body.roles.map((r) => r.id), ['michael', 'dwight', 'oscar', 'hank', 'angela']);
+    assert.deepEqual(catalog.body.roles.map((r) => r.id), ['michael', 'dwight', 'oscar', 'hank', 'angela', 'pam']);
     assert.equal((await request(srv.url, '/api/agents/oscar/prompt', 'PUT', { text: 'x'.repeat(32769) })).status, 413);
     assert.equal((await request(srv.url, '/api/agents/oscar/prompt', 'PUT', { text: '  ' })).status, 400);
     assert.equal((await request(srv.url, '/api/agents/oscar/prompt', 'PUT', { text: 'A saved custom role' })).status, 200);

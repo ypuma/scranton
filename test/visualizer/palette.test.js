@@ -7,8 +7,8 @@ import path from 'node:path';
 const PUBLIC = fileURLToPath(new URL('../../visualizer/public/', import.meta.url));
 const CHROMATIC_NAMES = /\b(red|green|blue|yellow|orange|purple|violet|magenta|fuchsia|cyan|aqua|teal|lime|olive|navy|maroon|pink|brown|gold|indigo|crimson|coral|salmon|tomato|orchid|khaki|beige|tan|turquoise|chartreuse|plum|lavender|slategr[ae]y|steelblue|ivory|azure|aliceblue|ghostwhite|honeydew|mintcream|seashell|snow|linen|wheat)\b/gi;
 
-// The four status tones (passed, failed, waiting on a human, running) are the page's only colours. Each is declared
-// once in styles.css, as a custom property with a wash and a hairline; everything else names them with var().
+// Brand, surface and status colors live in the shell palette. Components consume the named tokens.
+const SHELL_TOKEN = /^\s*--(?:bg|panel(?:-2)?|fill(?:-hover)?|row-line|flash|line(?:-strong)?|text(?:-[234])?|bar|brand(?:-hover)?|on-brand|selection|lilac|hero-ink):[^;]+;/gm;
 const STATUS_TONES = ['ok', 'bad', 'warn', 'run'];
 const STATUS_TOKEN = /^[ \t]*--(ok|bad|warn|run)(-bg|-line)?:[^;\n]+;[ \t]*$/gm;
 
@@ -18,7 +18,7 @@ function sources() {
     const text = readFileSync(path.join(PUBLIC, f), 'utf8');
     // comments may mention anything; only code counts
     const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/<!--[\s\S]*?-->/g, '');
-    return { file: f, text: f === 'styles.css' ? code.replace(STATUS_TOKEN, '') : code };
+    return { file: f, text: f === 'styles.css' ? code.replace(STATUS_TOKEN, '').replace(SHELL_TOKEN, '') : code };
   });
 }
 
@@ -50,7 +50,7 @@ function colours() {
   return out;
 }
 
-test('every colour in the web dashboard is a neutral gray (R = G = B), but for the status tones', () => {
+test('component colors use the named shell palette', () => {
   const found = colours();
   assert.ok(found.length >= 10, `only ${found.length} colours found - is the scan still reading styles.css?`);
   const tinted = found.filter(([, , ch]) => !ch || ch[0] !== ch[1] || ch[1] !== ch[2]).map(([f, lit]) => `${f}: ${lit}`);
@@ -93,11 +93,22 @@ function luminance(hex) {
 test('the smallest text tone and every status tone keep 4.5:1 on the page and its panels', () => {
   const css = readFileSync(path.join(PUBLIC, 'styles.css'), 'utf8');
   const v = (name) => new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, 'i').exec(css)[1];
-  for (const tone of ['text-3', ...STATUS_TONES]) {
+  for (const tone of ['text-3', 'lilac', 'brand', ...STATUS_TONES]) {
     for (const bg of ['bg', 'panel', 'panel-2']) {
       const [a, b] = [luminance(v(tone)), luminance(v(bg))].sort((x, y) => y - x);
       const ratio = (a + 0.05) / (b + 0.05);
       assert.ok(ratio >= 4.5, `--${tone} on --${bg}: ${ratio.toFixed(2)}:1`);
     }
   }
+});
+
+test('the workspace uses distinct brand and navigation accents and a readable primary action', () => {
+  const css = readFileSync(path.join(PUBLIC, 'styles.css'), 'utf8');
+  const value = name => new RegExp(`--${name}: (#[0-9a-f]{6});`).exec(css)[1];
+  for (const name of ['brand', 'lilac']) {
+    const channels = hexChannels(value(name).slice(1));
+    assert.ok(Math.max(...channels) - Math.min(...channels) >= 30);
+  }
+  assert.notEqual(value('brand'), value('lilac'));
+  assert.ok((luminance(value('brand')) + 0.05) / (luminance(value('on-brand')) + 0.05) >= 4.5);
 });

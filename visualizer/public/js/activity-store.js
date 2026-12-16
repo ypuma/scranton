@@ -3,7 +3,8 @@
 // the board sheet is open. The board islands (dashboard, pipeline view, sheet) and the usage tables draw it.
 export function createActivityStore() {
   const listeners = new Set();
-  let snap = { rv: null, summary: '', engine: 'team', sheet: false, plan: false };
+  // task: a task chat is on screen, whose run has no plan or milestones
+  let snap = { rv: null, summary: '', engine: 'team', sheet: false, plan: false, task: false };
   const notify = () => { for (const fn of listeners) fn(); };
   return {
     snapshot: () => snap,
@@ -12,8 +13,8 @@ export function createActivityStore() {
       return () => listeners.delete(fn);
     },
     // rv: the run view; summary: the board's one line; engine: whose view is on screen
-    set(rv, summary, engine) {
-      snap = { ...snap, rv, summary, engine };
+    set(rv, summary, engine, task = false) {
+      snap = { ...snap, rv, summary, engine, task };
       notify();
     },
     openSheet() {

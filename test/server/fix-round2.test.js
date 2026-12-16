@@ -41,12 +41,12 @@ for (const registryMode of [false, true]) test(`configured models are exposed an
   t.after(async () => { for (const child of children) child.emit('close', 0); await server.close(); });
   for (const route of ['/api/control', scoped + '/control']) {
     const response = await request(server, route); assert.equal(response.status, 200);
-    assert.deepEqual(response.value.defaults.models, { michael: null, dwight: null, oscar: null, hank: null, angela: null });
+    assert.deepEqual(response.value.defaults.models, { michael: null, dwight: null, oscar: null, hank: null, angela: null, pam: null });
   }
   for (const role of ['MICHAEL', 'DWIGHT', 'ANGELA']) {
     process.env[`SCRANTON_${role}_PROVIDER`] = 'anthropic'; process.env[`SCRANTON_${role}_MODEL`] = 'configured-model';
   }
-  const expected = { ...Object.fromEntries(['michael', 'dwight', 'angela'].map((id) => [id, { provider: 'anthropic', model: 'configured-model' }])), oscar: null, hank: null };
+  const expected = { ...Object.fromEntries(['michael', 'dwight', 'angela'].map((id) => [id, { provider: 'anthropic', model: 'configured-model' }])), oscar: null, hank: null, pam: null };
   for (const route of ['/api/control', scoped + '/control']) assert.deepEqual((await request(server, route)).value.defaults.models, expected);
   const choice = { provider: 'openai', model: 'request-model' };
   assert.equal((await request(server, scoped + '/runs', { request: 'fake', sandbox: 'docker', models: { dwight: choice } })).status, 202);

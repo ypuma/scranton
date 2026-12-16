@@ -5,15 +5,16 @@ import { Orchestrator } from '../../src/core/orchestrator.js';
 import { ChatRouter } from '../../src/core/chat-router.js';
 import { ROLE_DESCRIPTIONS, ROLE_NAMES, ROLE_SHORT, ROLE_TITLES, normalizeWorkflow, promptName, roleInSentence, roleWithId } from '../../src/core/workflow.js';
 import { BUILTIN_ROLES } from '../../src/core/agents-config.js';
-import { AGENT_IDS, initialState, reduce } from '../../src/core/state.js';
+import { AGENT_IDS, BUILTIN_AGENT_IDS, initialState, reduce } from '../../src/core/state.js';
 import { createTerminalLog } from '../../src/core/log.js';
 
 test('one table names every built-in agent by id; BUILTIN_ROLES takes Name and Does from it', () => {
-  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES, ROLE_DESCRIPTIONS]) assert.deepEqual(Object.keys(table), AGENT_IDS);
-  assert.deepEqual(ROLE_NAMES, { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester' });
-  assert.deepEqual(ROLE_SHORT, { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA' });
-  assert.deepEqual(ROLE_TITLES, { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result' });
-  assert.deepEqual(BUILTIN_ROLES.map((r) => [r.id, r.name, r.title]), AGENT_IDS.map((id) => [id, ROLE_NAMES[id], ROLE_TITLES[id]]));
+  assert.deepEqual(BUILTIN_AGENT_IDS, [...AGENT_IDS, 'pam']);
+  for (const table of [ROLE_NAMES, ROLE_SHORT, ROLE_TITLES, ROLE_DESCRIPTIONS]) assert.deepEqual(Object.keys(table), BUILTIN_AGENT_IDS);
+  assert.deepEqual(ROLE_NAMES, { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester', pam: 'Assistant' });
+  assert.deepEqual(ROLE_SHORT, { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA', pam: 'Assistant' });
+  assert.deepEqual(ROLE_TITLES, { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result', pam: 'Carries out one instruction' });
+  assert.deepEqual(BUILTIN_ROLES.map((r) => [r.id, r.name, r.title]), BUILTIN_AGENT_IDS.map((id) => [id, ROLE_NAMES[id], ROLE_TITLES[id]]));
 });
 
 test('sentences give built-ins an article, custom names and unknown ids stand alone', () => {

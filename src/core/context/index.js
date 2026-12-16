@@ -14,19 +14,24 @@ import { buildPipelineHistory, listPipelineHistoryRuns, readPipelineHistoryJson 
 
 export function createContext({ dataDir, registry, redact = defaultRedact, now = () => new Date().toISOString(), agentsMd, env = process.env }) {
   const cachedInstructions = createInstructionCache();
+  // Task chats share the chat-scoped parts (turns, reset marker) but have no project: no notes,
+  // no AGENTS.md and no other-chats layer.
+  const scopeOf = (p) => registry.getScope ? registry.getScope(p) : registry.getProject(p);
   const instructions = (p) => {
-    const project = registry.getProject(p);
+    const project = scopeOf(p);
+    if (project.tasks) return Promise.resolve(null);
     const enabled = agentsMd ?? loadAgentsMd({ cwd: PACKAGE_ROOT, env });
     let exclude = [];
     try { exclude = registry.listChats(p).map(chat => chat.hiveDir).filter(dir => typeof dir === 'string'); } catch { /* Instructions remain available when chat history is degraded. */ }
     return cachedInstructions(project.workspace, { enabled, scratchDir: path.join(dataDir, '.scratch'), exclude });
   };
   const store = (p, c) => createContextStore(dataDir, p, c);
-  const scope = (p, c) => { registry.getProject(p); return registry.getChat(p, c); };
+  const scope = (p, c) => { scopeOf(p); return registry.getChat(p, c); };
   function gather(p, c, options = {}) {
     const chat = scope(p, c), project = store(p), state = store(p, c);
     if (project.degraded || state.degraded) throw Error('Unavailable context storage');
-    const settings = project.settings(), notes = project.notes(), resetAt = state.state().resetAt;
+    const tasks = Boolean(scopeOf(p).tasks);
+    const settings = tasks ? { ...project.settings(), crossChat: false } : project.settings(), notes = tasks ? { text: '' } : project.notes(), resetAt = state.state().resetAt;
     const budget = { bytes: L.readBytes - Buffer.byteLength(notes.text), cache: new Map() };
     const own = readTurns({ dataDir, projectId: p, chat, activeRunId: options.activeRunId, inspect: options.inspect, since: resetAt, redact: options.redact ?? redact, budget });
     own.degraded ||= project.degraded || state.degraded;
@@ -80,8 +85,8 @@ export function createContext({ dataDir, registry, redact = defaultRedact, now =
       const state = store(p, chat.id), resetAt = state.state().resetAt;
       degraded ||= state.degraded;
       let turns = 0;
-      if (chat.engine !== 'pipeline') turns = countContextRuns(chat.hiveDir);
-      else {
+      if (chat.mixed || chat.engine !== 'pipeline') turns = countContextRuns(chat.hiveDir);
+      if (chat.mixed || chat.engine === 'pipeline') {
         const scope = `projects/${p}/chats/${chat.id}/pipeline/runs`;
         for (const id of listPipelineHistoryRuns(dataDir, p, chat.id).ids) {
           const status = readPipelineHistoryJson(dataDir, `${scope}/${id}/status.json`);

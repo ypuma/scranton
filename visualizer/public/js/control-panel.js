@@ -10,7 +10,7 @@ import {
 } from './control.js';
 import { trustKey, isTrusted, rememberTrust } from './trust.js';
 import { formatClock, stripBidi } from './format.js';
-import { scopedUrl, runStartError, buildFollowUp } from './scope.js';
+import { scopedUrl, runStartError, buildFollowUp, buildTaskRun } from './scope.js';
 import { createConfirmStore } from './confirm-store.js';
 import { createRunFormStore } from './run-form-store.js';
 import { createRunPanelsStore } from './run-panels-store.js';
@@ -30,7 +30,7 @@ export const store = {
     try { return localStorage.getItem(k); } catch { return null; }
   },
   set(k, v) {
-    try { localStorage.setItem(k, v); } catch { /* storage blocked: the setting lasts for this page only */ }
+    try { localStorage.setItem(k, v); return true; } catch { return false; }
   },
 };
 
@@ -125,7 +125,8 @@ export function createControlPanel({
   // choice; without one the drawer follows the server's configured workflow, else WORKFLOW_DEFAULT.
   // the answer, exit and recovery panels and the empty state's words (run-panels-store.js, drawn by islands)
   const panels = createRunPanelsStore();
-  const runForm = createRunFormStore({ getControl: () => control, models, onClose: () => closeRun() });
+  const runForm = createRunFormStore({ getControl: () => control, models, onClose: () => closeRun(),
+    onRequest: (text) => { if (pipelineForm?.snapshot().choice) pipelineForm.setTask(text); } });
   const say = (text) => { e.announcer.textContent = text; };
 
   // A request for the chat on screen, fixed before anything is awaited: once another chat is on screen it is stale
@@ -207,7 +208,7 @@ export function createControlPanel({
     readOnly = false;
     // a question about the previous chat, or a drawer for it, has nothing left to act on
     confirmStore.dropScoped();
-    if (runForm.isOpen() && runPin) closeRun();
+    if (runForm.isOpen() && (runPin || targetHere)) closeRun();
     render();
     if (mode !== 'demo') refresh();
   }
@@ -613,10 +614,11 @@ export function createControlPanel({
   // opts: { title, request, onStarted, target: { title, workspace, project, start(body) -> postJson result,
   //         startPipeline(body), cancel() }, engine: 'pipeline' for a pipeline chat (the target then has only
   //         startPipeline), task: the pipeline task to start from, problem: { error, field, fields } to show on
-  //         the inputs it is about }
+  //         the inputs it is about, taskRun: { host } for the task form of a task chat (the target then starts a task
+  //         run: start(body) with the task run's body) }
   function openRun(opts = {}) {
     runTarget = opts.target ?? null;
-    targetHere = Boolean(runTarget) && opts.engine === 'pipeline';
+    targetHere = Boolean(runTarget) && (opts.sameChat || opts.engine === 'pipeline');
     onStarted = opts.onStarted ?? null;
     if (!runTarget && (gates().alive || gates().recovery || replaying())) return;
     runPin = runTarget ? null : pin('runs');
@@ -626,13 +628,13 @@ export function createControlPanel({
       if (!onNewRun()) say('Open a chat or start a new one first: a run belongs to a chat.');
       return;
     }
-    runForm.open({ target: runTarget, workspace: workspace(), request: opts.request ?? '', chatKey: chatKey() });
+    runForm.open({ target: runTarget, workspace: workspace(), request: opts.request ?? '', chatKey: chatKey(), taskRun: opts.taskRun ?? null, sameChat: targetHere });
     renderButtons();
     models?.shown?.(true);
     models?.open();
     pipelineForm?.open({
-      choice: Boolean(runTarget?.startPipeline), fixed: opts.engine === 'pipeline', project: runTarget?.project ?? null, task: opts.task ?? '',
-      trusted: targetHere && isTrusted(store, chatKey()),
+      choice: Boolean(runTarget?.startPipeline), fixed: opts.engine === 'pipeline', project: runTarget?.project ?? null, task: opts.task ?? (opts.engine === 'pipeline' ? '' : runForm.values().request),
+      trusted: targetHere && isTrusted(store, chatKey('pipeline')),
     });
     runForm.show();
     if (pipelineForm?.active()) pipelineForm.focus();
@@ -668,10 +670,12 @@ export function createControlPanel({
   const errorFields = (message) => modelErrorRoles(message, roleIds(control)).map((role) => `models.${role}`);
 
   async function submitRun() {
+    if (pipelineForm?.snapshot().choice?.pending && pipelineForm.snapshot().choice.preference === 'auto') return;
+    if (runForm.isTask()) return submitTask();
     if (pipelineForm?.active()) return submitPipeline();
     const target = runTarget;
     const to = runPin;
-    const here = target ? null : chatKey();
+    const here = !target || targetHere ? chatKey() : null;
     if (target ? !gates().on || submitting : !gates().canStart || replaying() || !to?.url) return;
     if (to?.stale()) return runError(MOVED);
     runForm.clearError();
@@ -695,7 +699,7 @@ export function createControlPanel({
     const r = target ? await target.start(built.body) : await postJson(to.url, built.body);
     submitting = false;
     // the chat the run started in keeps the acknowledgement (r.chat: the chat that was made for it)
-    if (r.ok && built.body.trustedHost === true) rememberTrust(store, r.chat ? trustKey(r.chat) : here);
+    if (r.ok && built.body.trustedHost === true) rememberTrust(store, r.chat ? trustKey(r.chat, { engine: 'team' }) : here);
     // the drawer was closed meanwhile (a chat switch closes it too): whatever happened belongs to that chat
     if (!runForm.isOpen() || (to && to.stale())) {
       renderButtons();
@@ -718,10 +722,77 @@ export function createControlPanel({
     fallbackFocus().focus();
   }
 
+  // The task form always goes to a target: a task chat made for the run, or the task chat on screen. Only the fields a
+  // task run takes are sent.
+  async function submitTask() {
+    const target = runTarget;
+    if (!target?.start || !gates().on || submitting) return;
+    runForm.syncTaskHost();
+    runForm.clearError();
+    const f = runForm.values();
+    if (!f.request.trim()) return runError('Write the instruction for the Assistant.', 'request');
+    const picked = models?.selection({ task: true }) ?? { models: {} };
+    if (picked.error) return runError(picked.error, picked.field);
+    const built = buildTaskRun({ request: f.request, model: picked.models.pam ?? null, permissions: f.permissions, host: f.host, trusted: f.trusted });
+    if (built.error) return runError(built.error, built.field);
+    submitting = true;
+    renderButtons();
+    const r = await target.start(built.body);
+    submitting = false;
+    if (!runForm.isOpen()) {
+      renderButtons();
+      if (r.ok) say('Task started');
+      return;
+    }
+    if (!r.ok) {
+      renderButtons();
+      runError(startError(r), r.status === 400 && /\binstruction|request\b/i.test(r.error ?? '') ? 'request' : null);
+      return;
+    }
+    runForm.started();
+    runTarget = null;
+    const started = onStarted;
+    closeRun();
+    started?.(r);
+    say('Task started');
+    if (document.activeElement === document.body || !document.activeElement) fallbackFocus().focus();
+  }
+
+  // The follow-up composer of a task chat: the next run with the Assistant's stored model and the drawer's
+  // permissions; host: the chat's choice to run on this computer (asked for when it was switched on).
+  // -> { ok } | { error, field } | { error, field, options: true } (the fix is in the drawer)
+  async function startTaskFollowUp(goal, { host = false } = {}) {
+    const g = gates();
+    if (!g.canStart) return { error: g.alive ? 'A run is already in progress in this chat.' : 'A run cannot be started here right now.' };
+    const to = pin('runs');
+    if (!to.url) return { error: 'A run cannot be started here right now.' };
+    // the permissions the drawer would start with: the human's last pick, else the server's default
+    runForm.fillExecution(chatKey());
+    await models?.open();
+    if (to.stale()) return { error: MOVED };
+    const picked = models?.selection({ task: true }) ?? { models: {} };
+    if (picked.error) return { error: picked.error, field: picked.field, options: true };
+    const built = buildTaskRun({ request: goal, model: picked.models.pam ?? null, permissions: runForm.values().permissions, host, trusted: host });
+    if (built.error) return built.field === 'request' ? built : { ...built, options: true };
+    submitting = true;
+    renderButtons();
+    const r = await postJson(to.url, built.body);
+    submitting = false;
+    renderButtons();
+    if (to.stale()) return r.ok ? { ok: true } : { error: startError(r) };
+    if (!r.ok) {
+      if (r.status === 409) refresh();
+      return { error: startError(r), field: null };
+    }
+    say(`Follow-up started, process ${r.data?.pid ?? '?'}`);
+    await refresh();
+    return { ok: true };
+  }
+
   // Pipeline runs always go to a target: a new chat made for it, or the pipeline chat on screen.
   async function submitPipeline() {
     const target = runTarget;
-    const here = targetHere ? chatKey() : null;
+    const here = targetHere ? chatKey('pipeline') : null;
     if (!target?.startPipeline || !gates().on || submitting) return;
     runForm.clearError();
     const built = pipelineForm.build();
@@ -733,7 +804,7 @@ export function createControlPanel({
     renderButtons();
     const r = await target.startPipeline(built.body);
     submitting = false;
-    if (r.ok && built.body?.sandbox?.trustHost === true) rememberTrust(store, r.chat ? trustKey(r.chat) : here);
+    if (r.ok && built.body?.sandbox?.trustHost === true) rememberTrust(store, r.chat ? trustKey(r.chat, { engine: 'pipeline' }) : here);
     if (!runForm.isOpen()) {
       renderButtons();
       if (r.ok) say('Pipeline run started');
@@ -746,6 +817,7 @@ export function createControlPanel({
       if (!shown) runError(startError(r));
       return;
     }
+    if (pipelineForm.snapshot().choice) runForm.started();
     pipelineForm.started();
     runTarget = null;
     const started = onStarted;
@@ -762,7 +834,7 @@ export function createControlPanel({
   async function startPipelineFollowUp(task, target) {
     if (!pipelineForm || !target?.startPipeline || !gates().on || submitting) return { error: 'A run cannot be started here right now.' };
     const to = pin('control');
-    const here = chatKey();
+    const here = chatKey('pipeline');
     await pipelineForm.open({ fixed: true, project: target.project ?? null, trusted: isTrusted(store, here), shown: runForm.isOpen() });
     if (to.stale()) return { error: MOVED };
     const built = pipelineForm.build({ task, demo: false });
@@ -872,7 +944,7 @@ export function createControlPanel({
   }
 
   return {
-    render, setMode, onEvent, refresh, snapshot, confirm, confirmStore, reset, setReadOnly, openRun, startFollowUp, startPipelineFollowUp,
+    render, setMode, onEvent, refresh, snapshot, confirm, confirmStore, reset, setReadOnly, openRun, startFollowUp, startPipelineFollowUp, startTaskFollowUp,
     runForm, submitRun, closeRun, panels, topbar,
   };
 }

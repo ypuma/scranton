@@ -5,24 +5,71 @@ import { test } from 'node:test';
 import { runDoctor, satisfiesMin } from '../../src/core/doctor.js';
 import { loadConfig } from '../../src/core/config.js';
 import { createAuthService } from '../../src/core/auth.js';
+import { saveAgent } from '../../src/core/agents-config.js';
 
-async function doctor(t, { credentials = {}, agents = {}, sandbox = { available: true, backend: 'fake-native' }, mode = 'host', docker = { available: true, image: 'scranton-tools:24-r2' }, platform = process.platform, gitBash = false } = {}) {
+async function doctor(t, { credentials = {}, agents = {}, sandbox = { available: true, backend: 'fake-native' }, mode = 'host', docker = { available: true, image: 'scranton-tools:24-r2' }, platform = process.platform, gitBash = false, git = true, gates, prepare } = {}) {
   const root = path.resolve('.scratch/auth-port/doctor'); fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, 'case-')), file = path.join(dir, 'store.json');
   fs.writeFileSync(file, JSON.stringify({ version: 1, credentials, providers: {}, renewals: {}, deviceId: 'fixture', import: { at: 'fixture' } }));
-  const before = fs.readFileSync(file), env = { SCRANTON_CREDENTIALS_DIR: dir, PATH: '' };
+  const before = fs.readFileSync(file), env = { SCRANTON_CREDENTIALS_DIR: dir, PI_CODING_AGENT_DIR: path.join(dir, 'import'), PATH: dir };
+  if (git) fs.writeFileSync(path.join(dir, platform === 'win32' ? 'git.exe' : 'git'), 'fixture', { mode: 0o755 });
   if (gitBash) { fs.mkdirSync(path.join(dir, 'Git/bin'), {recursive: true}); fs.writeFileSync(path.join(dir, 'Git/bin/bash.exe'), 'fixture'); env.ProgramFiles = dir; }
   const auth = createAuthService({ env });
   t.after(async () => { await auth.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const config = loadConfig({ cwd: dir, env: {}, fileConfig: { execution: { sandbox: { mode: 'host' } }, agents } });
+  const load = () => loadConfig({ cwd: dir, env: {}, flags: { gates }, validateWorkflow: false,
+    fileConfig: { execution: { sandbox: { mode: 'host' } }, agents } });
+  if (prepare) prepare(load());
+  const config = load();
   config.execution.sandbox.mode = mode;
   let output = '', probes = 0;
   const code = await runDoctor({ config, env, auth, platform, stdout: { write: (s) => output += s }, sandboxAvailable: async () => { probes++; return sandbox; }, dockerAvailable: async () => docker });
   assert.equal(probes, 1); assert.deepEqual(fs.readFileSync(file), before);
   assert.doesNotMatch(output, /FAKE_ACCESS|FAKE_REFRESH|FAKE_KEY|pi --version|pi auth check|pi default/);
-  return { code, output };
+  return { code, output, config };
 }
 const oauth = { type: 'oauth', access: 'FAKE_ACCESS', refresh: 'FAKE_REFRESH', expires: Date.now() + 3600000 };
+test('doctor verifies Git for private worktrees and identifies an unusable workflow', async t => {
+  const credentials = { openai: oauth };
+  const missing = await doctor(t, { credentials, git: false });
+  assert.equal(missing.code, 1, missing.output);
+  assert.match(missing.output, /\[FAIL\] Git.*PATH.*worktrees/);
+  const invalid = await doctor(t, { credentials, gates: 'unknown' });
+  assert.equal(invalid.code, 1, invalid.output);
+  assert.match(invalid.output, /\[warn\].*unknown/);
+  assert.match(invalid.output, /\[FAIL\].*workflow.*--gates/);
+  assert.doesNotMatch(invalid.output, /the run can start/);
+});
+
+test('doctor checks the effective prompt, including generated custom gate prompts', async t => {
+  const options = { credentials: { openai: oauth }, gates: 'csvlint,angela' };
+  const starter = await doctor(t, { ...options, prepare(config) {
+    saveAgent(config, 'csvlint', { name: 'CSV Lint', title: 'Checks exports', instruction: 'Review exported CSV.' }, { create: true });
+  } });
+  assert.equal(starter.code, 0, starter.output);
+  assert.match(starter.output, /CSV Lint \(csvlint\): model/);
+  assert.doesNotMatch(starter.output, /MISSING/);
+  const unreadable = await doctor(t, { credentials: options.credentials, prepare(config) {
+    fs.mkdirSync(path.join(config.promptsDir, 'angela.md'), { recursive: true });
+  } });
+  assert.equal(unreadable.code, 1, unreadable.output);
+  assert.match(unreadable.output, /\[FAIL\].*QA Tester.*prompt/);
+});
+
+test('doctor leaves existing files intact when testing folder writes', async t => {
+  const name = `.scranton-write-test-${process.pid}`;
+  const { config, code } = await doctor(t, { credentials: { openai: oauth }, prepare(config) {
+    for (const dir of [config.workspace, config.hiveDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, name), 'Keep this file');
+    }
+  } });
+  assert.equal(code, 0);
+  for (const dir of [config.workspace, config.hiveDir]) {
+    assert.deepEqual(fs.readdirSync(dir), [name]);
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'Keep this file');
+  }
+});
+
 test('doctor reports credential metadata without refreshing or printing secrets', async (t) => {
   const { code, output } = await doctor(t, { credentials: { anthropic: oauth, openai: { type: 'api_key', key: 'FAKE_KEY' } } });
   assert.equal(code, 0); assert.match(output, /Claude \(Pro\/Max\): signed in \(oauth\)/); assert.match(output, /ChatGPT: signed in \(api_key\)/);

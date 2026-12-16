@@ -118,7 +118,10 @@ fn pending_human(url: &tauri::Url) -> Option<bool> {
 
 fn startup(app: &tauri::AppHandle) -> Result<(tauri::Url, Arc<Mutex<Vec<u8>>>), String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let workspace = app.path().document_dir().map_err(|e| e.to_string())?
+    let documents = app.path().document_dir();
+    #[cfg(target_os = "linux")]
+    let documents = platform::linux_documents_dir(documents, || app.path().home_dir());
+    let workspace = documents.map_err(|e| e.to_string())?
         .join("Scranton").join("workspace");
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;

@@ -4,7 +4,7 @@ import {
   CONTROL_HEADERS, BASE_TITLE, HUMAN_TITLE, SENT_STALE_MS, EXIT_SETTLE_MS, NOTIFY_MAX_AGE_MS,
   parseControl, isAbsolutePath, buildRunRequest, buildHitlRequest, responseError, answeredInState, sentSettled,
   hitlPhase, exitToShow, exitSettleLeft, exitKey, notificationFor, documentTitle, humanWhere,
-  exitOwner, runGone, sentOutcome, hitlAnnouncement, errorField, controlGates, openPending, REQUEST_MAX, FEEDBACK_MAX,
+  exitOwner, runGone, runInterrupted, sentOutcome, hitlAnnouncement, errorField, controlGates, openPending, REQUEST_MAX, FEEDBACK_MAX,
 } from '../../visualizer/public/js/control.js';
 import { createState, reduceAll } from '../../visualizer/public/js/state.js';
 
@@ -170,6 +170,21 @@ test('exit output shows only for a non-zero exit without its own run_finished', 
   const earlier = { ...own, finishedAt: '2026-07-12T11:00:00.000Z' };
   assert.ok(exitToShow(c(), earlier, null, now), 'the shown run_finished belongs to an earlier run');
   assert.equal(exitToShow(parseControl({ enabled: false }), blank, null, now), null);
+});
+
+test('a saved finish ahead of the stream cannot turn into an interruption or an exit warning', () => {
+  const now = Date.parse('2026-07-12T12:10:00.000Z');
+  const lastExit = { runId: 'r1', exitCode: 1, outputTail: 'Run failed', finishedAt: '2026-07-12T12:05:00.000Z' };
+  const state = { ...createState(), runId: 'r1', lastSeq: 135, status: 'running' };
+  const control = (finishedSeq) => parseControl(doc({ lastExit: { ...lastExit, finishedSeq } }));
+  assert.equal(runGone(control(144), state), true);
+  assert.equal(runInterrupted(control(144), state, now), false);
+  assert.equal(exitToShow(control(144), state, null, now), null);
+  assert.equal(state.result, null);
+  for (const seq of [undefined, '144', 135, -1, 144.1, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.ok(runInterrupted(control(seq), state, now));
+    assert.ok(exitToShow(control(seq), state, null, now));
+  }
 });
 
 test('an exit older than the run on screen is not shown for it', () => {

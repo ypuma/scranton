@@ -278,11 +278,13 @@ function normalizeState(state, events, g) {
       role: sanitize(role.title) || 'Gate', kind: 'gate', builtin: false,
       passKeyword: role.passKeyword, failKeyword: role.failKeyword };
   }) : [];
-  const available = [...DISPLAY_AGENTS, ...catalog];
+  const solo = Array.isArray(snapshot) && snapshot.length === 1 ? snapshot[0] : null;
+  const defaultRoles = solo?.kind === 'assistant' && solo.id === 'pam' ? [builtinAgent('pam')] : AGENTS;
+  const available = defaultRoles === AGENTS ? [...DISPLAY_AGENTS, ...catalog] : defaultRoles;
   const workflow = workflowGates(started?.execution?.workflow?.gates, available) || workflowGates(state.execution?.workflow?.gates, available);
   const legacy = workflow?.length === 1 && workflow[0].length === 1 && workflow[0][0] === 'angela';
   const gates = legacy ? null : workflow;
-  const roles = gates ? ['michael', 'dwight', ...gates.flat()].map((id) => available.find((a) => a.id === id)) : AGENTS;
+  const roles = gates ? ['michael', 'dwight', ...gates.flat()].map((id) => available.find((a) => a.id === id)) : defaultRoles;
   const name = (id) => instanceName(id, available, g.dot);
   const gateResults = Object.create(null);
   for (const e of events) {

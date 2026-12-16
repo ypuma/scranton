@@ -1,8 +1,8 @@
 /** Slots cover the entire developer -> QA -> integration pipeline. */
-export async function runDag(milestones, { maxParallel, run, blocked, signal, paused = () => false, subscribe = () => () => {} }) {
-  const pending = new Map(milestones.map((m, index) => [m.id, { m, index }]));
+export async function runDag(milestones, { maxParallel, run, blocked, signal, passed = [], paused = () => false, subscribe = () => () => {} }) {
+  const outcomes = new Map(passed.map(id => [id, 'passed']));
+  const pending = new Map(milestones.map((m, index) => [m.id, { m, index }]).filter(([id]) => !outcomes.has(id)));
   const active = new Map();
-  const outcomes = new Map();
   let failure;
   let wake;
   const unsubscribe = subscribe(() => wake?.());

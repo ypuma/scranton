@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { PACKAGE_ROOT, windowsBashAvailable } from './config.js';
 import { styler } from './log.js';
 import { activeRoles, ROLE_NAMES } from './workflow.js';
-import { isFile } from './util.js';
+import { resolvePrompt } from './prompts.js';
 import { createAuthService } from './auth.js';
 import { available } from './sandbox-native/index.js';
 import { selectModel } from './agent/model.js';
@@ -33,8 +34,8 @@ export const LOGIN_HINT = [
 ].join('\n');
 
 /** Roles that use Automatic model selection while no supported account is signed in. */
-export async function rolesWithoutModel({ config, env = process.env, auth }) {
-  const automatic = activeRoles(config).filter((id) => !config.agents[id]?.provider && !config.agents[id]?.model);
+export async function rolesWithoutModel({ config, env = process.env, auth, roles = activeRoles(config) }) {
+  const automatic = roles.filter((id) => !config.agents[id]?.provider && !config.agents[id]?.model);
   if (!automatic.length) return [];
   const ownAuth = !auth;
   // An unreadable store is reported by the run itself; only a clear "nobody signed in" refuses here.
@@ -46,10 +47,15 @@ export async function rolesWithoutModel({ config, env = process.env, auth }) {
   } finally { if (ownAuth) await auth.close(); }
 }
 
-function writable(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-  const probe = path.join(dir, `.scranton-write-test-${process.pid}`);
-  fs.writeFileSync(probe, 'ok'); fs.rmSync(probe, { force: true });
+function writable(dir, create) {
+  if (create) fs.mkdirSync(dir, { recursive: true });
+  const probe = path.join(dir, `.scranton-write-test-${randomUUID()}`);
+  const fd = fs.openSync(probe, 'wx', 0o600);
+  try { fs.writeFileSync(fd, 'ok'); }
+  finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(probe);
+  }
 }
 export async function runDoctor({ config, env = process.env, stdout = process.stdout, platform = process.platform,
   auth, sandboxAvailable = available, dockerAvailable = checkSandbox }) {
@@ -64,11 +70,18 @@ export async function runDoctor({ config, env = process.env, stdout = process.st
   };
   let sections = 0;
   const section = (title) => stdout.write(`${sections++ ? '\n' : ''}${c.bold(title)}\n`);
-  const role = (id) => Object.hasOwn(ROLE_NAMES, id) ? `${ROLE_NAMES[id]} (${id})` : id;
+  const role = id => {
+    const name = config.roles?.find(r => r.id === id)?.name ?? (Object.hasOwn(ROLE_NAMES, id) ? ROLE_NAMES[id] : null);
+    return name ? `${name} (${id})` : id;
+  };
   try {
     section('System');
     const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8'));
     report(satisfiesMin(process.versions.node, pkg.engines?.node) ? 'ok' : 'fail', `Node ${process.versions.node} (Scranton needs ${pkg.engines?.node})`);
+    if (config.execution?.isolation === 'worktree') {
+      if (onPath('git', env, platform)) report('ok', 'Git found on PATH for private worktrees');
+      else report('fail', 'Git not found on PATH. Add Git to PATH before starting a Team run with private worktrees.');
+    }
     const sandbox = await sandboxAvailable({ env, platform });
     const mode = config.execution?.sandbox?.mode ?? 'scranton';
     report(sandbox.available ? 'ok' : mode === 'scranton' ? 'fail' : 'warn', sandbox.available ? `Native sandbox available (${sandbox.backend})` : `Native sandbox unavailable: ${sandbox.reason}`);
@@ -109,6 +122,7 @@ export async function runDoctor({ config, env = process.env, stdout = process.st
 
     section('Agents');
     let needsLogin = false;
+    if (config.workflowWarning) report('fail', 'Team cannot start with this workflow. Check the gate IDs in --gates or workflow.gates.');
     for (const id of config.workflowWarning ? [] : activeRoles(config)) {
       try {
         const a = config.agents[id];
@@ -118,16 +132,24 @@ export async function runDoctor({ config, env = process.env, stdout = process.st
         report(found ? 'ok' : 'fail', ref
           ? `${role(id)}: model ${ref.provider}/${ref.model}${a.thinking ? `:${a.thinking}` : ''}${found ? '' : '; credentials unavailable or model unknown'}`
           : `${role(id)}: model Automatic (unavailable); sign in to an account`);
-        if (!isFile(a.skill)) report('fail', `${role(id)}: tools ${a.tools.join(',')}, skill ${a.skill} (MISSING)`);
-      } catch { report('fail', `${role(id)}: could not inspect role model, tools or skill`); }
+      } catch { report('fail', `${role(id)}: could not inspect role model`); }
+      try {
+        const prompt = resolvePrompt(config, id);
+        if (prompt.missingKeywords.length) report('warn', `${role(id)}: ${prompt.source} prompt omits ${prompt.missingKeywords.map(k => `[${k}]`).join(', ')}`);
+      } catch {
+        report('fail', `${role(id)}: cannot load the prompt. Check the saved prompt and agents.${id}.skill.`);
+      }
     }
     if (needsLogin) stdout.write(`       Sign in with one of:\n${LOGIN_HINT.replace(/^ {2}/gm, '         ')}\n`);
   } catch { report('fail', 'Could not inspect Scranton configuration or credentials; check the credential store'); }
   finally { if (ownAuth) await auth.close(); }
   section('Folders');
-  for (const [label, dir] of [['hive', config.hiveDir], ['workspace', config.workspace]]) {
-    try { writable(dir); report('ok', `${label} writable: ${dir}`); }
-    catch { report('fail', `${label} not writable: ${dir}`); }
+  const folders = [config.dataDir ? ['data', config.dataDir] : ['hive', config.hiveDir]];
+  if (config.workspace) folders.push(['workspace', config.workspace]);
+  for (const [label, dir] of folders) {
+    const create = label !== 'workspace' || !config.dataDir;
+    try { writable(dir, create); report('ok', `${label} writable: ${dir}`); }
+    catch (error) { report('fail', `${label} ${error.code === 'ENOENT' ? 'missing' : 'not writable'}: ${dir}`); }
   }
   stdout.write(`\n${failures ? c.red(`${failures} problem${failures === 1 ? '' : 's'} found.`) : warnings ? c.yellow(`${warnings} warning${warnings === 1 ? '' : 's'} found; the run can start.`) : c.green('All good.')}\n`);
   return failures ? 1 : 0;

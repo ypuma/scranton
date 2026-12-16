@@ -1,18 +1,21 @@
 // The interactive session's core: project, chat and engine state, what a submitted line means and
 // the argv it runs. No terminal code; the screen lives in src/session/.
+import { engineHint, routeDecision } from '../../visualizer/public/js/engine-selection.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectRegistry, defaultDataDir, derivedChatTitle } from './projects.js';
+import { createProjectRegistry, defaultDataDir, derivedChatTitle, forbiddenWorkspace, TASKS } from './projects.js';
 import { findWorkspaceProject, workspaceProject, PipelineUsageError } from './pipeline-cli.js';
-import { resolvePipelineCommand } from './pipeline-command.js';
+import { probePipeline, resolvePipelineCommand } from './pipeline-command.js';
 import { quotePathArgument } from './run-summary.js';
+import { clip } from './util.js';
 import { readFileSync } from 'node:fs';
-import { parseEnv } from 'node:util';
+import { parseArgs, parseEnv } from 'node:util';
 import { PACKAGE_ROOT, THINKING_LEVELS, loadConfig, loadDotEnv } from './config.js';
 import { agentCatalog } from './prompts.js';
 import { saveAgent } from './agents-config.js';
 import { createAuthService } from './auth.js';
 import { selectModel } from './agent/model.js';
+import { createSessionInspector, SESSION_TABS } from './session-inspect.js';
 
 export class SessionUsageError extends Error {}
 
@@ -28,23 +31,57 @@ const CONTEXT_CHAT = ['show', 'reset', 'restore'];
 
 export const HELP_LINES = [
   ['/help', 'Show these commands'],
+  ['/chat, /thinking, /activity, /usage', 'Open a session view (Ctrl+P to choose during a run)'],
+  ['/git [status|stage|unstage|diff|commit|log|show|ask|init]', 'Work with this project’s Git repository'],
+  ['/goal [objective|status|resume|abandon]', 'Start, inspect, continue or retire this project’s goal'],
+  ['/goal start --goal-tokens N -- objective', 'Set a budget, --attempts N or --expect-test "id=test name".'],
+  ['/goal resume --feedback "guidance"', 'Also accepts --extend-tokens N, --attempts N and --acknowledge-uncertain'],
+  ['/goal undo-preview [--json]', 'Preview restores, removals and conflicts across goal attempts'],
   ['/new', 'Start a new chat with the next message'],
-  ['/pipeline', 'New chats use the Pipeline engine'],
-  ['/team', 'New chats use the Team engine'],
+  ['/auto', 'Choose the engine from each project message'],
+  ['/pipeline', 'Use Pipeline for subsequent messages'],
+  ['/team', 'Use Team for subsequent messages'],
   ['/chats', "List this project's chats"],
   ['/resume <id>', 'Continue a chat (a unique id prefix is enough)'],
   ['/undo', "Restore the files the open Team chat's last run changed"],
   ['/model', 'Choose each role\'s model and thinking (both engines)'],
   ['/model <role|all> PROVIDER/MODEL|auto [THINKING]', 'The same as text'],
-  ['/status', "Folder, project, chat, engine and each role's model"],
+  ['/status', "Folder, project, chat, engine, open goal and each role's model"],
   ['/clear', 'Clear the transcript'],
   ['/exit, /quit', 'Leave the session'],
-  ['/doctor, /accounts, /agents', 'As the scranton commands'],
+  ['/doctor, /accounts, /agents', 'Check this setup, list accounts or inspect the session’s agent settings'],
   ['/agent set-model|remove-model <id>', 'Agent model settings'],
   ['/login, /logout, /provider', 'Run outside the session screen, then come back'],
   ['/projects, /skills, /context, /dreaming', 'As the scranton commands, scoped to this project']
 ];
-export const COMMANDS = ['/help', '/new', '/pipeline', '/team', '/chats', '/resume', '/undo', '/model', '/status', '/clear', '/exit', '/quit', ...[...OUTPUT, ...INTERACTIVE].map((c) => `/${c}`)].sort();
+export const COMMANDS = ['/help', '/git', '/goal', '/new', '/auto', '/pipeline', '/team', '/chats', '/resume', '/undo', '/model', '/status', '/clear', '/exit', '/quit', ...[...SESSION_TABS, ...OUTPUT, ...INTERACTIVE].map((c) => `/${c}`)].sort();
+
+const GIT_COMPLETIONS = ['ask', 'commit', 'diff', 'init', 'log', 'show', 'stage', 'status', 'unstage'].map((action) => `/git ${action}`);
+const GOAL_COMPLETIONS = ['status', 'resume', 'start', 'abandon', 'undo-preview'].map(action => `/goal ${action}`);
+
+function sessionGoal(input) {
+  if (!input) return ['status'];
+  // Only an explicit action followed by options uses shell quoting. Objectives stay literal.
+  const command = /^(status|resume|abandon|start|undo-preview)(?:\s+(--[\s\S]*))?$/.exec(input);
+  if (!command) return ['start', '--', input];
+  const [, action, tail = ''] = command;
+  let options = tail, objective;
+  if (action === 'start') {
+    const split = /(?:^|\s)--\s+/.exec(tail);
+    if (!split) throw new SessionUsageError('Use /goal start [options] -- objective');
+    options = tail.slice(0, split.index);
+    objective = tail.slice(split.index + split[0].length);
+  }
+  const args = tokenize(options);
+  const value = { type: 'string' }, flag = { type: 'boolean' };
+  const allowed = action === 'start' ? { 'goal-tokens': value, attempts: value, 'expect-test': { ...value, multiple: true } }
+    : action === 'resume' ? { feedback: value, 'extend-tokens': value, attempts: value, 'acknowledge-uncertain': flag } : { json: flag };
+  try { parseArgs({ args, options: allowed }); }
+  catch {
+    throw new SessionUsageError(`/goal ${action} accepts ${Object.keys(allowed).map(name => '--' + name).join(', ')} in the current project.`);
+  }
+  return [action, ...args, ...(objective ? ['--', objective] : [])];
+}
 
 /** Splits slash command arguments like a shell would for quotes; nothing is expanded. */
 export function tokenize(text) {
@@ -103,7 +140,7 @@ export async function listSignedInModels({ env }) {
 export function modelRoles(config) {
   return agentCatalog(config).roles.map((r) => ({
     id: r.id, name: clean(r.name), step: PIPELINE_STEPS[r.id] ?? null,
-    uses: PIPELINE_STEPS[r.id] ? `Pipeline: ${PIPELINE_STEPS[r.id]} · Team` : 'Team',
+    uses: PIPELINE_STEPS[r.id] ? `Pipeline: ${PIPELINE_STEPS[r.id]} · Team` : r.kind === 'assistant' ? 'Task chats' : 'Team',
     model: r.model.value, thinking: r.thinking.value ?? null,
     modelPinned: r.model.pinned ? PIN_SOURCES[r.model.source] ?? r.model.source : null,
     thinkingPinned: r.thinking.pinned ? PIN_SOURCES[r.thinking.source] ?? r.thinking.source : null
@@ -162,18 +199,19 @@ function pipelineReason(env) {
  * `submit(text, ui)` takes `ui = { notice(text, kind), run(argv, label), interactive(argv), clear() }`
  * (kind: 'dim' | 'error' | undefined) and resolves 'exit' when the session should end.
  */
-export function createSession({ values = {}, env = process.env, cwd = process.cwd(), pipelineCheck = () => pipelineReason(env),
+export function createSession({ values = {}, env = process.env, cwd = process.cwd(), pipelineCheck,
   loadRunConfig = registryRunConfig, listModels = listSignedInModels, saveAgentSetting = saveAgent } = {}) {
   const other = Object.keys(values).filter((key) => !SESSION_OPTIONS.includes(key) && values[key] !== undefined);
   if (other.length) throw new SessionUsageError(`The interactive session takes only --workspace, --data, --project, --chat and --ascii; --${other[0]} belongs on scranton run or scranton pipeline`);
   if (values.workspace && values.project) throw new SessionUsageError('Use --project ID or --workspace DIR, not both');
   const dataDir = path.resolve(cwd, values.data || env.SCRANTON_DATA || defaultDataDir(env));
+  const inspect = createSessionInspector(dataDir);
   const defaultData = dataDir === path.resolve(defaultDataDir(env));
   let folder = path.resolve(cwd, values.workspace ?? '.');
 
   // Opening a session registers nothing and leaves a missing data folder uncreated.
   let registry = fs.existsSync(dataDir) ? createProjectRegistry({ dataDir }) : null;
-  let project = null, chat = null;
+  let project = null, chat = null, task = false, goalRunning = false, goalChat = null;
   try {
     if (values.project) {
       if (!registry) throw new SessionUsageError(`Project not found: ${clean(values.project)} (no projects in ${clean(dataDir)})`);
@@ -182,9 +220,12 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     } else if (registry) {
       ({ project } = findWorkspaceProject(registry, folder));
     } else if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw new SessionUsageError(`Workspace not found: ${clean(folder)}`);
+    // A folder that can never be a project (home, a filesystem root, a folder holding projects) gets task chats instead.
+    task = !project && !values.project && unregistrable(folder);
     if (values.chat) {
-      if (!project) throw new SessionUsageError('--chat needs a project: pass --project ID or start in the project\'s folder');
-      chat = registry.getChat(project.id, values.chat);
+      if (!project && !task) throw new SessionUsageError('--chat needs a project: pass --project ID or start in the project\'s folder');
+      if (!registry) throw new SessionUsageError(`Chat not found: ${clean(values.chat)}`);
+      chat = registry.getChat(task ? TASKS : project.id, values.chat);
     }
   } catch (err) {
     if (err instanceof PipelineUsageError) throw new SessionUsageError(err.message);
@@ -192,22 +233,44 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     throw err;
   }
 
-  const unavailable = pipelineCheck();
-  const engineOf = (c) => (c.engine === 'pipeline' ? 'pipeline' : 'team');
-  let engine = chat ? engineOf(chat) : unavailable ? 'team' : 'pipeline';
-  const engineName = (e) => (e === 'pipeline' ? 'Pipeline' : 'Team');
-  const projectText = () => (project ? `${clean(project.name)} (${project.id})` : 'none yet; the first message registers this folder');
-  const chatText = () => (chat ? `${clean(chat.title)} (${chat.id})` : 'new with the next message');
+  function unregistrable(dir) {
+    if (forbiddenWorkspace(dir, dataDir)) return true;
+    const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+    const holds = (root) => { const rel = path.relative(real(dir), real(root)); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); };
+    return Boolean(registry?.listProjects().some((p) => holds(p.workspace)));
+  }
 
-  const projectChats = () => registry.listChats(project.id).filter((c) => !c.error)
+  const unavailable = pipelineCheck ? pipelineCheck() : pipelineReason(env);
+  const pipelineAvailable = async () => !unavailable && (Boolean(pipelineCheck) || (await probePipeline({ env })).available);
+  const engineOf = (c) => (c.engine === 'pipeline' ? 'pipeline' : c.engine === 'task' ? 'task' : 'team');
+  let preference = 'auto';
+  let engine = task ? 'task' : chat ? engineOf(chat) : unavailable ? 'team' : 'auto';
+  const engineName = (e) => (e === 'auto' ? 'Automatic' : e === 'pipeline' ? 'Pipeline' : e === 'task' ? 'Task' : 'Team');
+  const projectText = () => (task ? 'none; this folder cannot be a project, so each chat is a task chat' : project ? `${clean(project.name)} (${project.id})` : 'none yet; the first message registers this folder');
+  const chatText = () => (chat ? `${clean(chat.title)} (${chat.id})` : 'new with the next message');
+  const scopeId = () => (task ? TASKS : project.id);
+  const NO_PROJECT = 'Task chats belong to no project; open a project folder for this.';
+
+  const goalCommand = () => `scranton goal status --data ${quotePathArgument(dataDir)} ${project ? `--project ${project.id}` : `--workspace ${quotePathArgument(folder)}`}`;
+  function goalNotice() {
+    if (!project) return null;
+    // A project removed in another window must not prevent leaving the session.
+    let goal;
+    try { goal = registry.projectGoal(project.id); } catch { return null; }
+    if (!goal || ['complete', 'abandoned'].includes(goal.status)) return null;
+    return `Goal (${goal.status})  ${clip(clean(goal.objective), 68)}  /goal status`;
+  }
+
+  const projectChats = () => registry.listChats(scopeId()).filter((c) => !c.error)
     .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? ''))).slice(0, 20);
   function listChats(ui) {
-    if (!project) { ui.notice('This folder has no project yet; the first message registers it.'); return false; }
+    if (task && !registry) { ui.notice('No task chats yet.'); return false; }
+    if (!project && !task) { ui.notice('This folder has no project yet; the first message registers it.'); return false; }
     const chats = projectChats();
-    if (!chats.length) { ui.notice('No chats yet.'); return false; }
+    if (!chats.length) { ui.notice(task ? 'No task chats yet.' : 'No chats yet.'); return false; }
     for (const c of chats) {
       const when = c.updatedAt ? c.updatedAt.slice(0, 16).replace('T', ' ') : '';
-      ui.notice(`${c.id === chat?.id ? '*' : ' '} ${c.id}  ${engineOf(c).padEnd(8)}  ${when}  ${clean(c.title)}`, 'plain');
+      ui.notice(`${c.id === chat?.id ? '*' : ' '} ${c.id}  ${(c.goal ? 'goal' : engineOf(c)).padEnd(8)}  ${when}  ${clean(c.title)}`, 'plain');
     }
     return true;
   }
@@ -215,11 +278,21 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
   async function message(text, ui) {
     if (text.length > MAX_MESSAGE) { ui.notice(`The message has ${text.length} characters; the limit is ${MAX_MESSAGE}. Nothing was run.`, 'error'); return; }
     try {
+      if (task) {
+        chat ??= (registry ??= createProjectRegistry({ dataDir })).createChat(TASKS, { title: derivedChatTitle(text) });
+        await ui.run(['task', '--data', dataDir, '--chat', chat.id, '--', text], engineName(engine));
+        return;
+      }
       if (!project) {
         const lines = [];
         project = workspaceProject(registry ??= createProjectRegistry({ dataDir }), folder, { write: (s) => lines.push(s) });
         for (const line of lines.join('').split('\n').filter(Boolean)) ui.notice(line);
       }
+      if (preference === 'auto') {
+        const decision = await routeDecision(text, pipelineAvailable);
+        engine = decision.engine;
+        ui.notice(`Selected ${engineName(engine)}. ${decision.reason}`);
+      } else engine = preference;
       if (!chat) chat = registry.createChat(project.id, { title: derivedChatTitle(text), ...(engine === 'pipeline' ? { engine: 'pipeline' } : {}) });
     } catch (err) { ui.notice(`scranton: ${clean(err.message)}`, 'error'); return; }
     await ui.run(messageArgv(text), engineName(engine));
@@ -236,19 +309,57 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     if (name === 'agent' && !['set-model', 'remove-model'].includes(args[0])) { ui.notice('Use /agent set-model <id> --provider P --model M, or /agent remove-model <id>.'); return; }
     const argv = [name, ...args];
     if (SCOPED.includes(name) && !hasOption(args, 'data') && !hasOption(args, 'project')) {
+      if (task) { ui.notice(`/${name}: ${NO_PROJECT}`); return; }
       if (!project) { ui.notice(`/${name} needs a project. This folder has none yet; the first message registers it.`); return; }
       argv.push('--data', dataDir, '--project', project.id);
       if (name === 'context' && CONTEXT_CHAT.includes(args[0]) && chat && !hasOption(args, 'chat')) argv.push('--chat', chat.id);
     } else if (name === 'projects' && !hasOption(args, 'data')) argv.push('--data', dataDir);
+    else if (['doctor', 'agents', 'agent'].includes(name) && !['data', 'hive', 'config', 'single-hive'].some(key => hasOption(args, key))) {
+      argv.push('--data', dataDir);
+      if (name === 'doctor' && !task && !hasOption(args, 'project') && !hasOption(args, 'workspace'))
+        argv.push(...(project ? ['--project', project.id] : ['--workspace', folder]));
+    }
     if (INTERACTIVE.includes(name)) await ui.interactive(argv);
     else await ui.run(argv, `/${name}`);
   }
 
   async function command(text, ui) {
+    if (/^\/goal(?:\s|$)/.test(text)) {
+      if (task) { ui.notice(`/goal: ${NO_PROJECT}`); return; }
+      let args;
+      try { args = sessionGoal(text.slice(5).trim()); }
+      catch (err) { ui.notice(err.message, 'error'); return; }
+      const [action, ...options] = args;
+      const target = project ? ['--project', project.id] : ['--workspace', folder];
+      goalRunning = true;
+      try {
+        await ui.run(['goal', action, '--data', dataDir, ...target, ...options], 'Goal', {
+          onGoalChat(active) { goalChat = active; }
+        });
+      } finally { goalRunning = false; goalChat = null; }
+      if (!project && fs.existsSync(dataDir)) {
+        registry ??= createProjectRegistry({ dataDir });
+        ({ project } = findWorkspaceProject(registry, folder));
+      }
+      return;
+    }
     let tokens;
-    try { tokens = tokenize(text.slice(1)); }
+    try {
+      // Messages and questions may contain apostrophes, or several unquoted words.
+      const gitText = /^\/git\s+(commit|ask\s+(\S+))\s+([\s\S]+)$/.exec(text);
+      if (gitText) {
+        const input = gitText[3].trim();
+        const value = /^(['"])[\s\S]*\1$/.test(input) ? tokenize(input).join(' ') : input;
+        tokens = ['git', ...(gitText[2] ? ['ask', gitText[2]] : ['commit']), value];
+      } else tokens = tokenize(text.slice(1));
+    }
     catch (err) { ui.notice(err.message, 'error'); return; }
     const [name = '', ...args] = tokens;
+    if (SESSION_TABS.includes(name)) {
+      if (args.length) ui.notice(`Usage: /${name}`);
+      else ui.openTab(name);
+      return;
+    }
     switch (name) {
       case 'help':
         for (const [cmd, what] of HELP_LINES) ui.notice(`  ${cmd.padEnd(42)} ${what}`, 'plain');
@@ -258,35 +369,45 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
         return 'exit';
       case 'new':
         chat = null;
-        ui.notice(`Your next message starts a new ${engineName(engine)} chat.`);
+        engine = task ? 'task' : unavailable ? 'team' : preference;
+        ui.notice('Your next message starts a new chat.');
         return;
-      case 'pipeline': case 'team':
+      case 'auto': case 'pipeline': case 'team':
+        if (task) { ui.notice(`/${name}: ${NO_PROJECT}`); return; }
         if (name === 'pipeline' && unavailable) { ui.notice(`The Pipeline is not available: ${clean(unavailable)}`); return; }
-        if (engine === name) { ui.notice(`New chats already use ${engineName(engine)}.`); return; }
-        engine = name;
-        if (chat) { chat = null; ui.notice(`New chats use ${engineName(engine)}. A chat keeps its engine, so your next message starts a new chat.`); }
-        else ui.notice(`New chats use ${engineName(engine)}.`);
+        preference = name;
+        ui.notice(name === 'auto' ? 'Each message selects its engine automatically.' : `Your next messages use ${engineName(name)} in this chat.`);
+        if (!chat) engine = unavailable ? 'team' : name;
         return;
       case 'chats':
         listChats(ui);
         return;
       case 'resume': {
         if (!args[0]) { if (listChats(ui)) ui.notice('Usage: /resume <id> (a unique id prefix is enough)'); return; }
-        if (!project) { ui.notice('This folder has no project yet; the first message registers it.'); return; }
-        const matches = registry.listChats(project.id).filter((c) => !c.error && c.id.startsWith(args[0].toLowerCase()));
-        if (matches.length !== 1) { ui.notice(matches.length ? `"${clean(args[0])}" matches ${matches.length} chats; type more of the id.` : `No chat in this project starts with "${clean(args[0])}". /chats lists them.`); return; }
+        if (!project && !task) { ui.notice('This folder has no project yet; the first message registers it.'); return; }
+        if (!registry) { ui.notice('No task chats yet.'); return; }
+        const matches = registry.listChats(scopeId()).filter((c) => !c.error && c.id.startsWith(args[0].toLowerCase()));
+        if (matches.length !== 1) { ui.notice(matches.length ? `"${clean(args[0])}" matches ${matches.length} chats; type more of the id.` : `No chat ${task ? 'among the task chats' : 'in this project'} starts with "${clean(args[0])}". /chats lists them.`); return; }
         const next = matches[0];
-        if (engineOf(next) === 'pipeline' && unavailable) { ui.notice(`That chat uses the Pipeline, which is not available: ${clean(unavailable)}`); return; }
         chat = next; engine = engineOf(next);
         ui.notice(`Continuing ${clean(chat.title)} (${chat.id}, ${engineName(engine)}).`);
         return;
       }
-      case 'undo':
+      case 'git': {
+        if (task) { ui.notice(`/git: ${NO_PROJECT}`); return; }
+        const target = project ? ['--project', project.id] : ['--workspace', folder];
+        await ui.run(['git', ...target, '--data', dataDir, '--', ...args], '/git');
+        return;
+      }
+      case 'undo': {
         if (!chat) { ui.notice('No chat is open, so there is nothing to undo.'); return; }
-        // `scranton undo` refuses Pipeline chats ("This chat uses the pipeline engine").
-        if (engine === 'pipeline') { ui.notice('/undo restores Team runs only: a Pipeline run keeps no restore point, so revert a delivered change with your version control.'); return; }
+        if (engine === 'task') { ui.notice('/undo restores project files only: a task run keeps no restore point. Its report says how to undo each change it made.'); return; }
+        // Mixed chats can restore a prior Team run.
+        const stored = registry.getChat(project.id, chat.id);
+        if (stored.engine === 'pipeline' && !stored.mixed) { ui.notice('/undo restores Team runs only: a Pipeline run keeps no restore point, so revert a delivered change with your version control.'); return; }
         await ui.run(['undo', '--data', dataDir, '--project', project.id, '--chat', chat.id], '/undo');
         return;
+      }
       case 'model': {
         if (!args.length) { if (ui.openModels) await ui.openModels(); else await showModels(ui); return; }
         const usage = 'Usage: /model <role|all> PROVIDER/MODEL [THINKING], or /model <role|all> auto';
@@ -308,11 +429,14 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
         for (const [text, kind] of applyModel(target, choice)) ui.notice(text, kind);
         return;
       }
-      case 'status':
+      case 'status': {
         for (const line of [`Folder   ${clean(folder)}`, `Data     ${clean(dataDir)}`, `Project  ${projectText()}`, `Chat     ${chatText()}`,
           `Engine   ${engineName(engine)}`]) ui.notice(line, 'plain');
+        const goal = goalNotice();
+        if (goal) ui.notice(goal, 'plain');
         await showModels(ui);
         return;
+      }
       case 'clear':
         ui.clear();
         return;
@@ -368,22 +492,34 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
   return {
     modelChoices,
     applyModel,
+    inspect(tab) { return goalChat ? inspect(tab, goalChat, 'team') : inspect(tab, chat, engine); },
+    routeHint(text) {
+      if (task || !text.trim() || text.trimStart().startsWith('/')) return null;
+      if (preference !== 'auto') return `${engineName(preference)} · Selected with /${preference}`;
+      return engineHint(text, unavailable ? false : pipelineCheck ? true : undefined);
+    },
     /** Plain values for the header and /status. */
     get state() {
-      return { folder, dataDir, project: project && { id: project.id, name: clean(project.name) }, chat: chat && { id: chat.id, title: clean(chat.title) }, engine, engineName: engineName(engine), unavailable };
+      const active = goalChat ?? chat, mode = goalChat ? 'team' : engine;
+      return { folder, dataDir, task, project: project && { id: project.id, name: clean(project.name) },
+        chat: active && { id: active.id, title: clean(active.title) }, engine: mode, engineName: engineName(mode), unavailable };
     },
     welcome() {
-      const lines = [
-        ['Scranton - ask for a change to this folder; the agents plan, build and check it.', 'bold'],
-        [`Project: ${projectText()}`, 'dim'],
-        [chat ? `Chat: ${chatText()} (${engineName(engine)})` : `New chats use ${engineName(engine)}.`, 'dim']
-      ];
-      if (unavailable) lines.push([`Team, because the Pipeline runtime is not available (${clean(unavailable)}); /pipeline is unavailable.`, 'dim']);
-      lines.push(['/help lists the commands. Ctrl+C stops a run, Ctrl+D exits.', 'dim']);
+      const lines = task ? [
+        ['Ask the Assistant for help on this computer.', 'bold'],
+        ['It asks before accessing files outside its private folder.', 'dim']
+      ] : [];
+      if (!task && !project) lines.push(['Your first message registers this folder as a project.', 'dim']);
+      const goal = goalNotice();
+      if (goal) lines.push([goal, 'plain']);
+      if (unavailable && !task) lines.push([`Team, because the Pipeline runtime is not available (${clean(unavailable)}); /pipeline is unavailable.`, 'dim']);
       return lines;
     },
     completions(line) {
-      return line.startsWith('/') && !/\s/.test(line) ? COMMANDS.filter((cmd) => cmd.startsWith(line)) : [];
+      if (line.startsWith('/goal ')) return GOAL_COMPLETIONS.filter(cmd => cmd.startsWith(line));
+      if (line.startsWith('/git diff ')) return ['/git diff staged'].filter((cmd) => cmd.startsWith(line));
+      if (line.startsWith('/git ')) return GIT_COMPLETIONS.filter((cmd) => cmd.startsWith(line));
+      return line.startsWith('/') ? COMMANDS.filter((cmd) => cmd.startsWith(line)) : [];
     },
     /** Runs one idle submission (not an answer); resolves 'exit' to end the session. */
     async submit(text, ui) {
@@ -393,10 +529,14 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     },
     /** How to inspect a run the session left behind when it quit without waiting. */
     recoverHint() {
+      if (goalRunning) return goalCommand();
       if (chat && engine === 'pipeline') return 'open this chat in the desktop app (scranton recover covers Team chats only)';
+      if (chat && task) return `scranton recover --data ${quotePathArgument(dataDir)} --chat ${chat.id}`;
       return chat ? `scranton recover --data ${quotePathArgument(dataDir)} --project ${project.id} --chat ${chat.id}` : 'scranton recover';
     },
+    goalStatusLine() { return goalNotice() ? goalCommand() : null; },
     resumeLine() {
+      if (chat && task) return `scranton task "<instruction>" --chat ${chat.id}${defaultData ? '' : ` --data ${quotePathArgument(dataDir)}`}`;
       return chat ? `scranton --project ${project.id} --chat ${chat.id}${defaultData ? '' : ` --data ${quotePathArgument(dataDir)}`}` : null;
     }
   };

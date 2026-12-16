@@ -4,7 +4,7 @@ Project-specific guidance for AI coding agents.
 
 ## Scranton: the browser UI (React/Astryx islands)
 
-The root `AGENTS.md` applies here too (English UI text, the dark grayscale look, tests and scratch rules). This
+The root `AGENTS.md` applies here too (English UI text, the workspace palette, tests and scratch rules). This
 folder is a build-only package: its devDependencies are bundled into `public/app/` and never run on the server.
 
 - **Shell, stores, islands.** `public/index.html` is the shell: layout containers and the hosts the islands mount
@@ -34,9 +34,8 @@ folder is a build-only package: its devDependencies are bundled into `public/app
   Core's own `CodeBlock`'s highlight styles are not yet, so do not use it until they are bundled the same way (the
   islands' code blocks are `src/shared/text.jsx` `CodeBlock`).
 - **Theme.** `themes/scranton/` (built copy in `src/themes/scranton/`, wired in `src/astryx-themes.js`) is dark
-  only: grayscale, with the four status tones of `styles.css` on the success, danger, warning and info dials.
-  `scranton.theme.ts` sets the base theme's other hued tokens to grays; after a theme or Astryx upgrade, check the
-  built CSS for new hued tokens. Change the theme with the editor, never with `:root` overrides.
+  only, with ink surfaces, lilac navigation and apricot primary actions. Its success, danger, warning and info dials
+  match the four status tones of `styles.css`. Change the theme with the editor, never with `:root` overrides.
   Geist is loaded by the `@font-face` rules in `public/styles.css` (files in `public/fonts/`); move them to
   `src/app.css` when that sheet goes. `astryx doctor` reports `theme-fonts` as failed because it only accepts
   fonts from npm font packages or font-service links; every other check must pass.

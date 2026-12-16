@@ -47,6 +47,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   const notify = () => { for (const fn of listeners) fn(); };
   const focusOn = (target) => { focus = { to: null, gate: null, ...target, seq: focus.seq + 1 }; };
   let scope = null;
+  let historyOnly = false;
   let shownAt = 0;
   let workspace = '';
   let gen = 0;
@@ -492,8 +493,9 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     // the diff of the run on screen, as the Changes side panel shows it: { key, loading, content, truncated, error } or null
     changes: () => artifacts.get('diff') ?? null,
     // s: { project, chat }; ws: the project folder
-    show(s, ws = '') {
-      if (scope && s && scope.project === s.project && scope.chat === s.chat) return;
+    show(s, ws = '', historical = false) {
+      if (scope && s && scope.project === s.project && scope.chat === s.chat && historyOnly === historical) return;
+      historyOnly = historical;
       gen += 1;
       scope = s ? { project: s.project, chat: s.chat } : null;
       workspace = ws;
@@ -509,6 +511,13 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       announceText = '';
       resetRun();
       say('');
+      if (historyOnly && scope) {
+        poller.stop();
+        snap = { shown: false };
+        notify();
+        void loadList().then((loaded) => { if (loaded) { version++; onUpdate?.({ history: true }); } });
+        return;
+      }
       if (!scope) {
         snap = { shown: false };
         notify();

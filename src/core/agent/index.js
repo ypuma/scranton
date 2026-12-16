@@ -142,6 +142,7 @@ export function startAgent(options) {
       model, thinking: config.thinking ?? 'off', allow: [...new Set([...(config.tools ?? []), 'request_access'])], definitions: definitionsFor([...new Set([...(config.tools ?? []), 'request_access'])]),
       permissions: access.permissions, accessContext: access.snapshot(), writable: canWriteOutside({ ...config, kind: config.kind ?? (agentId === 'dwight' ? 'developer' : undefined) }), instanceId: options.instanceId ?? agentId,
       keywords: config.keywords, systemPrompt,
+      ...(options.numberShellRequests ? { numberShellRequests: true } : {}),
       messages, maxTurns: options.maxTurns ?? 100, timeoutMs: options.timeoutMs,
       approvals, compactTokenLimit: options.compactTokenLimit ?? process.env.SCRANTON_AUTO_COMPACT_TOKEN_LIMIT,
       retrySeconds: options.retrySeconds ?? 2 };

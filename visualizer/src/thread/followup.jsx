@@ -3,6 +3,7 @@
 // holds the fix. Rendered from thread.js's composer and context-store.js's line.
 import { useEffect } from 'react';
 import { Button } from '@astryxdesign/core/Button';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
@@ -56,15 +57,28 @@ export function Followup({ composer, context = null }) {
   return (
     <form className="followup" id="followup" noValidate aria-labelledby="followup-label" data-off={String(s.off)} onSubmit={submit}>
       <VStack gap={2}>
-        <TextArea id="followup-text" label={<span id="followup-label">{s.label}</span>} isLabelHidden value={s.text} rows={2} htmlMaxLength={s.maxLength}
-          placeholder={s.placeholder} isDisabled={s.textDisabled} onChange={composer.setText} onKeyDown={keys}
-          status={s.invalid ? { type: 'error' } : undefined} aria-describedby="followup-hint followup-count" />
-        <HStack gap={2} vAlign="center" hAlign="end" wrap="wrap">
-          <span className="dictate" data-dictate="followup-text" hidden />
-          <Text type="supporting" id="followup-count">{s.count}</Text>
-          <Button id="followup-options" size="sm" label="Options" aria-haspopup="dialog" isDisabled={s.optionsDisabled} onClick={() => composer.options()} />
-          <Button id="followup-send" type="submit" size="sm" variant="primary" label={s.sendLabel} isDisabled={s.sendDisabled} />
-        </HStack>
+        <VStack gap={2} className="compose-box">
+          <TextArea id="followup-text" label={<span id="followup-label">{s.label}</span>} isLabelHidden value={s.text} rows={2} htmlMaxLength={s.maxLength}
+            placeholder={s.placeholder} isDisabled={s.textDisabled} onChange={composer.setText} onKeyDown={keys}
+            status={s.invalid ? { type: 'error' } : undefined} aria-describedby="followup-hint followup-count" />
+          <HStack gap={2} vAlign="center" hAlign="end" wrap="wrap" className="compose-tools">
+            <Button id="followup-options" size="sm" variant="ghost" label="Options" aria-haspopup="dialog" isDisabled={s.optionsDisabled} onClick={() => composer.options()} />
+            <span className="dictate" data-dictate="followup-text" hidden />
+            <Text type="supporting" id="followup-count">{s.count}</Text>
+            <Button id="followup-send" type="submit" size="sm" variant="primary" label={s.sendLabel} isDisabled={s.sendDisabled} />
+          </HStack>
+        </VStack>
+        {s.suggest && (
+          <HStack gap={2} wrap="wrap" className="prompt-suggestions">
+            <Button size="sm" label="Find a failing test" onClick={() => composer.useSuggestion('Find a failing test and explain what caused it.')} />
+            <Button size="sm" label="Plan a migration" onClick={() => composer.useSuggestion('Split the migration into milestones and identify dependencies.')} />
+          </HStack>
+        )}
+        {/* a task chat: its follow-ups run on this computer while this is on; switching it on asks first */}
+        {s.host?.shown && (
+          <CheckboxInput id="followup-host" label="Run on this computer (no sandbox)" value={s.host.on} isDisabled={s.textDisabled}
+            onChange={(on) => composer.setHost(on)} description={s.host.on ? s.host.text : undefined} />
+        )}
         <Text type="supporting" display="block" id="followup-hint">{s.hint}</Text>
         {contextLine}
         <div id="followup-status" tabIndex={-1}><StatusLine text={s.status.text} tone={s.status.tone} /></div>

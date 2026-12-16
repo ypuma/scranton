@@ -4,7 +4,8 @@ export const KEYWORDS = {
   dwight: ['TASK_COMPLETE', 'BLOCKED'],
   oscar: ['REVIEW_APPROVED', 'CHANGES_REQUESTED', 'BLOCKED'],
   hank: ['SECURITY_PASSED', 'SECURITY_ISSUES', 'BLOCKED'],
-  angela: ['TEST_PASSED', 'TEST_FAILED', 'BLOCKED']
+  angela: ['TEST_PASSED', 'TEST_FAILED', 'BLOCKED'],
+  pam: ['TASK_COMPLETE', 'BLOCKED']
 };
 
 const BRACKETED = /\[([A-Z][A-Z0-9_]*)\]/g;

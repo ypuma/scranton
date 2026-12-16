@@ -119,7 +119,7 @@ test('run and HITL validation, no pending stop/answer conflicts', async (t) => {
 });
 
 test('real demo breaker -> pendingHuman -> feedback -> success', { timeout: 60000 }, async (t) => {
-  const { srv } = await setup(t);
+  const { srv, hive } = await setup(t);
   assert.equal((await request(srv, '/api/runs', { demo: { scenario: 'breaker', delayMs: 0 } })).status, 202);
   assert.equal((await request(srv, '/api/runs', { demo: { scenario: 'happy' } })).status, 409);
   const control = () => request(srv, '/api/control').then((r) => r.value);
@@ -133,6 +133,10 @@ test('real demo breaker -> pendingHuman -> feedback -> success', { timeout: 6000
   assert.equal(done.run, null);
   assert.equal(done.pendingHuman, null);
   assert.match(done.lastExit.outputTail, /Run finished: success/);
+  const last = JSON.parse(fs.readFileSync(path.join(hive, 'events.jsonl'), 'utf8').trimEnd().split('\n').at(-1));
+  assert.equal(last.type, 'run_finished');
+  assert.equal(last.runId, done.lastExit.runId);
+  assert.equal(done.lastExit.finishedSeq, last.seq);
 });
 
 test('stop API before/during run publishes aborted exit 130; close stops human wait', { timeout: 30000 }, async (t) => {
@@ -150,7 +154,7 @@ test('stop API before/during run publishes aborted exit 130; close stops human w
 test('injectable runner receives argv-only request, workspace and output tail', async (t) => {
   let invocation;
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, stdout: new PassThrough(), stderr: new PassThrough() });
-  const { srv, workspace } = await setup(t, { runner: (...args) => { invocation = args; return child; } });
+  const { srv, workspace, hive } = await setup(t, { runner: (...args) => { invocation = args; return child; } });
   const text = '--evil & echo "hi"';
   assert.equal((await request(srv, '/api/runs', { request: text, noPlan: true, maxCycles: 2 })).status, 202);
   assert.equal(invocation[0], process.execPath);
@@ -162,6 +166,12 @@ test('injectable runner receives argv-only request, workspace and output tail', 
   child.emit('close', 7);
   const done = (await request(srv, '/api/control')).value;
   assert.equal(done.lastExit.exitCode, 7);
+  assert.equal(done.lastExit.finishedSeq, undefined);
+  for (const fields of [{ runId: 'earlier' }, { status: 'running' }, { lastSeq: -1 }, { lastSeq: '2' }]) {
+    const state = { v: 1, runId: done.lastExit.runId, lastSeq: 2, status: 'finished', ...fields };
+    fs.writeFileSync(path.join(hive, 'state.json'), JSON.stringify(state));
+    assert.equal((await request(srv, '/api/control')).value.lastExit.finishedSeq, undefined);
+  }
   assert.equal(done.lastExit.outputTail.length, 4096);
   assert.ok(!done.lastExit.outputTail.includes('\x1b'));
 });

@@ -14,6 +14,21 @@ function render(f, options = {}) {
 
 const panelRows = (out) => out.split('\n').slice(0, out.split('\n').findIndex((l) => l.includes('Milestones  '))).join('\n');
 
+test('a task chat shows just the Assistant with either a live role event or a saved snapshot', () => {
+  const role = { id: 'pam', kind: 'assistant', builtin: true };
+  for (const events of [[], [{ type: 'run_started', runId: 'task-run', roles: [role] }]]) {
+    const f = { state: { runId: 'task-run', status: 'running', roles: events.length ? [] : [role],
+      agents: { pam: { status: 'working', activity: 'Checking audio' } },
+      execution: { workflow: { gates: [['oscar'], ['angela']] } } }, events };
+    for (const width of [60, 140]) {
+      const out = render(f, { width });
+      assert.match(out, /ASSISTANT/);
+      assert.match(out, /Checking audio/);
+      assert.doesNotMatch(out, /PLANNER|DEVELOPER|QA TESTER|CODE REVIEWER|Stage 1/);
+    }
+  }
+});
+
 test('workflow panels show ordered roles, parallel stage and both gate lanes', () => {
   const f = roleFixture();
   for (const width of [80, 100, 119, 120, 140]) {

@@ -23,6 +23,7 @@ export function reportNotes(text) {
 }
 
 export function formatCommandScope(hiveDir, scope) {
+  if (scope?.projectId === 'tasks') return `--data ${quotePathArgument(scope.dataDir)} --chat ${scope.chatId}`;
   return scope ? `--data ${quotePathArgument(scope.dataDir)} --project ${scope.projectId} --chat ${scope.chatId}` : `--hive ${quotePathArgument(hiveDir)}`;
 }
 

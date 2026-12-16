@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { startBlock, parseControl } from '../../visualizer/public/js/control.js';
-import { TRUST_KEY, trustKey, parseTrusted, isTrusted, rememberTrust, forgetTrust } from '../../visualizer/public/js/trust.js';
+import { TRUST_KEY, trustKey, parseTrusted, isTrusted, rememberTrust, forgetTrust, migrateChatTrust } from '../../visualizer/public/js/trust.js';
 import { harness, CONTROL } from './fixtures/run-drawer.js';
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
@@ -101,6 +101,12 @@ test('trust: the list is bounded and tolerant, a chat is named by project and ch
   assert.equal(isTrusted(store, 'core/a'), false);
   rememberTrust(store, null);
   assert.equal(map.size, 0);
+  rememberTrust(store, 'old/chat');
+  migrateChatTrust(store, { project: 'old', chat: 'chat' }, 'pipeline');
+  assert.equal(isTrusted(store, 'old/chat/team'), false);
+  assert.equal(isTrusted(store, 'old/chat'), false);
+  assert.equal(isTrusted(store, 'old/chat/pipeline'), true);
+  forgetTrust(store, 'old/chat/pipeline');
   rememberTrust(store, 'core/a');
   rememberTrust(store, 'core/b');
   rememberTrust(store, 'core/a');
@@ -167,7 +173,7 @@ test('trust: asked once per chat - the chat that ran on the host has it ticked, 
   await h.$('run-form').fire('submit');
   await h.tick();
   assert.equal(sent.length, 1);
-  assert.deepEqual(JSON.parse(h.storage.map.get(TRUST_KEY)), ['core/a', 'core/n1']);
+  assert.deepEqual(JSON.parse(h.storage.map.get(TRUST_KEY)), ['core/a', 'core/n1/team']);
 });
 
 // ------------------------------------------------------------ findings 9 to 12

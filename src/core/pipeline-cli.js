@@ -157,7 +157,7 @@ export function workspaceProject(registry, dir, stdout) {
 }
 
 /** `scranton pipeline "<task>"`: one Pipeline run in a Registry project, with terminal approvals. */
-export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, cwd = process.cwd(), supervisorFactory = createPipelineSupervisor, auth, pollMs = 400 }) {
+export async function cmdPipeline(task, values, config, { stdout, stderr, stdin = process.stdin, env = process.env, cwd = process.cwd(), supervisorFactory = createPipelineSupervisor, auth, pollMs = 400, continueCommand = 'pipeline' }) {
   // Set by the interactive session (session.js), which already shows the project and chat and continues them itself.
   const inSession = env.SCRANTON_SESSION === '1';
   if (!task.trim()) throw new PipelineUsageError('pipeline needs a task, e.g. scranton pipeline "Fix the failing test" [--workspace DIR]');
@@ -174,10 +174,10 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
   let chat;
   if (values.chat) {
     chat = registry.getChat(project.id, values.chat);
-    if (chat.engine !== 'pipeline') throw new PipelineUsageError('This chat uses the Team engine; omit --chat to start a Pipeline chat');
   } else chat = registry.createChat(project.id, { title: oneLine(task, 60), engine: 'pipeline' });
 
-  const supervisor = supervisorFactory({ dataDir: registry.dataDir, env, auth, context: createContext({ dataDir: registry.dataDir, registry }),
+  const supervisor = supervisorFactory({ dataDir: registry.dataDir, registry, env, auth,
+    onStarting: () => registry.updateChat(project.id, chat.id, { engine: 'pipeline' }), context: createContext({ dataDir: registry.dataDir, registry }),
     dreaming: (projectId) => registry.dreaming(projectId) });
   let runId = null, stopping = false, finished = false, skipLearning = false;
   const reader = lineReader({ stdin, stdout });
@@ -200,14 +200,21 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
   try {
     let checks = explicitChecks(values.check), setup = [];
     if (!checks.length) {
-      try { ({ checks = [], setup = [] } = await supervisor.detect(project, {})); }
-      catch (err) { stderr.write(`Check detection unavailable (${clean(err.message)}); running without checks.\n`); }
+      try {
+        const detected = await supervisor.detect(project, {});
+        // Detection explains its suggestions; launch accepts executable fields only.
+        checks = (detected.checks ?? []).map(({ reason, ...check }) => check);
+        setup = (detected.setup ?? []).map(({ reason, ...step }) => step);
+      } catch (err) { stderr.write(`Check detection unavailable (${clean(err.message)}); running without checks.\n`); }
     }
-    if (!inSession) stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
-    stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}${m.thinking ? ` (${m.thinking})` : ''}`).join(', ')}\n`);
-    stdout.write(`Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`);
+    const checkSummary = `Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`;
+    if (!inSession) {
+      stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
+      stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}${m.thinking ? ` (${m.thinking})` : ''}`).join(', ')}\n`);
+      stdout.write(checkSummary);
+    }
     if (sandbox === 'host') stdout.write('Sandbox: none. Checks run directly on this machine (--trusted-host).\n');
-    const body = { task, models, checks, setup, delivery: values.patch ? 'patch' : 'apply',
+    const body = { task, models, checks, setup, conversation: inSession || continueCommand === 'auto', delivery: values.patch ? 'patch' : 'apply',
       sandbox: sandbox === 'host' ? { mode: 'host', trustHost: true } : { mode: sandbox } };
     let result;
     try { result = await supervisor.start(project, chat, body); }
@@ -229,7 +236,11 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
         await new Promise((resolve) => setTimeout(resolve, pollMs));
         continue;
       }
-      for (const e of view.events) { const line = eventLine(e); if (line) stdout.write(`${line}\n`); }
+      for (const e of view.events) {
+        if (inSession && e.type === 'llm_call' && e.data?.ok !== false) continue;
+        const line = eventLine(e);
+        if (line) stdout.write(`${line}\n`);
+      }
       after = view.lastSeq;
       const status = view.status;
       if (status && TERMINAL.has(status.status)) finished = true;
@@ -237,8 +248,10 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       if (status && TERMINAL.has(status.status) && !view.live) break;
       if (status?.status === 'awaiting_approval' && !view.live && status.pending && status.pending.digest !== lastDecided) {
         const { gate, digest } = status.pending;
-        if (gate === 'plan') stdout.write(`\n${planText(view.plan)}\n`);
-        else {
+        if (gate === 'plan') {
+          stdout.write(`\n${planText(view.plan)}\n`);
+          if (inSession) stdout.write(checkSummary);
+        } else {
           let diff = '';
           try { diff = supervisor.artifact(chat, runId, 'diff').content; } catch {}
           stdout.write(`\nDelivery${body.delivery === 'apply' ? ' (applies to the workspace)' : ' (patch only)'}:\n${diffStat(diff).join('\n') || '  no file changes'}\n`);
@@ -259,7 +272,8 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
     const status = view.status, usage = view.usage;
-    stdout.write(`\nOutcome: ${status.status}${status.failure ? ` - ${oneLine(status.failure.message ?? status.failure.code ?? JSON.stringify(status.failure), 300)}` : ''}\n`);
+    const directAnswer = inSession && status.status === 'succeeded' && status.reply?.kind === 'answer' && status.reply.text;
+    if (!directAnswer) stdout.write(`\nOutcome: ${status.status}${status.failure ? ` - ${oneLine(status.failure.message ?? status.failure.code ?? JSON.stringify(status.failure), 300)}` : ''}\n`);
     if (status.reply?.text) stdout.write(`${clean(status.reply.text).slice(0, 4000)}\n`);
     try {
       const report = JSON.parse(supervisor.artifact(chat, runId, 'report-json').content);
@@ -267,9 +281,9 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
       if (Array.isArray(files) && files.length) stdout.write(`${body.delivery === 'apply' && status.status === 'succeeded' ? 'Workspace changes' : 'Changed in the candidate'}: ${files.length} file${files.length === 1 ? '' : 's'}\n${files.slice(0, 20).map((f) => `  ${clean(typeof f === 'string' ? f : f.path)}`).join('\n')}\n`);
     } catch {}
     if (body.delivery === 'patch' && status.artifacts?.diff) stdout.write(`Patch: ${quotePathArgument(status.artifacts.diff)}\n`);
-    stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
-    if (usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
-    if (!inSession) stdout.write(`Continue: scranton pipeline "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
+    if (!directAnswer) stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
+    if (!directAnswer && usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
+    if (!inSession) stdout.write(`Continue: scranton ${continueCommand} "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);
     const code = status.status === 'succeeded' ? 0 : 1;
     // close() aborts learner cycles, so wait for the one this run started; learning never changes the exit code.
     // SIGTERM and SIGHUP stop the learner like Ctrl-C; the learner's parent guard covers a hard kill.

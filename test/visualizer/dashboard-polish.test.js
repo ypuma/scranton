@@ -157,11 +157,10 @@ test('chat header: the title and the project carry their full text, and the titl
   // the sidebar's chat links say theirs as well
   assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /title=\{`\$\{c\.title\} · \$\{c\.label\}/);
 
-  // the chat header island: the title gives way and takes two lines at most, the project is not cut while the title
-  // can give way, the picker takes what it needs
+  // the chat header island: the title gives way and takes two lines at most, the project has its own single line, the picker takes what it needs
   const head = readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8');
   assert.match(head, /const CLAMP = \{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden', overflowWrap: 'anywhere', minWidth: 0, flex: '0 1 auto' \};/);
-  assert.match(head, /id="thread-project" title=\{name\.projectTitle\} maxLines=\{1\} style=\{\{ flex: '0 0 auto', maxWidth: '50%' \}\}/);
+  assert.match(head, /id="thread-project" title=\{name\.projectTitle\} maxLines=\{1\}/);
   assert.match(head, /<div id="thread-runs" title=\{picker\.title\} style=\{\{ flex: '0 1 20rem', minWidth: '12rem' \}\}>/);
 });
 

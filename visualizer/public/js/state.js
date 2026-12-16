@@ -7,27 +7,30 @@ export const PARTICIPANTS = [...AGENT_IDS, 'human'];
 export const GATE_ROLES = ['oscar', 'hank', 'angela'];
 // what the engine runs when run_started reports no workflow (every run before gates existed)
 export const LEGACY_GATES = Object.freeze([Object.freeze(['angela'])]);
+// The Assistant runs task chats alone; it is built in but never part of a Team or Pipeline run.
+export const ASSISTANT_ID = 'pam';
 // What the built-in agents are called (.enma/agent-names-contract.md). The one table of the browser: every other
 // module asks displayName, shortName, roleTitle, roleDescription, instanceLabel or theName. src/core/workflow.js
 // holds the same four for Node; test/visualizer/agent-names.test.js compares them.
-export const ROLE_NAMES = { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester' };
+export const ROLE_NAMES = { michael: 'Planner', dwight: 'Developer', oscar: 'Code Reviewer', hank: 'Security Auditor', angela: 'QA Tester', pam: 'Assistant' };
 // where there is no room: a table column, a chip, a card's foot
-export const ROLE_SHORT = { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA' };
+export const ROLE_SHORT = { michael: 'Planner', dwight: 'Developer', oscar: 'Reviewer', hank: 'Security', angela: 'QA', pam: 'Assistant' };
 // what an agent does, shown beside its name
-export const ROLE_TITLES = { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result' };
+export const ROLE_TITLES = { michael: 'Plans the work', dwight: 'Writes the code', oscar: 'Reviews the changes', hank: 'Checks security', angela: 'Tests the result', pam: 'Carries out one instruction' };
 export const ROLE_DESCRIPTIONS = {
   michael: 'Breaks the request into milestones, judges progress when a milestone fails and, in a chat, writes the final reply.',
   dwight: 'Implements one milestone at a time and fixes what the checks report.',
   oscar: 'Reviews each milestone\'s changes for defects, regressions and test coverage. Never edits the project.',
   hank: 'Audits each milestone\'s changes for exploitable weaknesses. Never edits the project.',
   angela: 'Runs the tests and the program against every acceptance criterion. Never edits the project.',
+  pam: 'Works alone in a task chat: investigates, troubleshoots and configures this computer as one instruction asks. Not part of Team or Pipeline runs.',
 };
 // a gate in the workflow summary: "Review + Security -> Tests"
 export const GATE_STEP = { oscar: 'Review', hank: 'Security', angela: 'Tests' };
 export const GATE_RESULTS = ['passed', 'failed', 'blocked', 'error'];
 // a custom agent id (.enma/custom-agents-contract.md section 2): no dash, so 'seclint-m1' splits cleanly
 export const ROLE_ID_RE = /^[a-z][a-z0-9]{1,19}$/;
-const ROLE_KINDS = ['planner', 'developer', 'gate'];
+const ROLE_KINDS = ['planner', 'developer', 'gate', 'assistant'];
 export const LOG_SIZE = 500;
 export const CHAT_SIZE = 200;
 // The control route and agent_chat accept 16000; the view keeps a bounded copy.
@@ -185,7 +188,7 @@ export function theName(id, state = null) {
   const role = roleOf(id, state);
   if (!role) return String(id ?? '?');
   const where = instanceWhere(id, role, state);
-  return `${AGENT_IDS.includes(role) ? 'the ' : ''}${displayName(role, state)}${where ? ` (${where})` : ''}`;
+  return `${Object.hasOwn(ROLE_NAMES, role) ? 'the ' : ''}${displayName(role, state)}${where ? ` (${where})` : ''}`;
 }
 
 // What a name's tooltip adds to it: what the agent does, and the raw id where the label is not the id.

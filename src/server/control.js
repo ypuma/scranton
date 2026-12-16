@@ -1,5 +1,5 @@
 import { saveAgent, deleteAgent, validateAgentId } from '../core/agents-config.js';
-import { AGENT_IDS } from '../core/state.js';
+import { AGENT_IDS, ASSISTANT_ID } from '../core/state.js';
 import { normalizeWorkflow } from '../core/workflow.js';
 import { agentCatalog, resolvePrompt, editablePromptText } from '../core/prompts.js';
 import fs from 'node:fs';
@@ -20,6 +20,7 @@ import { getAuthService } from '../core/auth.js';
 import { isLoopbackAddress } from '../core/network.js';
 import { teamDreamingContext } from '../core/dreaming-sources.js';
 
+const TASK_FIELDS = ['request', 'models', 'permissions', 'sandbox', 'trustedHost', 'sandboxImage', 'sandboxNetwork', 'approvals'];
 const SCENARIOS = ['happy', 'flaky', 'breaker', 'blocked', 'changes_once', 'security_issues', 'question', 'progress', 'access'];
 // Error/blocked invocations can retry; only completed instances stop accepting queued chat.
 const CHAT_RECIPIENT_STATES = new Set(['idle', 'thinking', 'working', 'waiting', 'blocked', 'error']);
@@ -54,7 +55,7 @@ export async function readBody(req) {
   } catch { throw error(400, 'Expected a JSON object'); }
 }
 
-export function createControl({ hive, workspace, runner = spawn, auth = getAuthService(), closeAuth = true, acquire = acquireRunLease, prepareThread = false, fixedWorkspace = false, promptsDir, gates, recoveryDocker, onStarting = () => {}, dreaming, threadContext, modelWindows = prepareThread && threadContext ? createModelWindows() : undefined }) {
+export function createControl({ hive, workspace, task = false, runner = spawn, auth = getAuthService(), closeAuth = true, acquire = acquireRunLease, prepareThread = false, fixedWorkspace = false, promptsDir, gates, recoveryDocker, onStarting = () => {}, dreaming, threadContext, modelWindows = prepareThread && threadContext ? createModelWindows() : undefined }) {
   workspace = path.resolve(workspace ?? 'workspace');
   let active = null;
   let lastExit = null;
@@ -100,6 +101,10 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     }
     let state = null;
     try { state = JSON.parse(fs.readFileSync(path.join(hive, 'state.json'), 'utf8')); } catch { /* not yet published */ }
+    // The control poll can outrun the journal stream. Report the saved position, never infer a result from the exit code.
+    const exit = lastExit && state?.v === 1 && state.runId === lastExit.runId &&
+      ['finished', 'aborted', 'failed'].includes(state.status) && Number.isSafeInteger(state.lastSeq) && state.lastSeq > 0
+      ? { ...lastExit, finishedSeq: state.lastSeq } : lastExit;
     if (!active || state?.runId !== active.info.runId) state = null;
     const instances = state?.instances ?? {};
     let execution = null;
@@ -120,7 +125,7 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     catch (err) { configurationError = err.message; }
     void recoverGone();
     const orphan = active ? null : orphanSnapshot(hive, recoveryError);
-    return { v: 1, enabled: true, dreamingWarning, workspace, scenarios: SCENARIOS, run: active?.info ?? null, lastExit, pendingHuman, defaults: { permissions, execution, workflow, models, agents, thinkingLevels: THINKING_LEVELS, configurationError }, instances, sessions: state?.sessions ?? {}, chatAck: state?.chatAck ?? null, recoveryRequired: Boolean(orphan), orphan };
+    return { v: 1, enabled: true, dreamingWarning, workspace, scenarios: SCENARIOS, run: active?.info ?? null, lastExit: exit, pendingHuman, defaults: { permissions, execution, workflow, models, agents, thinkingLevels: THINKING_LEVELS, configurationError }, instances, sessions: state?.sessions ?? {}, chatAck: state?.chatAck ?? null, recoveryRequired: Boolean(orphan), orphan };
   }
 
   function stop(delay = 15000) {
@@ -154,6 +159,10 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     await recoverGone();
     if (active || closing || recovery) throw error(409, 'A run is already alive or the server is closing');
     if (readRunLease(hive)?.mode === 'undo') throw error(409, 'An undo is running in this chat; wait for it to finish or recover it before starting a run.');
+    // A task chat runs the Assistant alone: no plan, milestones, gates or demo scenarios.
+    const extra = task ? Object.keys(body).filter((key) => !TASK_FIELDS.includes(key)) : [];
+    if (extra.length) throw error(400, `Task chats do not take ${extra.join(', ')}; allowed: ${TASK_FIELDS.join(', ')}`);
+    if (task && body.models !== undefined && object(body.models) && Object.keys(body.models).some((role) => role !== ASSISTANT_ID)) throw error(400, `Task chats only take a model for ${ASSISTANT_ID}`);
     const demo = body.demo;
     if (demo !== undefined && (!object(demo) || !SCENARIOS.includes(demo.scenario) ||
       (demo.delayMs !== undefined && (!Number.isInteger(demo.delayMs) || demo.delayMs < 0 || demo.delayMs > 5000)))) throw error(400, 'Invalid demo');
@@ -197,11 +206,13 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     const ws = body.workspace ?? workspace;
     fs.mkdirSync(ws, { recursive: true });
     const mode = demo ? 'demo' : 'run';
-    const args = [path.join(PACKAGE_ROOT, 'bin', 'scranton.js'), mode];
+    const args = [path.join(PACKAGE_ROOT, 'bin', 'scranton.js'), ...(task ? ['agent', ASSISTANT_ID] : [mode])];
     if (demo) args.push('--scenario', demo.scenario, '--delay', String(demo.delayMs ?? 600));
     else if (body.request.length <= 4000) args.push('--', body.request);
     // parseArgs accepts options after positionals, but not after the -- terminator.
-    const options = ['--gates', workflow.gates.map((stage) => stage.join('+')).join(','), '--single-hive', '--hive', hive, '--workspace', ws, '--on-breaker', 'hive'];
+    // Conversation mode publishes the Assistant's final report as run_reply, which later turns read back.
+    const options = task ? ['--single-hive', '--hive', hive, '--workspace', ws, '--conversation']
+      : ['--gates', workflow.gates.map((stage) => stage.join('+')).join(','), '--single-hive', '--hive', hive, '--workspace', ws, '--on-breaker', 'hive'];
     if (body.permissions !== undefined) options.push('--permissions', body.permissions);
     if (body.maxCycles !== undefined) options.push('--max-cycles', String(body.maxCycles));
     if (body.maxStalledCycles !== undefined) options.push('--max-stalled', String(body.maxStalledCycles));
@@ -237,7 +248,7 @@ export function createControl({ hive, workspace, runner = spawn, auth = getAuthS
     if (!demo) {
       const launchConfig = loadConfig({ cwd: PACKAGE_ROOT, env: { ...process.env, ...modelEnv, SCRANTON_DATA: '', SCRANTON_SETTINGS_DIR: baseConfig.settingsDir }, flags: { workspace: ws, hive, gates: workflow.gates.map((s) => s.join('+')).join(','), sandbox: body.sandbox, trustedHost: body.trustedHost, sandboxImage: body.sandboxImage, sandboxNetwork: body.sandboxNetwork === 'bridge' ? 'allow' : body.sandboxNetwork, permissions: body.permissions, approve: body.approvals?.tools.join(','), approvalTimeout: body.approvals?.timeoutSeconds } });
       if (prepareThread && threadContext) {
-        const [planner, developer] = await Promise.all(['michael', 'dwight'].map((id) => modelWindows.resolve(launchConfig.agents[id].modelSetting.value)));
+        const [planner, developer] = await Promise.all((task ? [ASSISTANT_ID, ASSISTANT_ID] : ['michael', 'dwight']).map((id) => modelWindows.resolve(launchConfig.agents[id].modelSetting.value)));
         recipients = { planner, developer };
       }
     }

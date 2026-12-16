@@ -12,6 +12,16 @@ The latest **10** points are retained. Originals larger than **16 MiB** are not 
 
 **Not covered:** Shared/direct workspace execution, standalone `agent`, and Python Pipeline chats. Shared writes directly to the workspace. A standalone agent in a private worktree leaves its changes there without integration and prints that path when it finishes. Undo does not reset the Git index or history. [External writes](sandbox-and-approvals.md#outside-worktree-access) are also outside undo.
 
+## Preview a goal
+
+From the project directory, run `scranton goal undo-preview` or `/goal undo-preview` in a session. Add `--json` for the file list and totals. On the local dashboard, choose **View goal → Preview undo**. Stop active runs in the project first.
+
+The preview works backward from the newest goal attempt. For example, suppose attempt one writes a file, you edit it and attempt two changes it again. Reversing attempt two would bring back your edit. The preview marks the file **changed** for attempt one so you can keep that edit. If a newer run still has open conflicts, the affected older operations appear as **blocked**.
+
+The preview checks available originals and flags missing, corrupt and oversized backups. It lists known attempts even when they produced no restore point. Older goals may lack run IDs for some attempts. The preview reports the gap and excludes unrelated runs from its totals. Those runs can still block an earlier undo in the same chat.
+
+No files are restored or reserved. Check again after any edit. To proceed, undo **one run at a time** using the project, chat and run IDs below. Each undo rechecks the workspace.
+
 ## Use undo and inspect points
 
 ```powershell
@@ -19,6 +29,7 @@ node bin/scranton.js undo --hive .scranton-hive --list
 node bin/scranton.js undo --hive .scranton-hive
 node bin/scranton.js undo --hive .scranton-hive --run RUN-ID
 node bin/scranton.js undo --data .scranton-data --project PROJECT-ID --chat CHAT-ID
+node bin/scranton.js undo --data .scranton-data --project PROJECT-ID --chat CHAT-ID --run RUN-ID
 ```
 
 Undo proceeds in reverse order within a Hive. Without `--run`, it selects the newest run with files still to restore. Undo refuses an older point while newer points are open, even with `--force`; the error names the newer run IDs. If newer points remain open because you kept subsequent edits, decide whether to force their undo (overwriting those edits) or leave both points alone.
@@ -26,6 +37,8 @@ Undo proceeds in reverse order within a Hive. Without `--run`, it selects the ne
 Undo restores affected originals to their pre-run state and removes files created by the run. It reports only paths it actually changed. `--list` distinguishes open, partly undone, fully undone, and no-restorable-files points and calls out missing backups. `files` is the total; `undone` counts files already restored or removed; `unrestorable` counts files without usable backups. `remaining` counts restorable files without `undoneAt` or `undoUnrestorable`. Kept `changed` files and temporarily `blocked` files keep a point open. A point is settled when `undoneAt` is set or `remaining:0`, even if the process stopped before writing the final timestamp. Explicit undo fills in that timestamp and still reports unrestorable files on retries. Directories created by the run that cannot be removed cause warnings, not an open point.
 
 Unreadable entries appear as `unreadable`, are never selected, and are left alone by pruning. Normal undo remains available for readable points. Force is refused if an unreadable entry's directory timestamp is newer than the selected point; the error names the unreadable entry.
+
+On Linux and macOS, editing an existing file without changing its executable flag preserves its permission bits. New files respect the process’s `umask`. When undo writes back an original file, it restores the recorded permission bits. If the filesystem refuses that step, the current file stays in place and the conflict can be retried.
 
 ## Conflict codes
 

@@ -11,20 +11,27 @@
 @font-face { font-family: "Geist"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("fonts/geist-latin-ext-wght-normal.woff2") format("woff2"); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
 
 :root {
-  --bg: #0b0b0b;
-  --panel: #121212;
-  --panel-2: #181818;
-  --fill: #1e1e1e;      /* resting fill of a secondary control */
-  --fill-hover: #292929;
-  --row-line: #1a1a1a;
-  --flash: #232323;
-  --line: #242424;
-  --line-strong: #383838;
-  --text: #ededed;
-  --text-2: #a6a6a6;
-  --text-3: #8d8d8d; /* smallest readable tone: >= 4.5:1 on --bg, --panel and --panel-2 */
-  --text-4: #5c5c5c; /* decoration only (glyphs, hairline marks) */
-  --bar: rgba(11, 11, 11, 0.72);
+  --bg: #141525;
+  --panel: #1b1d32;
+  --panel-2: #23253c;
+  --fill: #292b46;      /* resting fill of a secondary control */
+  --fill-hover: #343752;
+  --row-line: #292b40;
+  --flash: #34304b;
+  --line: #34364e;
+  --line-strong: #565972;
+  --text: #f5f1fc;
+  --text-2: #c5c2d7;
+  --text-3: #a6a4bf; /* smallest readable tone: >= 4.5:1 on --bg, --panel and --panel-2 */
+  --text-4: #76768e; /* decoration only (glyphs, hairline marks) */
+  --bar: rgba(23, 24, 42, 0.96);
+  --brand: #ffbd99;
+  --brand-hover: #ffd2b8;
+  --on-brand: #322032;
+  --selection: #383152;
+  --lilac: #cabaff;
+  --hero-ink: #17172a;
+  --workspace-art: url("/workspace-folds.jpg");
   --scrim: rgba(0, 0, 0, 0.6);
   --shadow: rgba(0, 0, 0, 0.55);
   --scroll-thumb: var(--line-strong);
@@ -45,16 +52,16 @@
   --s5: 1.5rem;
   --s6: 2rem;
   --gutter: var(--s6);
-  --radius: 0.625rem;
+  --radius: 0.875rem;
   --radius-s: 0.4375rem;
-  --topbar-h: 3rem;
+  --topbar-h: 3.5rem;
   --read: none; /* the Chat view uses the whole main column: the transcript and what is docked under it */
   --rail-w: 22rem; /* the run rail beside it */
   --win-control-w: 2.875rem; /* 46 px, a Windows caption button */
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
   --dur: 180ms;
   --dur-slow: 280ms;
-  /* Status tones, the only colours on the page: passed, failed, waiting on a human, running. Each is a text tone
+  /* Status tones: passed, failed, waiting on a human, running. Each is a text tone
      (>= 4.5:1 on --bg, --panel and --panel-2), a wash to set it on and a hairline. Declared here and nowhere else. */
   --ok: #4cc38a;
   --ok-bg: rgba(76, 195, 138, 0.13);
@@ -111,7 +118,7 @@ code:not([data-astryx-theme] *), .mono { font-family: var(--mono); font-size: va
 
 button { font: inherit; color: inherit; }
 
-:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
 
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -143,8 +150,8 @@ h1, h2, h3 { margin: 0; }
 }
 .btn:hover { background: var(--fill-hover); }
 .btn:active, .icon-btn:active, .tab:active, .seg:active { transform: scale(0.97); transition-duration: 0ms; }
-.btn-primary { background: var(--text); color: var(--bg); }
-.btn-primary:hover { background: #d4d4d4; }
+.btn-primary { background: var(--brand); color: var(--on-brand); }
+.btn-primary:hover { background: var(--brand-hover); }
 .btn-quiet { background: transparent; color: var(--text-2); }
 .btn-quiet:hover { background: var(--fill); color: var(--text); }
 .btn-small { height: 1.75rem; padding: 0 var(--s3); font-size: var(--fs-s); }
@@ -300,12 +307,16 @@ input[type="checkbox"]:not([data-astryx-theme] *):focus-visible, input[type="rad
   left: 0;
   right: 0;
   top: 100%;
-  height: var(--s3);
-  background: linear-gradient(var(--bar), rgba(11, 11, 11, 0));
+  height: 1px;
+  background: var(--line);
   pointer-events: none;
 }
 
-.wordmark { padding-left: var(--s2); font: 600 var(--fs-s) var(--sans); letter-spacing: 0.16em; color: var(--text-2); }
+.topbar .wordmark { display: inline-flex; align-items: center; gap: var(--s2); font: 650 1.15rem/1 var(--sans); letter-spacing: -0.045em; color: var(--text); }
+.wordmark::before {
+  content: ""; display: inline-block; flex: none; width: 1.4rem; height: 1.4rem; border-radius: 0.3rem;
+  background: linear-gradient(135deg, var(--brand) 0 34%, transparent 34% 41%, var(--lilac) 41% 61%, transparent 61% 68%, var(--brand) 68%);
+}
 
 .top-actions { display: flex; align-items: center; gap: var(--s2); flex: none; }
 /* a quiet line, not a banner: the bar keeps its height and the view does not move */
@@ -387,7 +398,7 @@ body[data-shell="desktop"] .main { position: relative; }
 
 /* ------------------------------------------------------------ shell */
 .shell { flex: 1 1 auto; min-width: 0; display: flex; align-items: flex-start; }
-.main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; padding-bottom: var(--s6); }
+.main { background: linear-gradient(155deg, var(--panel) 0, var(--bg) 26rem); flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; padding-bottom: var(--s6); }
 /* where an island's panel sits in the column; empty while it draws nothing */
 .island-slot { flex: none; min-width: 0; }
 /* an island that draws a part of the shell itself (the top bar): its host and theme wrapper take no box */
@@ -1279,8 +1290,8 @@ body[data-view="dashboard"][data-run="yes"] .followup:focus-within #followup-cou
 .sidebar {
   position: sticky;
   top: var(--topbar-h);
-  flex: 0 0 15rem;
-  width: 15rem;
+  flex: 0 0 16.25rem;
+  width: 16.25rem;
   height: calc(100vh - var(--topbar-h));
   display: flex;
   flex-direction: column;
@@ -1949,7 +1960,7 @@ body[data-scope="none"] #chat-view { display: none; }
 /* the end of the transcript while a run is going: who is working now, and what its model is writing at this moment */
 .chat-live { display: grid; gap: var(--s3); max-width: var(--read); min-width: 0; margin-top: var(--s5); }
 .chat-live[hidden] { display: none; }
-.chat-live-entry { display: grid; gap: var(--s1); padding: var(--s3) var(--s4); border: 1px dashed var(--line-strong); border-radius: var(--radius); min-width: 0; }
+.chat-live-entry { display: grid; gap: var(--s1); padding: var(--s3) var(--s4); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); min-width: 0; }
 .chat-live-glyph { flex: none; font-size: var(--fs-xs); color: var(--run); }
 .chat-live-line { flex: 1 1 auto; min-width: 0; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-live-label { font-size: var(--fs-xs); letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); }
@@ -1968,7 +1979,8 @@ body[data-scope="none"] #chat-view { display: none; }
 /* an entry: a quiet label line (who, role, context, time) and the text under it */
 .chat-entry { margin: 0; min-width: 0; }
 .chat-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); min-width: 0; font-size: var(--fs-s); color: var(--text-3); }
-.chat-who { font-size: var(--fs); font-weight: 600; color: var(--text); }
+.chat-who { font-size: var(--fs); font-weight: 600; color: var(--lilac); }
+.chat-entry:is([data-kind="request"], [data-kind="human"]) .chat-who { color: var(--brand); }
 .chat-context { overflow-wrap: anywhere; min-width: 0; }
 .chat-context::before { content: "· "; color: var(--text-4); }
 .chat-head .badge { font-size: var(--fs-s); }
@@ -2261,6 +2273,10 @@ body[data-view="chat"][data-run="none"] .followup:not([data-off="true"]) { margi
 }
 .clamp-more { justify-self: start; align-self: flex-start; margin: 0; }
 .code-block { margin: 0; max-width: 100%; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--bg); font: var(--fs-s)/1.55 var(--mono); tab-size: 2; }
+.code-block.copy-host { padding-right: calc(var(--s4) + var(--s5)); }
+@media (pointer: coarse) {
+  .code-block.copy-host { padding-right: calc(var(--s6) + var(--s5)); }
+}
 .code-block code { display: block; padding: 0; background: none; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* --indent: the columns of the line's own indent; a wrapped line starts under its text, not at the left edge */
 .code-line { display: block; min-height: 1.55em; padding-left: calc(var(--indent, 0) * 1ch); text-indent: calc(var(--indent, 0) * -1ch); }

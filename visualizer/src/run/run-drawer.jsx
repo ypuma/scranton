@@ -184,21 +184,28 @@ function Advanced({ s, form }) {
   );
 }
 
-function Team({ s, m, form, picker, submit }) {
+// the request of a Team run, or the instruction of a task run, with its count and mic host
+function RequestField({ s, form, submit, label, rows, placeholder, count = s.requestCount, invalid = s.invalid.includes('request') }) {
+  return (
+    <VStack gap={1}>
+      <TextArea id="f-request" label={label} value={s.fields.request} rows={rows} htmlMaxLength={32768} placeholder={placeholder}
+        onChange={(v) => form.set('request', v)} status={bad(invalid)} aria-describedby="f-request-count" onKeyDown={submit} />
+      <HStack gap={2} hAlign="end" vAlign="center">
+        <span className="dictate" data-dictate="f-request" hidden />
+        <Text type="supporting" id="f-request-count">{count}</Text>
+      </HStack>
+    </VStack>
+  );
+}
+
+function Team({ s, m, form, picker, submit, sharedRequest }) {
   const f = s.fields;
   const inv = new Set(s.invalid);
   return (
     <VStack gap={4}>
       {s.configError && <Text as="p" display="block" id="config-error" role="alert" style={ERROR}>{s.configError}</Text>}
-      <VStack gap={1}>
-        <TextArea id="f-request" label={<>Request{s.requestOptional && <Text type="supporting"> optional for a demo</Text>}</>} value={f.request} rows={5}
-          htmlMaxLength={32768} placeholder="What should the agents build?" onChange={(v) => form.set('request', v)} status={bad(inv.has('request'))}
-          aria-describedby="f-request-count" onKeyDown={submit} />
-        <HStack gap={2} hAlign="end" vAlign="center">
-          <span className="dictate" data-dictate="f-request" hidden />
-          <Text type="supporting" id="f-request-count">{s.requestCount}</Text>
-        </HStack>
-      </VStack>
+      {!sharedRequest && <RequestField s={s} form={form} submit={submit} rows={5} placeholder="What should the agents build?"
+        label={<>Request{s.requestOptional && <Text type="supporting"> optional for a demo</Text>}</>} />}
       <Collapsible id="run-options" isOpen={s.options} onOpenChange={form.setOptions}
         trigger={<span><Text weight="semibold">Options</Text> <Text type="supporting" id="run-options-summary">{s.optionsSummary}</Text></span>}>
         <VStack gap={4}>
@@ -220,6 +227,48 @@ function Team({ s, m, form, picker, submit }) {
         <CheckboxInput id="f-trusted" label="I trust this request and workspace, and accept that the agents run without a sandbox"
           description={s.trust.kept ? 'accepted for this chat' : undefined} value={f.trusted} onChange={(on) => form.set('trusted', on)}
           aria-invalid={inv.has('trustedHost') || undefined} />
+      )}
+    </VStack>
+  );
+}
+
+// ------------------------------------------------------------ task
+// A task chat's run: the instruction, the Assistant's model, the permissions and whether it runs on this computer.
+// No workspace, engine, gates, lead, parallelism or budget: a task run has the Assistant alone.
+function Task({ s, m, form, picker, submit }) {
+  const f = s.fields;
+  const inv = new Set(s.invalid);
+  const row = m.shown ? m.rows.find((r) => r.role === 'pam') : null;
+  return (
+    <VStack gap={4} id="task-fields">
+      {s.configError && <Text as="p" display="block" id="config-error" role="alert" style={ERROR}>{s.configError}</Text>}
+      <RequestField s={s} form={form} submit={submit} label="Instruction" rows={6} placeholder="What should the Assistant check, fix or set up on this computer?" />
+      {m.status && <Hint id="models-status">{m.status}</Hint>}
+      {row && (
+        <VStack gap={0.5} id="model-row-pam" data-role="pam">
+          <Selector id="f-model-pam" data-role="pam" label={<>Model <Text type="supporting">of the Assistant</Text></>}
+            options={toSelector(row.options)} value={row.value || NONE} status={bad(row.invalid)}
+            onChange={(v) => picker.pick('pam', fromSelector(v))} aria-describedby="f-model-pam-note" />
+          {row.note && <Hint id="f-model-pam-note">{row.note}</Hint>}
+        </VStack>
+      )}
+      <RadioList id="f-permissions" label="Permissions" value={f.permissions} onChange={(v) => form.set('permissions', v)}
+        htmlName="permissions" aria-describedby="f-permissions-note">
+        {PERMISSIONS.map((o) => <RadioListItem key={o.value} id={`f-permissions-${o.value}`} value={o.value} label={o.label} description={o.hint} />)}
+      </RadioList>
+      <Hint id="f-permissions-note">Paths outside the Assistant&apos;s private folder. The home folder, credentials and anything under ~/.config always need your click.</Hint>
+      <CheckboxInput id="f-task-host" label="Run on this computer (no sandbox)" value={s.task.host} onChange={(on) => form.set('host', on)}
+        description="Commands run with your user rights. The sandbox, the default, cannot reach the desktop session: audio, D-Bus, systemctl --user." />
+      {s.task.ack && (
+        <CheckboxInput id="f-trusted" label="I trust this instruction, and accept that the Assistant runs commands on this computer without a sandbox"
+          description={s.task.ack.kept ? 'accepted for this chat' : undefined} value={f.trusted} onChange={(on) => form.set('trusted', on)}
+          aria-invalid={inv.has('trustedHost') || undefined} />
+      )}
+      {m.signin && (
+        <HStack gap={2} vAlign="center" wrap="wrap" id="models-signin">
+          <Text>No account is signed in and no API key was found, so the Assistant has no model to use unless an API key is set in the environment.</Text>
+          {m.signin.canOpen && <Button id="models-accounts" size="sm" variant="ghost" label="Open Accounts" onClick={picker.openAccounts} />}
+        </HStack>
       )}
     </VStack>
   );
@@ -288,7 +337,7 @@ function Pipeline({ p, pipe, submit }) {
   return (
     <VStack gap={4} id="pipeline-fields">
       {p.unavailable && <Text as="p" display="block" id="pf-unavailable" role="alert" style={ERROR}>{p.unavailable}</Text>}
-      <VStack gap={1}>
+      {!p.choice && <VStack gap={1}>
         <TextArea id="pf-task" label={<>Task{p.taskOptional && <Text type="supporting"> optional for the demo</Text>}</>} value={p.task} rows={7}
           htmlMaxLength={32768} placeholder="What should change in the project?" onChange={pipe.setTask} status={bad(inv.has('task'))}
           aria-describedby="pf-task-count" onKeyDown={submit} />
@@ -296,7 +345,7 @@ function Pipeline({ p, pipe, submit }) {
           <span className="dictate" data-dictate="pf-task" hidden />
           <Text type="supporting" id="pf-task-count">{p.taskCount}</Text>
         </HStack>
-      </VStack>
+      </VStack>}
       <CheckboxInput id="pf-demo" label="Demo run (sample project, no model)" value={p.demo} onChange={pipe.setDemo}
         description="the engine fixes a bundled sample project with scripted models; it stops at every approval point" />
       {p.demo && (
@@ -440,13 +489,20 @@ export function RunDrawer({ form, picker, pipe, onSubmit }) {
             <LayoutContent padding={4}>
               <VStack gap={4}>
                 {p.choice && (
-                  <RadioList id="f-engine" label="Engine" value={p.engine} onChange={pipe.pickEngine} htmlName="engine">
+                  <RadioList id="f-engine" label="Engine" value={p.choice.preference} onChange={pipe.pickEngine} htmlName="engine">
+                    <RadioListItem id="f-engine-auto" value="auto" label="Automatic"
+                      description={p.choice.automatic} />
                     <RadioListItem id="f-engine-team" value="team" label="Team"
-                      description="the Planner splits the request into milestones, the Developer builds each one, and the Code Reviewer, the Security Auditor and the QA Tester check every turn" />
+                      description="Coordinate agents across milestones, reviews and tests." />
                     <RadioListItem id="f-engine-pipeline" value="pipeline" label="Pipeline" description={p.choice.hint} isDisabled={p.choice.pipelineDisabled} />
                   </RadioList>
                 )}
-                {pipeline ? <Pipeline p={p} pipe={pipe} submit={ctrlEnter} /> : <Team s={s} m={m} form={form} picker={picker} submit={ctrlEnter} />}
+                {p.choice && <RequestField s={s} form={form} submit={ctrlEnter} rows={5} label="Request"
+                  placeholder="What should change in the project?" count={pipeline ? p.taskCount : s.requestCount}
+                  invalid={pipeline ? p.invalid.includes('task') : s.invalid.includes('request')} />}
+                {pipeline ? <Pipeline p={p} pipe={pipe} submit={ctrlEnter} />
+                  : s.task ? <Task s={s} m={m} form={form} picker={picker} submit={ctrlEnter} />
+                    : <Team sharedRequest={Boolean(p.choice)} s={s} m={m} form={form} picker={picker} submit={ctrlEnter} />}
                 {s.error && <Text as="p" display="block" id="run-error" role="alert" tabIndex={-1} style={ERROR}>{s.error}</Text>}
               </VStack>
             </LayoutContent>
@@ -456,7 +512,7 @@ export function RunDrawer({ form, picker, pipe, onSubmit }) {
               <HStack gap={2} hAlign="end" vAlign="center" wrap="wrap">
                 {s.foot.block && <Text type="supporting" id="run-busy" role="status">{s.foot.block}</Text>}
                 <Button label="Cancel" data-close onClick={() => form.requestClose()} />
-                <Button id="run-submit" type="submit" variant="primary" label={s.foot.submitting ? 'Starting...' : 'Start run'} isDisabled={s.foot.submitDisabled} />
+                <Button id="run-submit" type="submit" variant="primary" label={s.foot.submitting ? 'Starting...' : s.task ? s.task.submitLabel : 'Start run'} isDisabled={s.foot.submitDisabled || (p.choice?.pending && p.choice.preference === 'auto')} />
               </HStack>
             </LayoutFooter>
           )}

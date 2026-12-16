@@ -26,14 +26,14 @@ export const FIELD_IDS = {
 
 // getControl(): the control document of the chat; models: the model picker store (model-picker-store.js)
 // onClose(): the drawer asked to close (Escape, Cancel, the backdrop); the run control decides
-export function createRunFormStore({ getControl, models = null, onClose = null }) {
+export function createRunFormStore({ getControl, models = null, onClose = null, onRequest = null }) {
   const listeners = new Set();
   let shown = false;
   let control = getControl();
   let f = {
     request: '', workspace: '', cycles: '', stalled: '', budget: '', noPlan: false, lead: false, demo: false, scenario: '', delay: '250',
     parallel: '', sandbox: 'scranton', trusted: false, image: '', network: false, approveShell: false, approveFiles: false,
-    approvalTimeout: '600', permissions: 'ask',
+    approvalTimeout: '600', permissions: 'ask', host: false,
   };
   let fixedWorkspace = false;
   let workspaceTouched = false;
@@ -48,6 +48,9 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
   let scenariosKey = '';
   let scenarios = [];
   let title = 'New run';
+  // a task run (docs/CONTROL.md "Task chats"): the instruction, the Assistant's model, the permissions and whether it
+  // runs on this computer; null: the Team form
+  let task = null;
   let options = false;
   let advanced = false;
   let error = '';
@@ -142,6 +145,8 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
     return {
       open: shown,
       title,
+      // what the task form shows: the host switch, and the acknowledgement while it is on
+      task: task && { host: f.host, ack: f.host ? { kept: task.kept && f.trusted } : null, submitLabel: task.submitLabel },
       configError: control.configurationError
         ? `The server could not load its configuration: ${clip(control.configurationError, 300)}. Fix scranton.config.json in the workspace first; a run there fails until then.` : '',
       fields: f,
@@ -171,7 +176,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
   function changed() {
     // the gates decide which roles need a model; the model picker follows every change
     const w = workflowView();
-    models?.sync?.({ demo: f.demo, sandbox: f.sandbox, noPlan: f.noPlan, configured: control.models, gates: w.stages, agents: control.agents, names: w.names });
+    models?.sync?.({ demo: f.demo, sandbox: f.sandbox, noPlan: f.noPlan, configured: control.models, gates: w.stages, agents: control.agents, names: w.names, task: Boolean(task) });
     snap = compute();
     for (const fn of listeners) fn();
   }
@@ -264,9 +269,13 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
       changed();
     },
     requestClose: () => onClose?.(),
-    // the drawer opens: target is { title, workspace } of a chat made for the run, or null for the chat on screen
-    open({ target = null, workspace = null, request = '', chatKey = null } = {}) {
+    // the drawer opens: target is { title, workspace } of a chat made for the run, or null for the chat on screen.
+    // taskRun: { host } opens the task form instead, host being the chat's choice to run on this computer (which then
+    // counts as acknowledged until it is switched off and on again).
+    open({ target = null, workspace = null, request = '', chatKey = null, taskRun = null, sameChat = false } = {}) {
       title = target?.title ?? 'New run';
+      task = taskRun ? { kept: Boolean(taskRun.host), hostEnabled: taskRun.hostEnabled, submitLabel: taskRun.submitLabel ?? 'Start task' } : null;
+      if (task) f = { ...f, host: Boolean(taskRun.host), trusted: Boolean(taskRun.host) };
       const fixed = target ? target.workspace : workspace;
       fixedWorkspace = Boolean(fixed);
       if (fixed) f = { ...f, workspace: fixed };
@@ -275,7 +284,8 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
         workspaceTouched = false;
       }
       if (typeof request === 'string' && request.trim()) f = { ...f, request };
-      fillExecution(target ? null : chatKey);
+      if (!task) fillExecution(target && !sameChat ? null : chatKey);
+      else if (!permissionsTouched) f = { ...f, permissions: permissionsDefault(control) };
       fillScenarios();
       error = '';
       invalid = new Set();
@@ -301,6 +311,15 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
     workflowChoice,
     gateOrder,
     values: () => f,
+    // the drawer holds the task form
+    isTask: () => Boolean(task),
+    syncTaskHost() {
+      if (task?.kept && task.hostEnabled && !task.hostEnabled()) {
+        task.kept = false;
+        f = { ...f, host: false, trusted: false };
+        changed();
+      }
+    },
     workspaceReadOnly: () => fixedWorkspace,
     clearError() {
       error = '';
@@ -342,6 +361,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
     setAdvanced(open) { advanced = open; changed(); },
     // ------------------------------------------------------------ the view's changes
     set(name, value) {
+      if (name === 'request') onRequest?.(value);
       if (name === 'workspace') workspaceTouched = true;
       if (name === 'parallel') parallelTouched = true;
       if (name === 'permissions') permissionsTouched = true;
@@ -353,6 +373,13 @@ export function createRunFormStore({ getControl, models = null, onClose = null }
       if (name === 'noPlan') invalid.delete('lead');
       invalid.delete({ cycles: 'maxCycles', stalled: 'maxStalledCycles', budget: 'milestoneTokenBudget', delay: 'delayMs', parallel: 'maxParallel', image: 'sandboxImage', approvalTimeout: 'approvalTimeout' }[name] ?? name);
       if (name === 'trusted') invalid.delete('trustedHost');
+      // switched on, it asks again: an acknowledgement given before is not carried over
+      if (name === 'host') {
+        f = { ...f, trusted: false };
+        if (task) task = { ...task, kept: false };
+        invalid.delete('trustedHost');
+        if (value) want('f-trusted');
+      }
       changed();
     },
     setSandbox(v) {

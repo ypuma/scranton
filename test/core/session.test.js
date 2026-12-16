@@ -95,7 +95,7 @@ test('the first message registers the folder and creates the chat; the second re
   const s = open(f);
   assert.equal(fs.existsSync(f.data), false, 'opening registers nothing');
   assert.equal(s.state.project, null);
-  assert.equal(s.state.engine, 'pipeline');
+  assert.equal(s.state.engine, 'auto');
   assert.match(s.welcome().map(([t]) => t).join('\n'), /first message registers this folder/);
   await s.submit('Fix the add function', ui);
   await s.submit('Now add a test', ui);
@@ -118,6 +118,8 @@ test('Team without a Pipeline runtime; /new, /pipeline and /team', async (t) => 
   const project = registry.addProject({ name: 'calc', workspace: f.ws });
   const s = open(f, { pipeline: false });
   assert.equal(s.state.engine, 'team');
+  assert.match(s.routeHint('Update the help'), /Team.*unavailable/);
+  assert.equal(s.routeHint('/status'), null);
   assert.match(s.welcome().map(([t]) => t).join('\n'), /Team, because the Pipeline runtime is not available \(No bundled or development Pipeline runtime found\); \/pipeline is unavailable\./);
   await s.submit('one', ui);
   await s.submit('/pipeline', ui);
@@ -132,16 +134,64 @@ test('Team without a Pipeline runtime; /new, /pipeline and /team', async (t) => 
   const ui2 = fakeUi(), s2 = open(f);
   await s2.submit('pipe one', ui2);
   await s2.submit('/team', ui2);
+  assert.match(s2.routeHint('Update the help'), /Team.*\/team/);
   await s2.submit('team one', ui2);
   await s2.submit('/model dev openai/gpt-x', ui2);
   await s2.submit('/pipeline', ui2);
+  assert.match(s2.routeHint('Use separate agents'), /Pipeline.*\/pipeline/);
   await s2.submit('pipe two', ui2);
-  const said = ui2.notices.join('\n');
-  assert.match(said, /A chat keeps its engine, so your next message starts a new chat/);
-  assert.deepEqual(ui2.runs.map((argv) => argv[0]), ['pipeline', 'run', 'pipeline']);
+  await s2.submit('/auto', ui2);
+  await s2.submit('Split the migration into milestones', ui2);
+  await s2.submit('Fix the failing parser test', ui2);
+  assert.deepEqual(ui2.runs.map((argv) => argv[0]), ['pipeline', 'run', 'pipeline', 'run', 'pipeline']);
   for (const argv of ui2.runs) assert.ok(!argv.includes('--model'), 'turns never carry --model; roles keep saved models');
   assert.equal(ui2.runs[2][7], '--');
-  assert.equal(new Set(ui2.runs.map((argv) => argv[6])).size, 3, 'each engine switch starts a new chat');
+  assert.equal(new Set(ui2.runs.map((argv) => argv[6])).size, 1, 'automatic and manual switches continue the same chat');
+});
+
+test('auto --explain predicts the route without creating project data or starting a run', async t => {
+  const f = fixture(t);
+  let output = '';
+  const stream = { write: value => { output += value; } };
+  const env = { ...modelsEnv, SCRANTON_CREDENTIALS_DIR: process.env.SCRANTON_CREDENTIALS_DIR, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    SCRANTON_PIPELINE_COMMAND: JSON.stringify([process.execPath, path.resolve('tools/fake-pipeline.js')]) };
+  const cli = (...args) => {
+    output = '';
+    return runCli(['auto', '--data', f.data, '--explain', ...args], { cwd: f.ws, env, stdin: { isTTY: false }, stdout: stream, stderr: stream });
+  };
+  assert.equal(await cli('Fix a parser'), 0, output);
+  assert.match(output, /Pipeline.*default/i);
+  assert.equal(await cli('--json', 'Run a security audit'), 0, output);
+  assert.deepEqual(JSON.parse(output), { engine: 'team', reason: 'The request mentions a security audit.' });
+  env.SCRANTON_PIPELINE_COMMAND = JSON.stringify([path.join(f.dir, 'missing')]);
+  assert.equal(await cli('Update the parser'), 0, output);
+  assert.match(output, /Team.*Pipeline is unavailable/);
+  assert.equal(await cli('--yes', 'Fix it'), 2);
+  assert.ok(!fs.existsSync(f.data));
+  assert.deepEqual(fs.readdirSync(f.ws), []);
+});
+
+test('one-shot auto routes a Team request into an existing Pipeline chat and retains Pipeline approvals on the next prompt', async t => {
+  const f = fixture(t);
+  const registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'Parser', workspace: f.ws });
+  const chat = registry.createChat(project.id, { engine: 'pipeline' });
+  const scope = ['--data', f.data, '--project', project.id, '--chat', chat.id];
+  const env = { ...modelsEnv, SCRANTON_CREDENTIALS_DIR: process.env.SCRANTON_CREDENTIALS_DIR, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    SCRANTON_PIPELINE_COMMAND: JSON.stringify([process.execPath, path.resolve('tools/fake-pipeline.js')]) };
+  let output = '';
+  const stream = { write: value => { output += value; } };
+  const io = { cwd: f.dir, env, stdin: { isTTY: false }, stdout: stream, stderr: stream };
+  t.mock.method(Orchestrator.prototype, 'run', async () => ({ status: 'success', cleanupComplete: true }));
+  assert.equal(await runCli(['auto', ...scope, '--', 'Split the migration into milestones'], io), 0, output);
+  assert.match(output, /Selected Team.*milestones/);
+  assert.match(output, /continue: scranton auto/);
+  assert.equal(registry.getChat(project.id, chat.id).mixed, true);
+  output = '';
+  assert.equal(await runCli(['auto', ...scope, '--', 'Fix the parser test'], io), 2);
+  assert.match(output, /Selected Pipeline.*default/);
+  assert.match(output, /without a terminal, pass --yes/);
+  assert.equal(registry.listChats(project.id).length, 1);
 });
 
 test('/resume by prefix follows the chat engine; /chats marks the open one', async (t) => {
@@ -159,13 +209,34 @@ test('/resume by prefix follows the chat engine; /chats marks the open one', asy
   const said = ui.notices.join('\n');
   assert.match(said, /Continuing Old team chat \(.*, Team\)/);
   assert.match(said, new RegExp(`\\* ${team.id} {2}team`));
-  assert.deepEqual(ui.runs, [['run', '--data', path.resolve(f.data), '--project', project.id, '--chat', team.id, '--', 'continue it']]);
+  assert.deepEqual(ui.runs, [['pipeline', '--data', path.resolve(f.data), '--project', project.id, '--chat', team.id, '--', 'continue it']]);
   assert.match(said, /Usage: \/resume <id>/);
   assert.match(said, /No chat in this project starts with "zzzz"/);
   assert.equal(registry.listChats(project.id).length, 1);
   const resumed = createSession({ values: { data: f.data, project: project.id, chat: team.id }, env: {}, cwd: f.dir, pipelineCheck: () => null, listModels: noAccounts });
   assert.equal(resumed.state.engine, 'team');
   assert.equal(resumed.state.folder, project.workspace);
+});
+
+test('a session makes a pending project goal discoverable without taking over the open chat', async t => {
+  const f = fixture(t), ui = fakeUi(), registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'Reports', workspace: f.ws });
+  const chat = registry.createChat(project.id, { title: 'Regular chat', engine: 'pipeline' });
+  const goal = registry.createChat(project.id, { title: 'CSV' }, 'Fix CSV\nexport');
+  registry.claimGoal(project.id, goal.id, null, 'earlier');
+  registry.finishGoalAttempt(project.id, goal.id, { runId: 'earlier', status: 'partial' });
+  const session = open(f, { values: { chat: chat.id } });
+  const welcome = () => session.welcome().map(([line]) => line).join('\n');
+  assert.match(welcome(), /Goal \(paused\).*Fix CSV export.*\/goal status/);
+  await session.submit('/status', ui);
+  await session.submit('/chats', ui);
+  assert.match(ui.notices.join('\n'), /Goal \(paused\).*\/goal status/);
+  assert.match(ui.notices.join('\n'), /goal +.*CSV/);
+  assert.equal(session.state.chat.id, chat.id);
+  assert.equal(ui.runs.length, 0);
+  registry.abandonGoal(project.id, goal.id);
+  assert.doesNotMatch(welcome(), /\/goal status/);
+  assert.equal(session.goalStatusLine(), null);
 });
 
 test('a message that starts with dashes reaches the command as text', async (t) => {
@@ -204,13 +275,65 @@ test('passthrough commands get this project and chat unless given; sign-in comma
     ['context', 'show', ...scope, '--chat', chat.id],
     ['context', 'budget', '--percent', '20', ...scope],
     ['dreaming', 'status', '--json', ...scope],
-    ['agent', 'set-model', 'dwight', '--provider', 'openai', '--model', 'gpt x'],
-    ['doctor'],
+    ['agent', 'set-model', 'dwight', '--provider', 'openai', '--model', 'gpt x', '--data', f.data],
+    ['doctor', ...scope],
     ['projects', 'list', '--data', path.resolve(f.data)]
   ]);
   assert.deepEqual(ui.outside, [['login', 'claude'], ['provider', 'remove', 'x']]);
   assert.match(ui.notices.join('\n'), /Unknown command \/frobnicate\. \/help lists the commands\./);
   assert.match(ui.notices.join('\n'), /Use \/agent set-model <id>/);
+});
+
+test('session settings and diagnostics use the selected registry and workspace, including before the first run', async t => {
+  const f = fixture(t);
+  const session = open(f);
+  // The launching folder can be unrelated to the selected workspace.
+  fs.writeFileSync(path.join(f.dir, 'scranton.config.json'), '{"pi":{}}');
+  const env = { SCRANTON_SESSION: '1', PATH: process.env.PATH, SCRANTON_ISOLATION_ROOT: path.join(f.dir, 'iso'),
+    SCRANTON_CREDENTIALS_DIR: path.join(f.dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(f.dir, 'pi') };
+  let output = '';
+  const stream = { write: text => { output += text; } };
+  const ui = { notice: assert.fail, async run(argv) {
+    output = '';
+    const code = await runCli(argv, { cwd: f.dir, env, stdout: stream, stderr: stream, stdin: { isTTY: false } });
+    if (argv[0] !== 'doctor') assert.equal(code, 0, output);
+  } };
+  await session.submit('/agent set-model dwight --provider openai --model gpt-6.2-sol', ui);
+  const config = () => registryRunConfig({ dataDir: f.data, env });
+  assert.equal(config().agents.dwight.model, 'gpt-6.2-sol');
+  await session.submit('/agents', ui);
+  assert.match(output, /dwight .*openai\/gpt-6.2-sol .*settings/);
+  await session.submit('/doctor', ui);
+  assert.ok(output.includes('workspace writable: ' + f.ws), output);
+  assert.ok(output.includes('data writable: ' + f.data), output);
+  assert.equal(fs.existsSync(path.join(f.data, 'projects.json')), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'hive')), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'workspace')), false);
+  await session.submit('/agent remove-model dwight', ui);
+  assert.equal(config().agents.dwight.model, null);
+});
+
+test('a session doctor checks the registered project root and honors an explicit Hive', async t => {
+  const f = fixture(t);
+  const registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'Root', workspace: f.ws });
+  const sub = path.join(f.ws, 'sub');
+  fs.mkdirSync(sub);
+  const session = open(f, { values: { workspace: sub } });
+  const ui = fakeUi();
+  for (const command of ['/doctor', '/doctor --hive other', '/agents --hive other', '/agents --data other'])
+    await session.submit(command, ui);
+  assert.deepEqual(ui.runs, [
+    ['doctor', '--data', f.data, '--project', project.id],
+    ['doctor', '--hive', 'other'], ['agents', '--hive', 'other'], ['agents', '--data', 'other']
+  ]);
+  let output = '';
+  const stream = { write: text => { output += text; } };
+  await runCli(ui.runs[0], { cwd: sub, env: { PATH: process.env.PATH, SCRANTON_ISOLATION_ROOT: path.join(f.dir, 'iso'),
+    SCRANTON_CREDENTIALS_DIR: path.join(f.dir, 'credentials'), PI_CODING_AGENT_DIR: path.join(f.dir, 'pi') },
+    stdout: stream, stderr: stream, stdin: { isTTY: false } });
+  assert.ok(output.split('\n').includes('[ ok ] workspace writable: ' + project.workspace), output);
+  assert.deepEqual(registry.listChats(project.id), []);
 });
 
 test('over-long messages, /undo, /status, /clear and /exit', async (t) => {
@@ -262,7 +385,7 @@ test('SCRANTON_SESSION=1 drops only the continue line of a Registry run', async 
   assert.equal(strip(outputs[1]), strip(outputs[0]));
 });
 
-test('SCRANTON_SESSION=1 drops exactly the Pipeline lines that tell how to continue', async (t) => {
+test('a session leaves setup details out of the conversation and keeps file change results', async (t) => {
   const f = fixture(t);
   const registry = createProjectRegistry({ dataDir: f.data });
   const project = registry.addProject({ name: 'calc', workspace: f.ws });
@@ -284,10 +407,12 @@ test('SCRANTON_SESSION=1 drops exactly the Pipeline lines that tell how to conti
     outputs.push(text.replace(/Duration: .*\n/, 'Duration\n').split('\n'));
   }
   const removed = outputs[0].filter((line) => !outputs[1].includes(line));
-  assert.equal(removed.length, 3, removed.join('\n'));
+  assert.equal(removed.length, 5, removed.join('\n'));
   assert.match(removed[0], /^Pipeline in /);
-  assert.match(removed[1], /^Project: .*; chat: .*; run: abcdef123456$/);
-  assert.match(removed[2], /^Continue: scranton pipeline "<task>" --data .* --project .* --chat .*$/);
+  assert.match(removed[1], /^Models: /);
+  assert.match(removed[2], /^Checks: /);
+  assert.match(removed[3], /^Project: .*; chat: .*; run: abcdef123456$/);
+  assert.match(removed[4], /^Continue: scranton pipeline "<task>" --data .* --project .* --chat .*$/);
   assert.deepEqual(outputs[0].filter((line) => !removed.includes(line)), outputs[1]);
 });
 
@@ -340,8 +465,8 @@ test('model rows: saved, Automatic with and without an account, and pinned roles
   fs.writeFileSync(path.join(f.data, 'agents.json'), JSON.stringify({ v: 1, agents: { dwight: { model: { provider: 'anthropic', model: 'claude-x' }, thinking: 'high' } } }));
   const withAccount = await open(f, { listModels: someAccounts, loadRunConfig: scratchConfig(f, { hank: 'env' }) }).modelChoices();
   const rows = roleRows(withAccount);
-  assert.deepEqual(rows.map((r) => r.label), ['All roles', 'Planner', 'Developer', 'Code Reviewer', 'Security Auditor', 'QA Tester']);
-  assert.deepEqual(rows.map((r) => r.uses), ['Pipeline · Team', 'Pipeline: plan · Team', 'Pipeline: implement · Team', 'Team', 'Team', 'Pipeline: review · Team']);
+  assert.deepEqual(rows.map((r) => r.label), ['All roles', 'Planner', 'Developer', 'Code Reviewer', 'Security Auditor', 'QA Tester', 'Assistant']);
+  assert.deepEqual(rows.map((r) => r.uses), ['Pipeline · Team', 'Pipeline: plan · Team', 'Pipeline: implement · Team', 'Team', 'Team', 'Pipeline: review · Team', 'Task chats']);
   assert.equal(rows[1].current, 'Automatic (now openai/gpt-6.2-sol)');
   assert.equal(rows[2].current, 'anthropic/claude-x, thinking high');
   assert.equal(rows[4].note, 'pinned by the environment');
@@ -381,13 +506,13 @@ test('applying a model, auto, a thinking level and "all" with a pinned role skip
   await s.submit('/model dev openai/gpt-x extreme', ui);
   await s.submit('/model dev nonsense', ui);
   assert.deepEqual(saves.slice(0, 3), [['dwight', { model: { provider: 'openai', model: 'gpt-6.2-sol' }, thinking: 'high' }], ['angela', { model: null }], ['michael', { model: { provider: 'anthropic', model: 'claude-x' }, thinking: null }]]);
-  assert.deepEqual(saves.slice(3).map(([id]) => id), ['michael', 'dwight', 'oscar', 'angela'], 'all skips the pinned Security Auditor');
-  assert.equal(saves.length, 7, 'pinned, invalid thinking and bad usage save nothing');
+  assert.deepEqual(saves.slice(3).map(([id]) => id), ['michael', 'dwight', 'oscar', 'angela', 'pam'], 'all skips the pinned Security Auditor');
+  assert.equal(saves.length, 8, 'pinned, invalid thinking and bad usage save nothing');
   const said = ui.notices.join('\n');
   assert.match(said, /^Developer now uses openai\/gpt-6\.2-sol, thinking high\. Saved; applies from the next run in both engines\.$/m);
   assert.match(said, /^QA Tester now uses Automatic\. Saved;/m);
   assert.match(said, /^Planner now uses anthropic\/claude-x, thinking default\./m);
-  assert.match(said, /^Planner, Developer, Code Reviewer, QA Tester now use openai\/gpt-mini\. Saved; applies from the next run in both engines\.$/m);
+  assert.match(said, /^Planner, Developer, Code Reviewer, QA Tester, Assistant now use openai\/gpt-mini\. Saved; applies from the next run in both engines\.$/m);
   assert.match(said, /^Skipped pinned: Security Auditor \(pinned by scranton\.config\.json\)\.$/m);
   assert.match(said, /^Security Auditor \(pinned by scranton\.config\.json\): change it where it is set; nothing was saved\.$/m);
   assert.match(said, /^Thinking must be one of: off, minimal/m);
@@ -396,7 +521,7 @@ test('applying a model, auto, a thinking level and "all" with a pinned role skip
   const ui2 = fakeUi(), saved = [];
   const failing = open(f, { loadRunConfig: scratchConfig(f), saveAgentSetting: (config, id, patch) => { if (id === 'oscar') throw Object.assign(new Error('disk full'), { status: 500 }); saved.push(id); } });
   await failing.submit('/model all openai/gpt-mini', ui2);
-  assert.deepEqual(saved, ['michael', 'dwight', 'hank', 'angela']);
+  assert.deepEqual(saved, ['michael', 'dwight', 'hank', 'angela', 'pam']);
   assert.match(ui2.notices.join('\n'), /Code Reviewer: not saved: disk full/);
 });
 

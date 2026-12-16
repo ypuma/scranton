@@ -139,14 +139,17 @@ async function atomicTargetUndo(root, name) {
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   return file;
 }
-async function atomicUndo(root, name, data, mode = 0o600, beforeRename = () => {}) {
+async function atomicUndo(root, name, data, mode, beforeRename = () => {}) {
   const file = await atomicTargetUndo(root, name), directory = path.dirname(file);
   await yieldTurn();
   await io('mkdir', directory, { recursive: true, mode: 0o700 }); await atomicTargetUndo(root, name);
   const temp = path.join(directory, '.scranton-' + randomUUID() + '.tmp'); let fd;
   try {
-    fd = await io('open', temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), mode);
+    const initial = process.platform === 'win32' ? mode ?? 0o600 : 0o600;
+    fd = await io('open', temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), initial);
     await new Promise((resolve, reject) => fs.writeFile(fd, data, (error) => error ? reject(error) : resolve()));
+    // Creation applies the current umask even when restoring an existing file's exact mode.
+    if (mode !== undefined && process.platform !== 'win32') await io('fchmod', fd, mode);
     // Keep both journal barriers durable without blocking heartbeats on a disk flush.
     await new Promise((resolve, reject) => fs.fsync(fd, (error) => error ? reject(error) : resolve()));
     await io('close', fd); fd = undefined;
@@ -303,6 +306,136 @@ function owned(hive) {
   return refusal(runOwnerStatus(hive, lease) === 'alive' ? lease?.mode === 'undo' ? 'An undo is already running in this chat.' : 'A run is active in this chat; stop it before undo.' : 'This chat needs recovery before undo.');
 }
 
+async function verifiedOriginal(hive, runId, entry) {
+  if (!entry.original) return;
+  let data;
+  try { data = await bytesUndo(await pointDirUndo(hive, runId), entry.preimage, MAX_PREIMAGE_BYTES); }
+  catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code) || error.message?.startsWith('Link/reparse path rejected:') || ['Restore path is not a regular file', 'Restore file has hardlinks', 'Restore artifact exceeds size limit'].includes(error.message)) throw Error('Invalid pre-image');
+    throw error;
+  }
+  if (data.length !== entry.original.size || hash(data) !== entry.original.sha256) throw Error('Invalid pre-image');
+  return data;
+}
+
+const matchesRun = (actual, e) => equal(actual, e.lastWritten) || e.pending !== undefined && equal(actual, e.pending) || e.undoPending && equal(actual, e.original);
+
+// A projected directory tracks children put back by a newer reversal, including
+// files that do not exist on disk yet. Null records a vacated path.
+function undoProjection(root, hive) {
+  const entries = new Map();
+  function record(name, value) {
+    entries.set(name, value);
+    for (let parent = path.posix.dirname(name); parent !== '.'; parent = path.posix.dirname(parent)) {
+      const children = entries.get(parent);
+      if (children instanceof Set) {
+        if (value) children.add(name);
+        else children.delete(name);
+        break;
+      }
+      if (!value) break;
+      entries.set(parent, new Set([name]));
+      name = parent;
+    }
+  }
+  async function current(name) {
+    const value = entries.has(name) ? entries.get(name) : await currentUndo(root, hive, name);
+    if (value instanceof Set) throw Error('Restore path is not a regular file');
+    return value;
+  }
+  async function checkParents(name) {
+    // Reading a deleted path tolerates ENOTDIR. Restoring it requires all
+    // ancestors to be directories or absent after the planned removals.
+    for (let parent = path.posix.dirname(name); parent !== '.'; parent = path.posix.dirname(parent)) {
+      if (entries.has(parent)) {
+        const entry = entries.get(parent);
+        if (!entry || entry instanceof Set) continue;
+      } else {
+        try { if ((await io('lstat', path.join(root, parent))).isDirectory()) continue; }
+        catch (error) {
+          if (['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
+          throw error;
+        }
+      }
+      throw Error('Unsafe restore parent: not a directory');
+    }
+  }
+  async function vacate(dir) {
+    const children = entries.get(dir);
+    if (children instanceof Set && children.size) return;
+    try {
+      const names = await io('readdir', await targetUndo(root, hive, dir));
+      if (names.every(name => entries.get(dir + '/' + name) === null)) record(dir, null);
+    } catch (error) {
+      if (children instanceof Set && ['ENOENT', 'ENOTDIR'].includes(error.code)) record(dir, null);
+    }
+  }
+  return { current, checkParents, record, vacate };
+}
+
+// Project each reversal onto fingerprints. A later attempt's original can itself
+// contain user edits made between attempts, so comparing only with disk is wrong.
+export async function previewUndo({ hiveDir, workspace, history }) {
+  const hive = path.resolve(hiveDir), root = path.resolve(workspace);
+  const points = await allPointsUndo(hive);
+  const projected = undoProjection(root, hive), closed = new Set(), attempts = [];
+  const totals = { restore: 0, remove: 0, changed: 0, blocked: 0, unrestorable: 0, unchanged: 0, undone: 0 };
+  const readable = points.filter(p => !p.unreadable);
+  const safeRoot = await pathUndo(root).then(file => io('lstat', file)).then(s => s.isDirectory(), () => false);
+  for (const { runId, number, hadBackup, outsideWrites, isolation } of [...history].reverse()) {
+    const point = points.find(p => p.runId === runId);
+    const row = { runId, number, status: 'ready', files: [], blockedBy: [], outsideWrites: outsideWrites ?? 0 };
+    attempts.push(row);
+    if (!point) {
+      row.status = hadBackup ? 'missing' : 'none';
+      row.reason = hadBackup ? 'The recorded backup is no longer available.'
+        : isolation === 'shared' ? 'Shared workspace writes have no backup.'
+        : hadBackup === false ? 'No restore point was created.' : 'No retained restore point was found.';
+      continue;
+    }
+    if (point.unreadable) { row.status = 'unreadable'; row.reason = 'Cannot read the restore manifest.'; continue; }
+    row.blockedBy = readable.slice(0, readable.indexOf(point)).filter(p => !settled(p) && !closed.has(p.runId)).map(p => p.runId);
+    if (!safeRoot || point.workspace !== root) {
+      row.status = 'blocked'; row.reason = 'The registered workspace is unavailable or differs from the restore point.'; continue;
+    }
+    const open = new Set(point.files.filter(openFile).map(e => e.path));
+    const note = (entry, action, reason) => {
+      if (action !== 'changed' && action !== 'blocked') open.delete(entry.path);
+      totals[action]++;
+      row.files.push({ path: entry.path, action, ...(reason ? { reason } : {}) });
+    };
+    for (const restoring of [false, true]) {
+      for (const e of point.files.filter(e => Boolean(e.original) === restoring)) {
+        if (e.undoneAt) { note(e, 'undone'); continue; }
+        if (!e.restorable || e.undoUnrestorable) { note(e, 'unrestorable', e.undoUnrestorable ?? e.reason); continue; }
+        try {
+          await verifiedOriginal(hive, runId, e);
+          if (row.blockedBy.length) { note(e, 'blocked', 'A newer run must be undone first.'); continue; }
+          const actual = await projected.current(e.path);
+          if (!matchesRun(actual, e)) { note(e, 'changed', 'File differs from what the run wrote.'); continue; }
+          if (!actual) await projected.checkParents(e.path);
+          note(e, equal(actual, e.original) ? 'unchanged' : restoring ? 'restore' : 'remove');
+          projected.record(e.path, e.original);
+        } catch (error) {
+          if (error.message === 'Invalid pre-image') note(e, 'unrestorable', 'Original backup missing or invalid.');
+          else note(e, 'blocked', blockedReason(error));
+        }
+      }
+      if (restoring) break;
+      if (row.blockedBy.length) continue;
+      // Undo also vacates directories created by the run, before restoring files.
+      const remaining = [...open];
+      for (const dir of [...point.createdDirs].sort((a, b) => b.length - a.length)) {
+        if (!remaining.some(name => name.startsWith(dir + '/'))) await projected.vacate(dir);
+      }
+    }
+    if (!open.size && !row.blockedBy.length) closed.add(runId);
+    row.status = row.blockedBy.length ? 'blocked' : open.size || row.files.some(f => f.action === 'unrestorable') ? 'conflicts'
+      : settled(point) ? 'settled' : 'ready';
+  }
+  return { attempts, totals };
+}
+
 export async function undoRun({ hiveDir, runId, force = false, siblings = [] }) {
   if (typeof force !== 'boolean') throw Error('Invalid force option');
   const hive = path.resolve(hiveDir);
@@ -351,17 +484,9 @@ export async function undoRun({ hiveDir, runId, force = false, siblings = [] }) 
               result.conflicts.push({ path: e.path, reason: e.undoUnrestorable, code: 'unrestorable' }); continue;
             }
             try {
-              let data;
-              if (e.original) {
-                try { data = await bytesUndo(await pointDirUndo(hive, point.runId), e.preimage, MAX_PREIMAGE_BYTES); }
-                catch (error) {
-                  if (['ENOENT', 'ENOTDIR'].includes(error.code) || error.message?.startsWith('Link/reparse path rejected:') || ['Restore path is not a regular file', 'Restore file has hardlinks', 'Restore artifact exceeds size limit'].includes(error.message)) throw Error('Invalid pre-image');
-                  throw error;
-                }
-                if (data.length !== e.original.size || hash(data) !== e.original.sha256) throw Error('Invalid pre-image');
-              }
+              const data = await verifiedOriginal(hive, point.runId, e);
               const actual = await currentUndo(point.workspace, hive, e.path);
-              if (!force && !equal(actual, e.lastWritten) && !(e.pending !== undefined && equal(actual, e.pending)) && !(e.undoPending && equal(actual, e.original))) {
+              if (!force && !matchesRun(actual, e)) {
                 result.conflicts.push({ path: e.path, reason: 'File no longer matches what the run wrote', code: 'changed' }); continue;
               }
               e.undoPending = true; await saveUndo(hive, point);

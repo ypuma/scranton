@@ -18,7 +18,7 @@ After `[TASK_COMPLETE]`, the QA Tester verifies a separate worktree made from ex
 
 ## Built-in roles, gates, and system prompts
 
-The five built-in agents are shown under their role names. Commands, config, environment variables, and prompt files use their ids:
+The built-in agents are shown under their role names. Commands, config, environment variables, and prompt files use their ids. The first five are the Team roles; the Assistant works only alone, in [task chats](tasks.md) or through `scranton agent pam`, and is never a Team or Pipeline role or a gate:
 
 | Name | What it does | id | Where the id is used |
 | --- | --- | --- | --- |
@@ -27,6 +27,7 @@ The five built-in agents are shown under their role names. Commands, config, env
 | Code Reviewer | Reviews each milestone's changes for defects, regressions and test coverage. Never edits the project. | `oscar` | `--gates`, config `agents.oscar`, `SCRANTON_OSCAR_*`, prompt file `oscar.md` |
 | Security Auditor | Audits each milestone's changes for exploitable weaknesses. Never edits the project. | `hank` | `--gates`, config `agents.hank`, `SCRANTON_HANK_*`, prompt file `hank.md` |
 | QA Tester | Runs the tests and the program against every acceptance criterion. Never edits the project. | `angela` | `--gates`, config `agents.angela`, `SCRANTON_ANGELA_*`, prompt file `angela.md` |
+| Assistant | Works alone in a task chat: investigates, troubleshoots and configures this computer as one instruction asks; ends with `[TASK_COMPLETE]` or `[BLOCKED]`. | `pam` | `scranton task`, `scranton agent pam`, config `agents.pam`, `SCRANTON_PAM_*`, prompt file `pam.md` |
 
 Before 2026-11-24 these agents were shown as Michael, Dwight, Oscar, Hank, and Angela. Only the names changed: saved runs and existing configs keep working, and text an older run already wrote (handoff summaries, reports) keeps the first names.
 

@@ -14,14 +14,24 @@ function check(frame, width, height) {
   return frame.map((l) => stripVTControlCharacters(l)).join('\n');
 }
 
-test('idle frame: header, transcript, hints and an empty input box with the cursor in it', () => {
+test('active view and navigation fit beside an open completion list in the smallest session', () => {
+  const frame = renderFrame(base({ tab: 'usage', input: { text: '/u', cursor: 2 },
+    commands: { matches: ['/undo', '/usage'], selected: 1 } }), { width: 24, height: 7, color: false, ascii: true });
+  const text = check(frame, 24, 7);
+  assert.match(text, /^Scranton \/ Usage$/m);
+  assert.match(text, /^> \/usage$/m);
+  assert.deepEqual(frame.cursor, { row: 5, col: 6 });
+});
+
+test('idle frame shows the current view, project, composer and navigation', () => {
   const frame = renderFrame(base(), { width: 80, height: 12, color: true });
   const text = check(frame, 80, 12);
-  assert.match(text, /^Scranton {2}~\/work\/calc · calc · Pipeline · new chat$/m);
-  assert.match(text, /^\/help commands · PgUp\/PgDn scroll · Ctrl\+D exits$/m);
-  assert.match(text, /^╭─+╮\n│ > Ask for a change, or type \/help +│\n╰─+╯$/m);
+  assert.match(text, /^Scranton \/ Chat +Pipeline\ncalc · new chat$/m);
+  assert.match(text, /^Message  ─+\n  › Ask for a change, or type \/help\nEnter to send · \/ commands +Ctrl\+P views$/m);
+  assert.doesNotMatch(text, /F[1-4]|[╭╮╯╰]/);
   assert.deepEqual(frame.cursor, { row: 10, col: 4 });
-  assert.match(frame[0], /\x1b\[1mScranton/);
+  assert.match(frame[0], /\x1b\[1;38;5;216mScranton/);
+  assert.match(frame[0], /\x1b\[38;5;183mPipeline/);
 });
 
 test('running frame shows the spinner, label, time and how to stop', () => {
@@ -38,20 +48,20 @@ test('scrolled up: older rows and a count of newer ones', () => {
   assert.match(text, /line 25\n/);
   assert.doesNotMatch(text, /line 26/);
   assert.match(text, /5 newer lines below · PgDn$/m);
-  assert.equal(frame.maxScroll, 30 - 7);
-  assert.equal(renderFrame(base({ lines, scroll: 999 }), { width: 60, height: 12, color: false }).scroll, 23, 'clamped');
+  assert.equal(frame.maxScroll, 30 - 6);
+  assert.equal(renderFrame(base({ lines, scroll: 999 }), { width: 60, height: 12, color: false }).scroll, 24, 'clamped');
 });
 
 test('multi-line input grows up to a third of the height and scrolls to the cursor', () => {
   const text = 'one\ntwo\nthree\nfour\nfive';
   const frame = renderFrame(base({ input: { text, cursor: text.length } }), { width: 40, height: 15, color: false });
   const shown = check(frame, 40, 15);
-  assert.match(shown, /│ {3}four +│\n│ {3}five +│\n╰/);
+  assert.match(shown, /^ {4}four\n {4}five\nEnter to send/m);
   assert.doesNotMatch(shown, /one/);
   assert.equal(frame.cursor.row, 13);
   assert.equal(frame.cursor.col, 4 + 4);
   const small = renderFrame(base({ input: { text: 'ab', cursor: 2 } }), { width: 40, height: 15, color: false });
-  assert.match(check(small, 40, 15), /│ > ab +│/);
+  assert.match(check(small, 40, 15), /^  › ab$/m);
 });
 
 test('wide characters wrap whole in the input and the cursor column counts cells', () => {
@@ -60,6 +70,16 @@ test('wide characters wrap whole in the input and the cursor column counts cells
   const frame = renderFrame(base({ input: { text: '界'.repeat(40), cursor: 1 } }), { width: 30, height: 15, color: false });
   check(frame, 30, 15);
   assert.equal(frame.cursor.col, 6);
+});
+
+test('live command matches fit a small frame and leave the cursor in the input', () => {
+  const input = { text: '/', cursor: 1 }, matches = ['/accounts', '/agent', '/agents', '/clear'];
+  const state = base({ input, commands: { matches, selected: 3 } });
+  const frame = renderFrame(state, { width: 24, height: 7, color: false, ascii: true });
+  const text = check(frame, 24, 7);
+  assert.match(text, /^> \/clear$/m);
+  assert.doesNotMatch(text, /\/accounts/);
+  assert.deepEqual(frame.cursor, { row: 5, col: 5 });
 });
 
 test('a window too small shows one line', () => {
@@ -73,7 +93,7 @@ test('a window too small shows one line', () => {
 test('ASCII mode uses no box drawing or Unicode punctuation', () => {
   const frame = renderFrame(base({ status: { running: { label: 'Pipeline', elapsedMs: 0, frame: 1 } } }), { width: 60, height: 10, color: false, ascii: true });
   const text = check(frame, 60, 10);
-  assert.match(text, /^\+-+\+\n\| > .*\|\n\+-+\+$/m);
+  assert.match(text, /^Reply  -+\n  > Ask for a change/m);
   assert.match(text, /^\/ Running Pipeline \| 0s/m);
   assert.doesNotMatch(text, /[^\x20-\x7e\n]/);
 });

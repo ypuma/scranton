@@ -23,7 +23,7 @@ export function fakeStorage(initial = {}) {
 // server.control may be swapped between polls. catalog: GET /api/models (null: it fails with a 500).
 // agents: the Agents drawer is available; agentsOpened counts its opens from the model picker. chatKey(): the chat
 // on screen as trust.js names it.
-export function harness({ reject = null, stored, control = CONTROL, models: storedModels, catalog = CATALOG, agents = false, chatKey } = {}) {
+export function harness({ reject = null, stored, control = CONTROL, models: storedModels, catalog = CATALOG, agents = false, chatKey, limits } = {}) {
   const page$ = installDom();
   const initial = {};
   if (stored !== undefined) initial[WORKFLOW_KEY] = typeof stored?.raw === 'string' ? stored.raw : JSON.stringify(stored);
@@ -43,7 +43,7 @@ export function harness({ reject = null, stored, control = CONTROL, models: stor
   const opened = { agents: 0 };
   const picker = createModelPickerStore({ openAccounts() {}, canOpenAccounts: () => false });
   const stub = { setHumanWhere() {}, setRunMode() {} };
-  const panel = createControlPanel({ dashboard: stub, pipeline: stub, lanes: stub, models: picker, getState: () => createState(), url: (s) => `/api/projects/core/chats/a/${s}`, chatKey });
+  const panel = createControlPanel({ dashboard: stub, pipeline: stub, lanes: stub, models: picker, getState: () => createState(), url: (s) => `/api/projects/core/chats/a/${s}`, chatKey, limits });
   const $ = runProbe({ form: panel.runForm, picker, submit: panel.submitRun }, panelsProbe(panel.panels, topbarProbe(panel.topbar, page$)));
   // the picker as the tests know it: field(role) is the select of a role, null when it has none
   const models = Object.assign(Object.create(picker), { field: (role) => (picker.has(role) ? $(`f-model-${role}`) : null) });

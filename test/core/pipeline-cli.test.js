@@ -79,6 +79,50 @@ test('a terminal run shows the plan and the diff, sends both decisions with thei
   assert.equal(chat.engine, 'pipeline');
 });
 
+test('a session question can launch through the supervisor with detected checks and setup', async (t) => {
+  const f = setup(t);
+  const env = { ...process.env, SCRANTON_SESSION: '1', SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'happy',
+    SCRANTON_PIPELINE_COMMAND: JSON.stringify([process.execPath, path.resolve('tools/fake-pipeline.js')]),
+    SCRANTON_PIPELINE_WORKSPACE_ROOT: path.join(f.dir, 'workspaces') };
+  const auth = { listAccounts: async () => [{ id: 'openai', kind: 'api_key', status: 'signed_in' }], resolveAuth: async () => ({ type: 'api_key', key: 'test-only' }) };
+  const code = await cmdPipeline('What is 1+1', { project: f.project.id, model: 'openai/gpt-6.2-sol', yes: true }, f.config,
+    { ...f.io, stdin: terminal(), env, auth, pollMs: 5 });
+  assert.equal(code, 0, f.io.err);
+  const [chat] = f.registry.listChats(f.project.id);
+  const runs = path.join(f.data, 'projects', f.project.id, 'chats', chat.id, 'pipeline', 'runs');
+  const [id] = fs.readdirSync(runs);
+  const config = JSON.parse(fs.readFileSync(path.join(runs, id, 'config.json')));
+  assert.deepEqual(config.checks[0].argv, ['node', '--test', 'a b.js']);
+  assert.deepEqual(config.setup[0].argv, ['npm', 'ci']);
+  assert.equal(config.setup[0].network, true);
+  assert.equal(config.conversation, true);
+});
+
+test('session and auto prompts accept a direct reply without requesting an approval', async (t) => {
+  for (const inSession of [true, false]) {
+    const f = setup(t);
+    const supervisorFactory = () => ({
+      async detect() { return { checks: [], setup: [] }; },
+      async start(_project, _chat, body) {
+        assert.equal(body.conversation, true);
+        return { runId: 'abcdef123456' };
+      },
+      async inspect() {
+        return { status: { status: 'succeeded', reply: { kind: 'answer', text: '2' } }, live: false, lastSeq: 1,
+          events: [{ type: 'llm_call', data: { role: 'planner', ok: true } }] };
+      },
+      async close() {}
+    });
+    const code = await cmdPipeline('What is 1+1', { project: f.project.id, model: 'openai/test', yes: true }, f.config,
+      { ...f.io, stdin: terminal(), env: inSession ? { SCRANTON_SESSION: '1' } : {},
+        continueCommand: inSession ? 'pipeline' : 'auto', supervisorFactory });
+    assert.equal(code, 0, f.io.err);
+    assert.match(f.io.out, /^2$/m);
+    if (inSession) assert.equal(f.io.out.trim(), '2');
+    else assert.match(f.io.out, /Continue: scranton auto/);
+  }
+});
+
 test('typed feedback rejects the gate with that comment and the run fails', async (t) => {
   const f = setup(t), log = [];
   const code = await cmdPipeline('Fix add', { project: f.project.id, model: 'openai/gpt-6-luna', check: ['unit=node --test'] }, f.config,
@@ -102,15 +146,13 @@ test('--yes approves without a terminal; without it a non-terminal run is refuse
   assert.equal(f.registry.listChats(f.project.id).length, before, 'no chat is created for a refused run');
 });
 
-test('usage errors: scope, host trust, Team chats, checks and model syntax', async (t) => {
+test('usage errors: scope, host trust, checks and model syntax', async (t) => {
   const f = setup(t), tty = terminal();
   const run = (values, config = f.config) => cmdPipeline('Fix add', { model: 'openai/m', ...values }, config, { ...f.io, stdin: tty, env: {}, supervisorFactory: fakeSupervisor([]) });
   await assert.rejects(run({}, { agents: {} }), /--data DIR --project ID/);
   await assert.rejects(run({ project: f.project.id, workspace: f.ws }), /Use --project ID or --workspace DIR, not both/);
   await assert.rejects(run({ project: f.project.id, hive: f.dir }), /--hive is not valid/);
   await assert.rejects(run({ project: f.project.id, sandbox: 'host' }), /--sandbox host requires --trusted-host/);
-  const team = f.registry.createChat(f.project.id);
-  await assert.rejects(run({ project: f.project.id, chat: team.id }), /uses the Team engine/);
   await assert.rejects(pipelineModels({ config: f.config, env: {}, model: 'gpt-6' }), PipelineUsageError);
   assert.throws(() => explicitChecks(['a=x', 'a=y']), /used twice/);
   assert.deepEqual(explicitChecks(['npm test']), [{ id: 'check1', kind: 'test', command: 'npm test' }]);

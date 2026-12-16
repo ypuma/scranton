@@ -1,6 +1,7 @@
 // The Pipeline part of the New run drawer without the DOM: the engine choice for a new chat and the pipeline form
 // (task, demo, setup and checks with detection, the sandbox and its image build, models, execution and approval).
 // The run drawer island renders the snapshot; the team fields are hidden while the engine is Pipeline.
+import { engineHint, routePrompt, selectEngine } from './engine-selection.js';
 import { CLIENT_HEADERS } from './control.js';
 import { postJson, store } from './control-panel.js';
 import {
@@ -10,7 +11,7 @@ import {
 } from './pipeline-model.js';
 
 const MODELS_KEY = PIPELINE_MODELS_KEY;
-export const ENGINE_HINT = 'fixed steps: a planner writes a plan you approve, implementers build it, the project checks and a reviewer verify it, and you approve the changes before they reach the folder';
+export const ENGINE_HINT = 'Review the plan, run project checks and approve delivery.';
 export const MODELS_NOTE = "Every model of a signed-in account or API key can be used. Models marked via Scranton are answered through Scranton's own sign-in on this computer.";
 const QUIET = Object.freeze({ text: '', tone: '' });
 const FRESH = Object.freeze({ replans: '1', parallel: '2', grounding: 'enforce', guidance: false, approval: 'always', delivery: 'apply', scenario: 'basic' });
@@ -58,8 +59,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
   // sessions, unlike the acknowledgement. Nothing else ever moves them.
   let sandboxPick = null;
   let strictPick = false;
-  // 'team' | 'pipeline' as the human last picked it for a new chat; Pipeline when available until then
-  let enginePick = null;
+  let enginePick = 'auto';
   // the chat on screen already ran on the trusted host: its acknowledgement is given
   let kept = false;
   let building = false;
@@ -109,7 +109,9 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     return {
       open: isOpen,
       engine,
-      choice: choice ? { pipelineDisabled: !ok, hint: !info ? 'checking whether the engine is installed...' : ok ? ENGINE_HINT : `not available: ${info.reason}` } : null,
+      choice: choice ? { preference: enginePick, pending: !info, pipelineDisabled: !ok,
+        automatic: engineHint(f.task, info?.available),
+        hint: !info ? 'checking whether the engine is installed...' : ok ? ENGINE_HINT : `not available: ${info.reason}` } : null,
       // a fixed pipeline chat still shows its form, with the reason a run cannot start
       unavailable: fixed && info && !ok ? `The Pipeline engine is not available: ${info.reason}` : '',
       task: f.task, taskCount: `${byteLength(f.task)} / ${TASK_MAX_BYTES} bytes`, taskOptional: demo,
@@ -152,14 +154,15 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     changed();
   }
 
+  function selectedEngine() {
+    if (fixed) return 'pipeline';
+    if (!choice || !info?.available) return 'team';
+    return enginePick === 'auto' ? selectEngine(f.task, true) : enginePick;
+  }
+
   function renderAvailability() {
-    const ok = Boolean(info?.available);
-    if (!ok && engine === 'pipeline' && !fixed) setEngine('team');
-    else if (ok && choice && engine === 'team' && (enginePick ?? 'pipeline') === 'pipeline') {
-      // the info arrived after the drawer opened on Team: focus follows the fields that are shown now
-      setEngine('pipeline');
-      want('pf-task-if-team');
-    }
+    const next = selectedEngine();
+    if (next !== engine) setEngine(next);
   }
 
   async function loadInfo() {
@@ -316,6 +319,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
 
   const FIELD_FOCUS = { task: 'pf-task', trustHost: 'pf-trust', image: 'pf-image' };
   function fieldTarget(field) {
+    if (choice && field === 'task') return { key: 'task', focus: 'f-request' };
     if (FIELD_FOCUS[field]) return { key: field === 'trustHost' ? 'trust' : field, focus: FIELD_FOCUS[field] };
     if (field === 'sandbox') return { key: 'sandbox', focus: `pf-${f.sandbox}` };
     if (field?.startsWith('models.') && ROLES.includes(field.slice(7))) return { key: field, focus: `pf-model-${field.slice(7)}` };
@@ -358,13 +362,14 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       kept = trusted === true;
       const pick = sandboxPick ?? 'scranton';
       f = { ...f, sandbox: pick, strict: strictPick, trust: kept && pick === 'host', grounding: 'enforce', guidance: false };
-      if (fixed && task.trim()) f = { ...f, task };
+      enginePick = 'auto';
+      if (choice || (fixed && task.trim())) f = { ...f, task };
       invalid = new Set();
       buildError = '';
       refused = '';
       checkPolls = 0;
       groundingHeld = null;
-      engine = fixed || (choice && info?.available && (enginePick ?? 'pipeline') === 'pipeline') ? 'pipeline' : 'team';
+      engine = selectedEngine();
       if (engine === 'pipeline') applyDemo();
       changed();
       if (engine === 'pipeline') detect();
@@ -377,10 +382,17 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       pollTimer = 0;
       changed();
     },
+    routeHint: task => engineHint(task, info?.available),
+    route(task) {
+      return routePrompt(task, async () => {
+        const { status, doc } = await getDoc('/api/pipeline');
+        return parseEngineInfo(doc, status).available;
+      });
+    },
     active: () => engine === 'pipeline',
     plannerPick,
     focus() {
-      want('pf-task');
+      want(choice ? 'f-request' : 'pf-task');
       changed();
     },
     // over: { task, demo } from the Chat composer, which has its own task field and never starts a demo
@@ -445,11 +457,12 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     pickEngine(next) {
       if (next === 'pipeline' && !info?.available) return;
       enginePick = next;
-      setEngine(next);
+      setEngine(selectedEngine());
     },
     setTask(text) {
       f = { ...f, task: text };
       invalid.delete('task');
+      renderAvailability();
       changed();
     },
     setDemo(on) {

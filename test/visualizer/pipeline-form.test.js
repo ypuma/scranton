@@ -177,7 +177,7 @@ test('models: no API-key requirement is claimed; bridge models are marked via Sc
 
 // finding 7 (reverting `e.fDemoRow.hidden = none;` in control-panel.js fillScenarios fails this)
 // guards the engine default in open() and renderAvailability(): Pipeline when available, then the human's pick
-test('a new chat opens on Pipeline when it is available, keeps a Team pick for the next chat, and falls back to Team', async (t) => {
+test('automatic routing follows the request, honors a manual choice and falls back when Pipeline is unavailable', async (t) => {
   const openChoice = async (h) => {
     h.panel.setMode('live');
     await tick();
@@ -189,18 +189,24 @@ test('a new chat opens on Pipeline when it is available, keeps a Team pick for t
   done(t, h);
   await openChoice(h);
   assert.equal(h.$('f-engine').hidden, false, 'a new chat offers both engines');
-  assert.equal(h.$('f-engine-pipeline').checked, true);
+  assert.equal(h.$('f-engine-auto').checked, true);
   assert.equal(h.$('f-engine-team').checked, false);
+  assert.equal(h.$('pipeline-fields').hidden, false);
+  h.$('f-request').value = 'Coordinate several agents';
+  assert.equal(h.$('pipeline-fields').hidden, true);
+  h.$('f-request').value = 'Fix the parser';
   assert.equal(h.$('pipeline-fields').hidden, false);
   h.$('f-engine-team').checked = true;
   await h.$('f-engine-team').fire('change');
+  h.$('f-request').value = 'Fix a test';
+  assert.equal(h.$('pipeline-fields').hidden, true);
   await openChoice(h);
-  assert.equal(h.$('f-engine-team').checked, true, 'the human picked Team for the last chat');
+  assert.equal(h.$('f-engine-auto').checked, true);
 
   const gone = harness({ info: { ...INFO, available: false, reason: 'the engine is not installed' } });
   done(t, gone);
   await openChoice(gone);
-  assert.equal(gone.$('f-engine-team').checked, true);
+  assert.equal(gone.$('pipeline-fields').hidden, true);
   assert.equal(gone.$('f-engine-pipeline').disabled, true);
 });
 

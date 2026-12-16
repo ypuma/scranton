@@ -3,11 +3,11 @@
 // calls are made on this computer. The run drawer island renders the snapshot.
 import {
   MODEL_ROLES, MODELS_KEY, DOCKER_NOTE, AUTOMATIC_NOTE, parseModels, modelGroups, parseStoredModels, resolveChoices, missingNote, storeChoice,
-  buildModels, credentialHint, defaultLabel, planNote, runRoles,
+  buildModels, credentialHint, defaultLabel, planNote, runRoles, parseModelKey,
 } from './accounts.js';
 import { store } from './control-panel.js';
 import { getJson } from './accounts-store.js';
-import { ROLE_NAMES, ROLE_TITLES, ROLE_DESCRIPTIONS } from './state.js';
+import { ROLE_NAMES, ROLE_TITLES, ROLE_DESCRIPTIONS, ASSISTANT_ID } from './state.js';
 
 // a built-in role: its name, what it does and its description, from the one table of state.js
 const builtin = (role) => (Object.hasOwn(ROLE_NAMES, role) ? { label: ROLE_NAMES[role], hint: ROLE_TITLES[role], about: ROLE_DESCRIPTIONS[role] } : null);
@@ -24,10 +24,11 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
   let loading = null;
   let loadedOnce = false;
   let status = '';
-  // gates: the stages the Workflow section picked (undefined: the engine default); agents: the server's catalog
-  let ctx = { demo: false, sandbox: 'scranton', noPlan: false, configured: null, gates: undefined, agents: null, names: null };
-  // the roles in order (built-in, then the custom gates of the catalog), and what each select holds
-  let roles = [...MODEL_ROLES];
+  // gates: the stages the Workflow section picked (undefined: the engine default); agents: the server's catalog;
+  // task: the drawer starts a task run, which has the Assistant alone
+  let ctx = { demo: false, sandbox: 'scranton', noPlan: false, configured: null, gates: undefined, agents: null, names: null, task: false };
+  // the roles in order (built-in, the Assistant, then the custom gates of the catalog), and what each select holds
+  let roles = [...MODEL_ROLES, ASSISTANT_ID];
   let custom = {};
   let values = Object.fromEntries(roles.map((r) => [r, '']));
   let notes = {};
@@ -37,7 +38,7 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
 
   function syncRoles() {
     const list = (ctx.agents ?? []).filter((a) => !a.builtin && a.gate);
-    const next = [...MODEL_ROLES, ...list.map((a) => a.id)];
+    const next = [...MODEL_ROLES, ASSISTANT_ID, ...list.map((a) => a.id)];
     custom = Object.fromEntries(list.map((a) => [a.id, { label: a.name, hint: (a.title || 'custom gate').toLowerCase() }]));
     if (next.join() === roles.join()) return;
     const added = next.filter((r) => !roles.includes(r));
@@ -68,15 +69,17 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
       type: 'section', title: g.label, disabled: g.disabled,
       options: g.options.map((o) => ({ value: o.value, label: o.text, description: o.title, disabled: g.disabled })),
     }))];
-    // a select for each role the run starts; a demo shows them all, dimmed
-    const used = runRoles({ noPlan: ctx.noPlan, gates: ctx.gates });
+    // a select for each role the run starts; a demo shows them all, dimmed. A task run has the Assistant alone, and the
+    // Assistant is never one of a Team run.
+    const used = ctx.task ? [ASSISTANT_ID] : runRoles({ noPlan: ctx.noPlan, gates: ctx.gates });
+    const demo = ctx.demo && !ctx.task;
     const hint = !ctx.demo && credentialHint({ accounts, catalog });
     const plan = ctx.demo ? '' : planNote(catalog, accounts);
     return {
-      shown: true, status, demo: ctx.demo, open,
-      rows: roles.filter((role) => ctx.demo || used.includes(role)).map((role) => ({
+      shown: true, status, demo, open,
+      rows: roles.filter((role) => (ctx.task ? role === ASSISTANT_ID : role !== ASSISTANT_ID && (demo || used.includes(role)))).map((role) => ({
         role, ...(builtin(role) ?? custom[role] ?? { label: role, hint: 'custom gate' }), id: role,
-        options: options(role), value: values[role] ?? '', note: notes[role] ?? '', disabled: ctx.demo, invalid: invalid.has(role),
+        options: options(role), value: values[role] ?? '', note: notes[role] ?? '', disabled: demo, invalid: invalid.has(role),
       })),
       note: ctx.demo ? 'A demo uses a scripted model; no real model is used.' : `Only models of signed-in accounts and configured API keys can be picked. ${AUTOMATIC_NOTE}`,
       docker: ctx.demo || ctx.sandbox !== 'docker' ? '' : DOCKER_NOTE,
@@ -158,8 +161,17 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
     openAccounts: () => openAccounts({ returnTo: 'run-submit' }),
     // run = { demo, noPlan, gates } of the run to start (a follow-up is never a demo) -> { models } or { error, field }
     selection(run = ctx) {
-      if (support !== 'yes' || run.demo) return { models: {} };
+      if (support !== 'yes' || (run.demo && !run.task)) return { models: {} };
       syncRoles();
+      // a task run: the Assistant's pick alone, checked like any other
+      if (run.task) {
+        const v = values[ASSISTANT_ID] ?? '';
+        if (!v) return { models: {} };
+        const c = parseModelKey(v);
+        const offered = modelGroups(catalog).some((g) => !g.disabled && g.options.some((o) => o.value === v));
+        return c && offered ? { models: { [ASSISTANT_ID]: c } }
+          : { error: 'The model picked for the Assistant is not available any more. Pick another one or the default.', field: `models.${ASSISTANT_ID}` };
+      }
       return buildModels({ ...values }, catalog, { names: ctx.names, ...run });
     },
     // the model list as last read, null before: the empty states decide their sign-in note from it too

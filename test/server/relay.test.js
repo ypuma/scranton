@@ -112,7 +112,7 @@ test('phone relay pairs and protects dashboard, control and session boundaries',
   const page = await request(relay, '/', { cookie });
   assert.match(await page.text(), /Scranton - Agent Orchestration/);
   assert.doesNotMatch(page.headers.get('content-security-policy'), /localhost/);
-  for (const asset of ['/styles.css', '/js/main.js', '/fonts/geist-latin-wght-normal.woff2']) {
+  for (const asset of ['/styles.css', '/workspace-folds.jpg', '/js/main.js', '/fonts/geist-latin-wght-normal.woff2']) {
     const response = await request(relay, asset, { cookie });
     assert.equal(response.status, 200, asset);
     await response.arrayBuffer();

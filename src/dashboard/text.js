@@ -149,8 +149,8 @@ export function spread(left, right, width, ellipsis = '…', gap = 2) {
   return [...fitted, [' '.repeat(width - segWidth(fitted) - rightWidth), null], ...right];
 }
 
-// Grayscale only: attributes plus the 256-colour gray ramp as fg:N / bg:N (N in 232-255).
-const SGR = { bold: '1', dim: '2', italic: '3', underline: '4', inverse: '7' };
+// Named accents for the interactive session. Numeric styles stay on the gray ramp.
+const SGR = { bold: '1', dim: '2', italic: '3', underline: '4', inverse: '7', apricot: '38;5;216', lilac: '38;5;183' };
 
 function sgr(name) {
   if (SGR[name]) return SGR[name];

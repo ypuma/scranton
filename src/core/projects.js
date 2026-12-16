@@ -3,7 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { sleepSync, writeFileAtomicSync } from './util.js';
-import { readRunLease } from './run-lease.js';
+import { listRuns } from './thread.js';
+import { readRunLease, runOwnerStatus } from './run-lease.js';
 import { cleanupIsolationStorage } from './worktree.js';
 import { createDreaming } from './dreaming/index.js';
 import { createDreamingSources } from './dreaming-sources.js';
@@ -20,6 +21,9 @@ import { completeDreaming } from './dreaming-completion.js';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const fail = (status, message) => Object.assign(new Error(message), { status });
+// Task chats live in this reserved scope: no project, no workspace, never listed among projects.
+export const TASKS = 'tasks';
+export const NOT_A_PROJECT = 'Task chats belong to no project; this is only available for projects';
 export function validateId(id) {
   if (typeof id !== 'string' || !ID.test(id) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(id)) throw fail(400, 'Invalid ID');
   return id;
@@ -45,6 +49,16 @@ function read(file, optional = false) {
   catch (err) { if (optional && err.code === 'ENOENT') return null; throw fail(409, 'Corrupt registry metadata; file was not changed'); }
 }
 const write = (file, value) => writeFileAtomicSync(file, JSON.stringify(value, null, 2) + '\n');
+
+/** Why `dir` can never be a project workspace (filesystem root, home, the data directory...), or null. */
+export function forbiddenWorkspace(dir, dataDir) {
+  const real = canonical(path.resolve(dir));
+  const realData = canonical(path.resolve(dataDir));
+  const pi = canonical(path.join(os.homedir(), '.pi'));
+  const forbidden = [path.parse(real).root, os.homedir(), process.env.WINDIR].filter(Boolean).map((p) => canonical(path.resolve(p)));
+  if (within(real, realData) || within(realData, real) || within(pi, real) || within(real, pi) || forbidden.some((p) => key(real) === key(p)) || (process.env.WINDIR && within(real, canonical(process.env.WINDIR)))) return 'Forbidden workspace';
+  return null;
+}
 
 export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.homedir(), 'Documents', 'Scranton', 'projects') } = {}) {
   if (!dataDir) throw fail(400, 'Data directory required');
@@ -97,16 +111,32 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
       if (!p || !ID.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || typeof p.workspace !== 'string' || !path.isAbsolute(p.workspace) || typeof p.createdAt !== 'string' || ids.has(p.id) || workspaces.has(key(p.workspace))) throw fail(409, 'Corrupt projects.json');
       ids.add(p.id); workspaces.add(key(p.workspace));
     }
-    return record.projects;
+    // A hand-written entry cannot take over the reserved task scope.
+    return record.projects.filter((p) => p.id !== TASKS);
   }
-  function getProject(id) {
+  function getProject(id, { requireWorkspace = false } = {}) {
     validateId(id);
+    if (id === TASKS) throw fail(400, NOT_A_PROJECT);
     const project = listProjects().find((p) => p.id === id);
     if (!project) throw fail(404, 'Project not found');
+    // History stays readable even when the project drive has been disconnected.
+    if (requireWorkspace) {
+      let folder;
+      try { folder = fs.statSync(project.workspace, { throwIfNoEntry: false }); }
+      catch { throw fail(409, `Cannot access the workspace for project ${id}. Check the folder permissions before running.`); }
+      if (!folder?.isDirectory()) throw fail(409, `The workspace for project ${id} does not exist or is not a folder. Restore the folder before running.`);
+    }
     return project;
   }
+  /** A project, or the task scope `{ id: 'tasks', tasks: true }`; what chats belong to. */
+  function getScope(id) {
+    if (id === TASKS) return { id: TASKS, tasks: true };
+    return getProject(id);
+  }
+  // The private working folder of a task chat; never a project workspace (it is inside the data directory).
+  const taskWorkspace = (chatId) => safePath(TASKS, 'chats', validateId(chatId), 'work');
   function listChats(projectId) {
-    getProject(projectId);
+    getScope(projectId);
     const dir = safePath(projectId, 'chats');
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir).filter((id) => ID.test(id)).flatMap((id) => {
@@ -128,8 +158,7 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
   function workspacePath(workspace, create) {
     if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) throw fail(400, 'Workspace must be absolute');
     const real = canonical(path.resolve(workspace));
-    const forbidden = [path.parse(real).root, os.homedir(), process.env.WINDIR].filter(Boolean).map((p) => canonical(path.resolve(p)));
-    if (within(real, realData) || within(realData, real) || within(canonical(path.join(os.homedir(), '.pi')), real) || within(real, canonical(path.join(os.homedir(), '.pi'))) || forbidden.some((p) => key(real) === key(p)) || (process.env.WINDIR && within(real, canonical(process.env.WINDIR)))) throw fail(400, 'Forbidden workspace');
+    if (forbiddenWorkspace(real, realData)) throw fail(400, 'Forbidden workspace');
     if (!fs.existsSync(real)) {
       if (!create) throw fail(400, 'Workspace does not exist');
       fs.mkdirSync(real, { recursive: true });
@@ -158,43 +187,128 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
       write(file, { v: 1, projects }); return projects.find((p) => p.id === id);
     });
   }
-  function createChat(projectId, { title, hiveDir, engine } = {}) {
+  function knownAttempts({ attemptLog, runId, attempts, outcome }) {
+    if (attemptLog) return attemptLog;
+    if (!runId) return [];
+    // Older chat metadata only identifies the last attempt.
+    return [{ runId, number: attempts, ...(outcome && { status: outcome.status, summary: String(outcome.summary ?? '').slice(0, 600) }) }];
+  }
+  function projectGoal(projectId) {
+    getProject(projectId);
+    const chats = listChats(projectId).filter(chat => chat.goal);
+    const chat = chats.at(-1);
+    if (!chat) return null;
+    const { objective, attempts, runId, abandoned, outcome, tokenLimit = null, options = {}, expectedTests = [] } = chat.goal;
+    const lease = readRunLease(chat.hiveDir);
+    // A crash between the terminal event and the metadata write can leave just the journal.
+    const run = outcome ?? (runId && !lease && listRuns(chat.hiveDir).find(row => row.runId === runId));
+    let status = 'ready';
+    if (abandoned) status = 'abandoned';
+    else if (lease) status = runOwnerStatus(chat.hiveDir, lease) === 'alive' ? 'running' : 'owned';
+    else if (runId) status = run?.status === 'success' ? 'complete' : 'paused';
+    return { objective, attempts, runId, status, chatId: chat.id, projectId, tokenLimit, options, expectedTests, attemptLog: knownAttempts(chat.goal),
+      summary: run?.summary ?? null, feedback: outcome?.feedback ?? null };
+  }
+
+  // Check and write the attempt identity under the same registry lock as run acquisition.
+  function claimGoal(projectId, chatId, expected, runId, { tokenLimit, options } = {}) {
+    const chat = getChat(projectId, chatId);
+    if (!chat.goal || chat.goal.abandoned || chat.goal.runId !== expected)
+      throw fail(409, 'Goal changed; inspect it with scranton goal status');
+    // Record ownership before the first event. A killed process may leave no final result.
+    const history = knownAttempts(chat.goal);
+    history.push({ runId, number: chat.goal.attempts + 1, startedAt: new Date().toISOString() });
+    chat.goal = { ...chat.goal, attempts: chat.goal.attempts + 1, runId, outcome: null,
+      attemptLog: history,
+      ...(tokenLimit !== undefined ? { tokenLimit } : {}), ...(options ? { options } : {}) };
+    write(safePath(projectId, 'chats', chatId, 'chat.json'), chat);
+  }
+
+  function finishGoalAttempt(projectId, chatId, result, feedback, stats) {
+    locked(() => {
+      const chat = getChat(projectId, chatId);
+      if (chat.goal?.runId !== result.runId) throw fail(409, 'Goal attempt changed before finishing');
+      const attempt = chat.goal.attemptLog?.at(-1);
+      if (attempt?.runId === result.runId) Object.assign(attempt, stats, {
+        endedAt: new Date().toISOString(), status: result.status, summary: String(result.summary ?? '').slice(0, 600)
+      });
+      chat.goal.outcome = { status: result.status, summary: result.summary, feedback: feedback ?? null };
+      write(safePath(projectId, 'chats', chatId, 'chat.json'), chat);
+    });
+  }
+
+  function abandonGoal(projectId, chatId) {
     return locked(() => {
-      getProject(projectId);
-      if (engine !== undefined && engine !== 'pipeline') throw fail(400, 'Invalid chat engine');
+      const current = projectGoal(projectId);
+      if (!current || current.chatId !== chatId || !['ready', 'paused'].includes(current.status)) throw fail(409, 'Only the current ready or paused goal can be abandoned');
+      const chat = getChat(projectId, current.chatId);
+      chat.goal.abandoned = true;
+      write(safePath(projectId, 'chats', chat.id, 'chat.json'), chat);
+      return { ...current, status: 'abandoned' };
+    });
+  }
+
+  function createChat(projectId, { title, hiveDir, engine, goalOptions } = {}, objective) {
+    return locked(() => {
+      const scope = getScope(projectId);
+      if (scope.tasks) {
+        engine ??= 'task';
+        if (engine !== 'task') throw fail(400, 'Task chats always use the task engine');
+        if (hiveDir !== undefined) throw fail(400, 'Task chats keep their own hive');
+      } else if (engine === 'task') throw fail(400, 'The task engine is only for task chats');
+      else if (engine !== undefined && engine !== 'pipeline') throw fail(400, 'Invalid chat engine');
+      let goal, previous;
+      if (objective !== undefined) {
+        previous = projectGoal(projectId);
+        if (previous && !['complete', 'abandoned'].includes(previous.status))
+          throw fail(409, 'This project already has a goal; use scranton goal resume or scranton goal abandon');
+        goal = { objective, attempts: 0, runId: null, ...goalOptions };
+      }
       const id = randomUUID();
-      const now = new Date().toISOString();
-      const chat = { id, projectId, ...(engine ? { engine } : {}), title: label(title, 120, 'New chat'), hiveDir: hiveDir ? path.resolve(hiveDir) : safePath(projectId, 'chats', id, 'hive'), createdAt: now, updatedAt: now };
+      const lastCreated = previous ? Date.parse(getChat(projectId, previous.chatId).createdAt) : 0;
+      const now = new Date(Math.max(Date.now(), lastCreated + 1)).toISOString();
+      const chat = { id, projectId, ...(goal ? { goal } : {}), ...(engine ? { engine } : {}), title: label(title, 120, 'New chat'), hiveDir: hiveDir ? path.resolve(hiveDir) : safePath(projectId, 'chats', id, 'hive'), createdAt: now, updatedAt: now };
+      if (scope.tasks) fs.mkdirSync(taskWorkspace(id), { recursive: true });
       write(path.join(safePath(projectId, 'chats', id), 'chat.json'), chat); return chat;
     });
   }
   function updateChat(projectId, id, changes) {
     return locked(() => {
       const chat = getChat(projectId, id);
+      if (changes.engine && changes.engine !== (chat.engine ?? 'team')) {
+        if (projectId === TASKS || !['team', 'pipeline'].includes(changes.engine)) throw fail(400, 'Invalid project run engine');
+        chat.mixed = true;
+        if (changes.engine === 'team') delete chat.engine;
+        else chat.engine = 'pipeline';
+      }
       if (changes.title !== undefined) chat.title = label(changes.title, 120);
       chat.updatedAt = new Date().toISOString();
       write(path.join(safePath(projectId, 'chats', id), 'chat.json'), chat); return chat;
     });
   }
-  function removeChat(projectId, id, isRunning = () => false) {
+  function removeChat(projectId, id, isRunning = () => false, cleanupChat = () => {}) {
     return locked(() => {
       const chat = getChat(projectId, id);
       if (readRunLease(chat.hiveDir) || isRunning(chat)) throw fail(409, 'Chat is running or requires recovery');
       try { cleanupIsolationStorage(chat.hiveDir); }
       catch (err) { throw fail(409, `Cannot remove chat isolation storage: ${err.message}`); }
+      cleanupChat(chat);
       fs.rmSync(path.join(safePath(projectId, 'chats', id), 'chat.json'));
+      if (projectId === TASKS) fs.rmSync(taskWorkspace(id), { recursive: true, force: true });
     });
   }
-  function removeProject(id, { deleteHistory = false, isRunning = () => false } = {}) {
+  function removeProject(id, { deleteHistory = false, isRunning = () => false, cleanupChat = () => {} } = {}) {
     return locked(() => {
       getProject(id);
       if (typeof deleteHistory !== 'boolean') throw fail(400, 'Invalid deleteHistory');
-      if (listChats(id).some((c) => c.error || readRunLease(c.hiveDir) || isRunning(c))) throw fail(409, 'Project has running chats or requires recovery');
+      const chats = listChats(id);
+      if (chats.some((c) => c.error || readRunLease(c.hiveDir) || isRunning(c))) throw fail(409, 'Project has running chats or requires recovery');
       if (deleteHistory) {
-        for (const chat of listChats(id)) {
+        for (const chat of chats) {
           try { cleanupIsolationStorage(chat.hiveDir); }
           catch (err) { throw fail(409, `Cannot remove project isolation storage: ${err.message}`); }
         }
+        for (const chat of chats) cleanupChat(chat);
       }
       write(file, { v: 1, projects: listProjects().filter((p) => p.id !== id) });
       if (deleteHistory) fs.rmSync(safePath(id), { recursive: true, force: true });
@@ -218,5 +332,5 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
     return createDreaming({ dataDir: data, projectId, collect: source.collect, collectReflection: reflection.collectReflection,
       completeReflection: options.completeReflection ?? ((request) => completeDreaming({ ...request, dataDir: data })), isBusy: () => source.isBusy() || Boolean(options.isBusy?.()), ...(options.now ? { now: options.now } : {}) });
   }
-  return { dreaming, get projectsRoot() { return path.resolve(projectsRoot); }, dataDir: data, locked, listProjects, getProject, addProject, renameProject, removeProject, listChats, getChat, createChat, updateChat, removeChat, importLegacy };
+  return { dreaming, projectGoal, claimGoal, finishGoalAttempt, abandonGoal, get projectsRoot() { return path.resolve(projectsRoot); }, dataDir: data, locked, listProjects, getProject, getScope, taskWorkspace, addProject, renameProject, removeProject, listChats, getChat, createChat, updateChat, removeChat, importLegacy };
 }

@@ -238,6 +238,7 @@ export async function createAgentScript(value, options) {
     message: options.message, messages: options.messages, systemPrompt: options.systemPrompt, systemPromptFile: options.systemPromptFile,
     scranton: Object.fromEntries(Object.entries(options.env).filter(([key]) => /^SCRANTON_(?:AGENT|RUN_ID|MILESTONE|CYCLE|CONVERSATION|ROLE_KIND|PASS_KEYWORD|FAIL_KEYWORD|INSTANCE_ID)$/.test(key))) }) + '\n');
   const conversation = options.env.SCRANTON_CONVERSATION === '1';
+  const goalVerification = options.env.SCRANTON_FAKE_GOAL_VERIFICATION;
   let failure = conversation && kind === 'report_request' ? settings.reportFail : null;
   failure ||= !settings.failRole || settings.failRole === role ? settings.fail : null;
   const turns = [];
@@ -264,6 +265,7 @@ export async function createAgentScript(value, options) {
         ...criteria.map((criterion, i) => `${i + 1}. ${failed && i === 0 ? 'FAIL' : 'PASS'} - ${criterion}${failed ? '' : ' (evidence: node --test, 0 failures)'}`), '',
         ...(failed ? ['### Failure', 'Command: `node cli.js done 1`', 'Output: TypeError: Cannot read properties of undefined (reading "done")', 'Expected: item 1 is marked done and the list is printed', 'Actual: the CLI crashes on an empty todos.json', 'Suspected file: cli.js', ''] : []),
         `[${failed ? fail : pass}]`].join('\n');
+      if (!milestone && goalVerification && /Final goal verification/.test(inbox.body)) answer = goalVerification;
     } else answer = `${Object.hasOwn(ROLE_NAMES, role) ? ROLE_NAMES[role] : role} report: ${failed ? 'Unhandled input crosses a trust boundary; validate cli.js arguments before use.' : 'All checks passed.'}\n[${scenario === 'blocked' ? 'BLOCKED' : failed ? fail : pass}]`;
   } else if (scenario === 'access') {
     const request = section('Overall request') || section('Request') || inbox.body;
@@ -306,6 +308,12 @@ export async function createAgentScript(value, options) {
   }
   const llm = { calls: provider.calls, stream(model, context, requestOptions) {
     const stream = provider.stream(model, context, requestOptions);
+    if (!failure && options.env.SCRANTON_FAKE_NO_USAGE_ROLE === role) {
+      return {
+        [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+        async result() { return { ...await stream.result(), usage: undefined }; }
+      };
+    }
     if (!failure || failure === 'missing') return stream;
     const injected = { exit1: ['exit', 'Scripted agent exited with code 1'], stoperror: ['stop_reason', 'Scripted provider stopped with an error'], nomessage: ['no_message', 'Scripted agent finished without producing an assistant message'] }[failure];
     return { async *[Symbol.asyncIterator]() {

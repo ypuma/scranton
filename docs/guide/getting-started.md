@@ -8,7 +8,7 @@ Set up a source checkout, run your first Team task, or try a scripted demo.
 
 Use Node.js 24, npm, and Git. The CLI declares Node.js 22.19.0 as its minimum; local durable workflows need `node:sqlite`, and desktop packaging targets Node.js 24. The default Scranton OS sandbox requires the native helper on Windows (see the [helper build instructions](../../native/sandbox-helper/README.md)), `sandbox-exec` on macOS, or a separately installed, usable `bwrap` on Linux. Missing prerequisites stop the run; they do not trigger host fallback. Docker is optional and is never installed, built, or pulled automatically. See [Isolation](../ISOLATION.md).
 
-Run these commands from the cloned Scranton repository. `node bin/scranton.js` does not require a global CLI entry. Optional `npm link` exposes the `scranton` command declared in `package.json` if the global npm bin directory is on PATH. On Windows, use `npm.cmd` and a path such as `"C:\Projects\MyApp"`.
+Run these commands from the cloned Scranton repository. `node bin/scranton.js` does not require a global CLI entry. Optional `npm link` exposes the `scranton` command declared in `package.json` if the global npm bin directory is on PATH. On Windows, use `npm.cmd` and a path such as `"C:\Projects\MyApp"`. To explore before signing in, [try the scripted demo](#try-a-scripted-demo).
 
 ```sh
 npm ci
@@ -30,7 +30,22 @@ node bin/scranton.js doctor --workspace ~/projects/my-app --hive .scranton-hive
 node bin/scranton.js run "Add a small feature with tests" --workspace ~/projects/my-app --hive .scranton-hive --sandbox scranton
 ```
 
-A real run consumes model quota or incurs charges. [Automatic model selection](providers-and-models.md#automatic-selection) is the default without a configured model. `doctor` checks availability offline, with no model calls or token refresh, and exits 0 for warnings or 1 for errors. A `run` whose roles use Automatic while no account is signed in stops before any work and prints the `login` commands. Agent defaults are stored in the selected Hive; use the same `--hive` for model selection, the check, and the run.
+A real run consumes model quota or incurs charges. [Automatic model selection](providers-and-models.md#automatic-selection) is the default without a configured model. If an active role needs Automatic and no supported account is signed in, Team stops and prints sign-in instructions.
+
+## Check the setup that will run
+
+`doctor` checks Node, Git for private worktrees, sandbox availability, configured gates, role models, prompts and writable folders. It runs offline without refreshing tokens or calling a model. An invalid workflow or unreadable active prompt is an error. A prompt missing a verdict keyword earns a warning. Exit code 0 allows warnings and 1 means a check failed.
+
+- For the single-Hive example above, use the same `--hive` for model settings, diagnostics and the run.
+- For a project session or [saved goal](cli-reference.md#goal-mode), use the same registry data folder throughout. The following commands inspect a folder before you register it. The model override is optional.
+
+```sh
+node bin/scranton.js agents --data ~/scranton-data
+node bin/scranton.js agent set-model dwight --provider openai --model gpt-6.2-sol --data ~/scranton-data
+node bin/scranton.js doctor --data ~/scranton-data --workspace ~/projects/my-app
+```
+
+For an existing project, use `doctor --data DIR --project ID`. A missing registered folder is reported without recreating it. With only `--data DIR`, the check covers the registry settings and data folder. In a session, `/doctor` uses that session's settings and project root or selected folder. These checks do not start a chat.
 
 ## Integration and troubleshooting
 
@@ -40,9 +55,18 @@ On failure, start with the terminal diagnostics, `.scranton-hive/state.json`, `.
 
 ## Try a scripted demo
 
+Choose a fresh workspace for each example. The demo writes a small project there. In the first example, QA rejects milestone `m2` once. The Developer retries it and all three milestones pass. Inspect the result with the dashboard, then run the generated tests directly.
+
 ```sh
-node bin/scranton.js demo
-node bin/scranton.js demo --scenario breaker --delay 50 --on-breaker skip
+node bin/scranton.js demo --scenario flaky --delay 0 --workspace .scratch/quick-start/work --hive .scratch/quick-start/hive
+node bin/scranton.js dashboard --once --hive .scratch/quick-start/hive
+node --test .scratch/quick-start/work/test/todo.test.js
+```
+
+To see a stalled milestone and its effect on dependent work, use the `breaker` scenario. The automatic skip leaves the run incomplete and returns exit code 1.
+
+```sh
+node bin/scranton.js demo --scenario breaker --delay 50 --on-breaker skip --workspace .scratch/breaker/work --hive .scratch/breaker/hive
 ```
 
 The demo uses the scripted provider in the normal durable loop, with private worktrees and explicitly simulated trusted-host mode. The standard scripted adapter makes no real model or shell calls; this does not verify a sandbox boundary. Scenarios are `happy`, `flaky` (default), `breaker`, `blocked`, `changes_once`, `security_issues`, `question`, `progress`, and `access`.

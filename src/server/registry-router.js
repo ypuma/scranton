@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectRegistry, validateId, derivedChatTitle } from '../core/projects.js';
+import { createProjectRegistry, validateId, derivedChatTitle, TASKS, NOT_A_PROJECT } from '../core/projects.js';
 import { readThoughts } from '../core/live-activity.js';
 import { acquireRunLease, readRunLease } from '../core/run-lease.js';
 import { orphanSnapshot } from '../core/run-recovery.js';
 import { listRuns } from '../core/thread.js';
 import { listRestorePoints, undoRun } from '../core/restore-points.js';
+import { projectGit } from '../core/project-git.js';
+import { goalStatus, goalUndoPreview } from '../core/goal-status.js';
+import { goalReportProse } from '../core/goal-progress.js';
 import { readRunDiff } from '../core/worktree.js';
 import { isLoopbackAddress } from '../core/network.js';
 import { createControl, readBody, json } from './control.js';
@@ -18,6 +21,7 @@ import { createModelWindows } from '../core/model-windows.js';
 import { createContext } from '../core/context/index.js';
 import { UNKNOWN_RECIPIENT } from '../core/context/limits.js';
 import { createAgentRoutes } from './agent-routes.js';
+import { ASSISTANT_ID } from '../core/state.js';
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const SKILL_POSTS = ['on', 'off', 'learn', 'rollback', 'approve', 'reject', 'disable', 'lock', 'unlock'];
@@ -64,31 +68,38 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
   let recent = null;
   let closing = false;
   const authController = registry ? createControl({ hive: dataDir, ...control, modelWindows, promptsDir: path.join(dataDir, 'prompts') }) : null;
-  const allChats = () => registry.listProjects().flatMap((p) => registry.listChats(p.id));
-  const pipeline = createPipelineSupervisor({ dataDir: dataDir ?? path.dirname(hiveDir), auth: control?.auth, context: chatContext, modelWindows,
+  const allChats = () => [...registry.listProjects().flatMap((p) => registry.listChats(p.id)), ...registry.listChats(TASKS)];
+  const pipeline = createPipelineSupervisor({ dataDir: dataDir ?? path.dirname(hiveDir), registry, auth: control?.auth, context: chatContext, modelWindows,
     dreaming: registry ? (projectId) => dreaming(projectId) : undefined,
     checkCapacity() { if (running() >= maxConcurrentRuns) throw fail(429, 'too_many_runs'); },
-    onStarting(chat, task) { const current = registry.getChat(chat.projectId, chat.id); registry.updateChat(chat.projectId, chat.id, current.title === 'New chat' ? { title: derivedChatTitle(task) } : {}); }
+    onStarting(chat, task) { const current = registry.getChat(chat.projectId, chat.id); registry.updateChat(chat.projectId, chat.id, { engine: 'pipeline', ...(current.title === 'New chat' ? { title: derivedChatTitle(task) } : {}) }); }
   });
-  const live = (chat) => chat.engine === 'pipeline' ? pipeline.busy(chat) : Boolean(contexts.get(chat.hiveDir)?.controller?.snapshot().run || readRunLease(chat.hiveDir));
-  const running = () => allChats().filter((c) => c.engine !== 'pipeline' && live(c)).length + pipeline.liveCount;
+  const cleanupChat = (chat) => { if (chat.engine === 'pipeline' || chat.mixed) pipeline.remove(chat); };
+  const live = (chat) => (chat.projectId !== TASKS && pipeline.busy(chat)) || Boolean(contexts.get(chat.hiveDir)?.controller?.snapshot().run || readRunLease(chat.hiveDir));
+  const running = () => pipeline.liveCount + allChats().filter(chat => {
+    const lease = readRunLease(chat.hiveDir);
+    if (lease?.mode === 'pipeline') return !pipeline.owns(chat);
+    return lease || contexts.get(chat.hiveDir)?.controller?.snapshot().run;
+  }).length;
   const defaultProject = () => ({ id: 'default', name: 'Default', workspace: path.resolve(control?.workspace ?? 'workspace') });
   const defaultChat = () => ({ id: 'default', projectId: 'default', title: 'Default', hiveDir: path.resolve(hiveDir), updatedAt: null });
   function context(project, chat) {
     if (single) return single;
     let ctx = contexts.get(chat.hiveDir);
     if (!ctx) {
-      ctx = contextFactory({ hive: chat.hiveDir, control: { ...control, modelWindows, promptsDir: path.join(dataDir, 'prompts'), workspace: project.workspace, closeAuth: false, prepareThread: true, fixedWorkspace: true,
-        dreaming: () => dreaming(project.id),
+      const task = Boolean(project.tasks);
+      ctx = contextFactory({ hive: chat.hiveDir, control: { ...control, modelWindows, promptsDir: path.join(dataDir, 'prompts'), workspace: task ? registry.taskWorkspace(chat.id) : project.workspace, task, closeAuth: false, prepareThread: true, fixedWorkspace: true,
+        dreaming: task ? undefined : () => dreaming(project.id),
         threadContext: ({ memory, recipients }) => chatContext.forTeam(project.id, chat.id, { memory, recipients }),
         onStarting(info) {
           const current = registry.getChat(project.id, chat.id);
-          registry.updateChat(project.id, chat.id, current.title === 'New chat' ? { title: derivedChatTitle(info.request) } : {});
+          registry.updateChat(project.id, chat.id, { ...(!task ? { engine: 'team' } : {}), ...(current.title === 'New chat' ? { title: derivedChatTitle(info.request) } : {}) });
         },
         acquire(hive, info) {
           return registry.locked(() => {
             if (closing) throw fail(409, 'Server is closing');
             registry.getChat(project.id, chat.id);
+            if (!task && pipeline.busy(chat)) throw fail(409, 'Chat has a non-terminal Pipeline run');
             if (readRunLease(hive)) throw fail(409, readRunLease(hive)?.mode === 'undo' ? 'An undo is running in this chat; wait for it to finish or recover it before starting a run.' : 'Chat is running or requires recovery');
             if (running() >= maxConcurrentRuns) throw fail(429, 'too_many_runs');
             return acquireRunLease(hive, info);
@@ -105,7 +116,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
     if (Date.now() - lastRecoveryScan < 1000) return;
     lastRecoveryScan = Date.now();
     for (const chat of allChats()) {
-      if (!chat.error && chat.engine !== 'pipeline' && readRunLease(chat.hiveDir)) void context(registry.getProject(chat.projectId), chat).controller?.recoverGone();
+      if (!chat.error && readRunLease(chat.hiveDir)) void context(registry.getScope(chat.projectId), chat).controller?.recoverGone();
     }
   }
   void recoverGone();
@@ -120,14 +131,19 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
     if (chat.engine === 'pipeline' && !chat.error) {
       const { runs } = pipeline.list(chat), last = runs.at(-1);
       const statuses = { running: 'running', awaiting_approval: 'needs_human', succeeded: 'done', failed: 'failed', suspended: 'stopped', rejected: 'stopped', cancelled: 'stopped' };
-      return { id: chat.id, title: chat.title, engine: 'pipeline', status: pipeline.snapshot(chat).run ? 'running' : statuses[last?.status] ?? 'idle', updatedAt: last?.updatedAt ?? chat.updatedAt, runs: runs.length };
+      return { id: chat.id, title: chat.title, ...(chat.mixed ? { mixed: true } : {}), engine: 'pipeline', status: pipeline.snapshot(chat).run ? 'running' : statuses[last?.status] ?? 'idle', updatedAt: last?.updatedAt ?? chat.updatedAt, runs: runs.length + (chat.mixed ? runsFor(chat.hiveDir).length : 0) };
     }
     if (chat.error) return { id: chat.id, title: chat.title, status: 'error', error: chat.error, updatedAt: chat.updatedAt, runs: 0 };
     const s = snapshot(chat), runs = runsFor(chat.hiveDir), last = runs.at(-1);
     const statuses = { success: 'done', partial: 'done', finished: 'done', aborted: 'stopped', failed: 'failed' };
     // without a registry the one chat has no title of its own: it is called what it was first asked
     const title = !registry && runs[0]?.goal ? derivedChatTitle(String(runs[0].goal)) : chat.title;
-    return { id: chat.id, title, status: s.pendingHuman ? 'needs_human' : s.run || s.recoveryRequired ? 'running' : statuses[last?.status] ?? 'idle', updatedAt: last?.endedAt ?? last?.startedAt ?? chat.updatedAt, runs: runs.length };
+    return { id: chat.id, title, ...(chat.mixed ? { mixed: true } : {}), ...(chat.engine === 'task' ? { engine: 'task' } : {}), status: s.pendingHuman ? 'needs_human' : s.run || s.recoveryRequired ? 'running' : statuses[last?.status] ?? 'idle', updatedAt: last?.endedAt ?? last?.startedAt ?? chat.updatedAt, runs: runs.length + (chat.mixed ? pipeline.list(chat).runs.length : 0) };
+  }
+  function projectSummary(project) {
+    const chats = registry ? registry.listChats(project.id) : [defaultChat()];
+    const saved = chats.findLast(chat => chat.goal);
+    return { ...project, ...(saved ? { goalChatId: saved.id } : {}), chats: chats.map(chatSummary) };
   }
   const reaper = registry ? setInterval(() => {
     for (const [hive, ctx] of contexts) {
@@ -167,7 +183,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
         : contexts.get(chat.hiveDir)?.controller?.snapshot().run?.runId ?? readRunLease(chat.hiveDir)?.runId;
     } catch {}
     let memory = chat.engine === 'pipeline' ? [] : '';
-    try { const dream = dreaming(project.id); memory = chat.engine === 'pipeline' ? dream.structuredContext() : dream.context(); } catch {}
+    if (!project.tasks) try { const dream = dreaming(project.id); memory = chat.engine === 'pipeline' ? dream.structuredContext() : dream.context(); } catch {}
     let recipients;
     if (chat.engine === 'pipeline') {
       const query = new URL(req?.url ?? '/', 'http://localhost').searchParams;
@@ -180,7 +196,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       recipients = { planner: UNKNOWN_RECIPIENT, developer: UNKNOWN_RECIPIENT };
       try {
         const config = loadConfig({ cwd: PACKAGE_ROOT, validateWorkflow: false, env: { ...process.env, SCRANTON_DATA: '', SCRANTON_SETTINGS_DIR: dataDir }, flags: { workspace: project.workspace, hive: chat.hiveDir, gates: control?.gates } });
-        const [planner, developer] = await Promise.all(['michael', 'dwight'].map((id) => modelWindows.resolve(config.agents[id].modelSetting.value)));
+        const [planner, developer] = await Promise.all((project.tasks ? [ASSISTANT_ID, ASSISTANT_ID] : ['michael', 'dwight']).map((id) => modelWindows.resolve(config.agents[id].modelSetting.value)));
         recipients = { planner, developer };
       } catch { /* Invalid configuration must not hide the context document. */ }
     }
@@ -189,14 +205,16 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
   async function scoped(req, res, project, chat, suffix) {
     if (suffix === '/restore-points' || suffix === '/undo') {
       if (!registry) throw fail(404, 'Not found');
-      if (suffix === '/restore-points' && req.method === 'GET') return json(res, 200, { points: chat.engine === 'pipeline' ? [] : listRestorePoints(chat.hiveDir).map(({ workspace, ...point }) => point) });
+      if (suffix === '/restore-points' && req.method === 'GET') return json(res, 200, { points: chat.engine === 'pipeline' && !chat.mixed ? [] : listRestorePoints(chat.hiveDir).map(({ workspace, ...point }) => point) });
       if (suffix === '/undo' && req.method === 'POST') {
         const body = await readBody(req);
         if (Object.keys(body).some((key) => !['runId', 'force'].includes(key)) || body.runId !== undefined && (typeof body.runId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.runId)) || body.force !== undefined && typeof body.force !== 'boolean') throw fail(400, 'Expected only optional runId (restore point ID) and force (boolean)');
-        if (snapshot(chat).run) throw fail(409, 'A run is active in this chat; stop it before undo.');
+        // A task run integrates nothing into a workspace (outside writes are never covered), so it keeps no restore point.
+        if (chat.engine === 'task') throw fail(404, 'No restore point available');
+        if (snapshot(chat).run || (chat.mixed && pipeline.busy(chat))) throw fail(409, 'A run is active in this chat; stop it before undo.');
         const siblings = registry.listChats(project.id).filter((c) => c.id !== chat.id);
         if (siblings.some((c) => snapshot(c).run)) throw fail(409, 'A run is active in another chat of this project; stop or recover it before undo.');
-        if (chat.engine === 'pipeline') throw fail(404, 'No restore point available');
+        if (chat.engine === 'pipeline' && !chat.mixed) throw fail(404, 'No restore point available');
         try { return json(res, 200, await undoRun({ hiveDir: chat.hiveDir, siblings: siblings.map((c) => c.hiveDir), ...body })); }
         catch (err) {
           if (err.message === 'No restore point available') throw fail(404, err.message);
@@ -218,7 +236,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       throw fail(404, 'Not found');
     }
     if (suffix === '/pipeline' || suffix.startsWith('/pipeline/')) {
-      if (chat.engine !== 'pipeline') throw fail(409, 'This chat does not use the pipeline engine');
+      if (!registry || project.tasks) throw fail(409, 'This chat does not use the pipeline engine');
       if (suffix === '/pipeline' && req.method === 'GET') return json(res, 200, pipeline.list(chat));
       if (suffix === '/pipeline/runs' && req.method === 'POST') return json(res, 202, await pipeline.start(project, chat, await readBody(req)));
       const run = /^\/pipeline\/runs\/([^/]+)(?:\/(decision|resume|cancel|artifacts\/[^/]+))?$/.exec(suffix);
@@ -233,8 +251,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       }
       return json(res, 404, { error: 'Not found' });
     }
-    if (chat.engine === 'pipeline' && req.method === 'POST' && ['/runs', '/chat', '/hitl', '/stop', '/release', '/runs/stop', '/runs/release'].includes(suffix)) throw fail(409, 'This chat uses the pipeline engine');
-    if (chat.engine === 'pipeline') return json(res, 404, { error: 'Not found' });
+    if (chat.engine === 'pipeline' && req.method === 'POST' && ['/chat', '/hitl', '/stop', '/release', '/runs/stop', '/runs/release'].includes(suffix)) throw fail(409, 'This chat uses the pipeline engine');
     if (suffix === '/approvals') {
       if (req.method === 'POST' && single && !single.controller) throw fail(404, 'Not found');
       return agentRoutes.approvals(req, res, chat.hiveDir, registry ? { projectId: project.id, chatId: chat.id } : undefined);
@@ -294,16 +311,39 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       const alias = registry && (agentPath || ['/events', '/api/live', '/api/state', '/api/runs', '/api/chat', '/api/hitl', '/api/stop', '/api/runs/stop', '/api/runs/release', '/api/control'].includes(pathname));
       const dreamPath = /^\/api\/projects\/([^/]+)\/dreaming(?:\/(preview|sweep|settings|rollback|proposal|propose|proposal\/apply|proposal\/reject|cancel))?$/.exec(pathname);
       const contextPath = /^\/api\/projects\/([^/]+)\/context(?:\/(.*))?$/.exec(pathname);
+      const gitPath = /^\/api\/projects\/([^/]+)\/git$/.exec(pathname);
+      const goalPath = /^\/api\/projects\/([^/]+)\/goal(\/undo-preview)?$/.exec(pathname);
       const skillsPath = /^\/api\/projects\/([^/]+)\/skills(\/journal)?$/.exec(pathname);
       const detectPath = /^\/api\/projects\/([^/]+)\/pipeline\/detect$/.exec(pathname);
       const busyPath = pathname === '/api/app/busy';
-      if (!busyPath && !scopedPath && !chatRoute && !projectsRoute && !alias && !agentPath && !['/api/runs', '/api/pipeline', '/api/pipeline/sandbox/build'].includes(pathname) && !detectPath && !dreamPath && !contextPath && !skillsPath) return false;
+      if (!busyPath && !scopedPath && !chatRoute && !projectsRoute && !alias && !agentPath && !['/api/runs', '/api/pipeline', '/api/pipeline/sandbox/build'].includes(pathname) && !detectPath && !dreamPath && !contextPath && !skillsPath && !gitPath && !goalPath) return false;
       if (!registry && (contextPath || scopedPath?.[3] === '/context' || scopedPath?.[3].startsWith('/context/'))) throw fail(404, 'Not found');
       if (!registry && !scopedPath && !chatRoute && !projectsRoute && pathname === '/api/runs' && req.method !== 'GET') return false;
       authorize(req);
       if (!registry && pathname === '/api/runs' && req.method === 'GET') { json(res, 200, { runs: runsFor(defaultChat().hiveDir) }); return true; }
       if (!registry && agentPath) { await scoped(req, res, defaultProject(), defaultChat(), pathname.slice(4)); return true; }
       if (closing) throw fail(409, 'Server is closing');
+      if (goalPath) {
+        if (!registry) throw fail(409, 'single_mode');
+        if (req.method !== 'GET') throw fail(405, 'Method not allowed');
+        const project = registry.getProject(goalPath[1]);
+        const saved = registry.projectGoal(project.id);
+        if (!saved) {
+          if (goalPath[2]) throw fail(404, 'No saved goal in this project');
+          json(res, 200, { goal: null }); return true;
+        }
+        const { hiveDir } = registry.getChat(project.id, saved.chatId);
+        if (goalPath[2]) {
+          const preview = await goalUndoPreview(registry, project, saved, hiveDir, live);
+          json(res, 200, { preview }); return true;
+        }
+        // Keep private checkout locations, fingerprints and raw gate reports out of the panel.
+        const { milestones, feedback, finalQA, ...goal } = goalStatus(saved, hiveDir, registry.dataDir);
+        goal.milestones = milestones.map(({ id, title, status, openChecks }) => ({ id, title, status, openChecks }));
+        goal.finalQA = finalQA && { keyword: finalQA.keyword, runId: finalQA.runId, at: finalQA.at,
+          checks: finalQA.checks, scripted: finalQA.shell?.scripted, revalidate: finalQA.revalidate, report: goalReportProse(finalQA.text) };
+        json(res, 200, { goal }); return true;
+      }
       recoverGone();
       if (busyPath) {
         if (req.method !== 'GET') throw fail(405, 'Method not allowed');
@@ -311,7 +351,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
         let running = 0, waitingForHuman = 0;
         for (const chat of chats) {
           const s = snapshot(chat);
-          if (s.run || (chat.engine === 'pipeline' ? s.last?.status === 'running' : s.recoveryRequired || readRunLease(chat.hiveDir))) running++;
+          if (s.run || readRunLease(chat.hiveDir) || (chat.engine === 'pipeline' ? s.last?.status === 'running' : s.recoveryRequired)) running++;
           if (s.pendingHuman) waitingForHuman++;
         }
         const counts = { running, waitingForHuman };
@@ -351,6 +391,15 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
           : action === 'proposal/reject' ? dream.rejectProposal(body.proposalId)
           : action === 'cancel' ? dream.cancelReflection() : dream[action]();
         nextDream.delete(dreamPath[1]);
+        json(res, 200, result); return true;
+      }
+      if (gitPath) {
+        if (!registry || !control) throw fail(404, 'Not found');
+        if (req.method !== 'POST') throw fail(405, 'Method not allowed');
+        const project = registry.getProject(gitPath[1]);
+        const body = await readBody(req);
+        if (typeof body.action !== 'string' || Object.keys(body).some((key) => !['action', 'args'].includes(key))) throw fail(400, 'Expected a Git action and optional arguments.');
+        const result = await projectGit(project.workspace, body.action, body.args, { dataDir, registered: true });
         json(res, 200, result); return true;
       }
       if (skillsPath) {
@@ -393,7 +442,8 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       }
       if (pathname === '/api/projects' && req.method === 'GET') {
         const projects = registry ? registry.listProjects() : [defaultProject()];
-        json(res, 200, { mode: registry ? 'registry' : 'single', ...(registry ? { projectsRoot: registry.projectsRoot } : {}), maxConcurrentRuns, running: registry ? running() : Number(Boolean(single.controller?.snapshot().run)), projects: projects.map((p) => ({ ...p, chats: (registry ? registry.listChats(p.id) : [defaultChat()]).map(chatSummary) })) }); return true;
+        json(res, 200, { mode: registry ? 'registry' : 'single', ...(registry ? { projectsRoot: registry.projectsRoot, git: Boolean(control) } : {}), maxConcurrentRuns, running: registry ? running() : Number(Boolean(single.controller?.snapshot().run)), projects: projects.map(projectSummary),
+          ...(registry ? { tasks: { id: TASKS, chats: registry.listChats(TASKS).map(chatSummary) } } : {}) }); return true;
       }
       if (alias && pathname === '/api/control' && req.method === 'GET') {
         const chats = allChats(), snapshots = chats.map((c) => ({ projectId: c.projectId, chatId: c.id, ...snapshot(c) }));
@@ -407,7 +457,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
           p = chat?.projectId; c = chat?.id;
         }
         if (!p && registry) throw fail(404, 'No active chat');
-        const project = registry ? registry.getProject(p) : defaultProject();
+        const project = registry ? registry.getScope(p) : defaultProject();
         const chat = registry ? registry.getChat(p, c) : defaultChat();
         if (!registry && (p !== 'default' || c !== 'default')) throw fail(404, 'Chat not found');
         const suffix = scopedPath?.[3] ?? (pathname === '/events' ? '/events' : pathname.slice(4));
@@ -419,6 +469,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
       if (projectsRoute) {
         const allowed = pathname === '/api/projects' ? ['name', 'workspace', 'create'] : pathname.endsWith('/rename') ? ['id', 'name'] : ['id', 'deleteHistory'];
         if (Object.keys(body).some((k) => !allowed.includes(k))) throw fail(400, 'Unexpected request field');
+        if (pathname !== '/api/projects' && body.id === TASKS) throw fail(400, NOT_A_PROJECT);
         if (pathname === '/api/projects') json(res, 201, { project: registry.addProject(body) });
         else if (pathname.endsWith('/rename')) json(res, 200, { project: registry.renameProject(body.id, body.name) });
         else {
@@ -428,8 +479,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
           await dreams.get(body.id)?.close(); dreams.delete(body.id); nextDream.delete(body.id);
           // A learner still running would write the skill library back into a removed project.
           await pipeline.cancelLearning(body.id);
-          if (body.deleteHistory) for (const chat of chats) if (chat.engine === 'pipeline') pipeline.remove(chat);
-          registry.removeProject(body.id, { deleteHistory: body.deleteHistory, isRunning: live });
+          registry.removeProject(body.id, { deleteHistory: body.deleteHistory, isRunning: live, cleanupChat });
           json(res, 200, { ok: true });
         }
         return true;
@@ -441,9 +491,7 @@ export function createRegistryRouter({ dataDir, hiveDir, control, maxConcurrentR
         if (!action) json(res, 201, { chat: registry.createChat(p, body) });
         else if (action === 'rename') json(res, 200, { chat: registry.updateChat(p, body.id, { title: body.title }) });
         else {
-          const chat = registry.getChat(p, body.id);
-          if (chat.engine === 'pipeline') pipeline.remove(chat);
-          registry.removeChat(p, body.id, live); json(res, 200, { ok: true });
+          registry.removeChat(p, body.id, live, cleanupChat); json(res, 200, { ok: true });
         }
         return true;
       }

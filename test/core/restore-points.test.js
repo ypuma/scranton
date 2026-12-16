@@ -5,7 +5,7 @@ import path from 'node:path';
 import childProcess, { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { WorktreeManager } from '../../src/core/worktree.js';
-import { listRestorePoints, undoRun, workspaceState, prepareRestorePoint, MAX_PREIMAGE_BYTES } from '../../src/core/restore-points.js';
+import { listRestorePoints, previewUndo, undoRun, workspaceState, prepareRestorePoint, MAX_PREIMAGE_BYTES } from '../../src/core/restore-points.js';
 
 const scratch = path.resolve('.scratch/usability/fix7/restore');
 fs.mkdirSync(scratch, { recursive: true });
@@ -34,6 +34,152 @@ function record(f, runId, name = 'file', before = entry('before'), after = entry
   const tx = prepareRestorePoint({ ...f, runId, changes: [name], before: new Map([[name, before]]), initial: new Map(before ? [[name, before]] : []), after: new Map(after ? [[name, after]] : []) });
   tx.commit(); return tx;
 }
+
+test('multi-attempt preview follows the projected file states in undo order without writes', async t => {
+  const f = fixture(t);
+  record(f, 'a', 'file', entry('original'), entry('step 1'));
+  record(f, 'a', 'added', null, entry('added'));
+  record(f, 'b', 'file', entry('step 1'), entry('step 2'));
+  record(f, 'b', 'deleted', entry('old contents'), null);
+  write(f.workspace, 'file', 'step 2');
+  write(f.workspace, 'added', 'added');
+  const manifests = ['a', 'b'].map(id => manifest(f, id));
+  const history = [{ runId: 'a', number: 1 }, { runId: 'b', number: 2 }];
+  const preview = await previewUndo({ ...f, history });
+  assert.deepEqual(preview.attempts.map(row => row.runId), ['b', 'a']);
+  assert.equal(preview.totals.restore, 3);
+  assert.equal(preview.totals.remove, 1);
+  assert.equal(preview.totals.changed, 0);
+  assert.doesNotMatch(JSON.stringify(preview), /step 2|old contents|sha256|preimages/);
+  assert.deepEqual(['a', 'b'].map(id => manifest(f, id)), manifests);
+  assert.equal(read(f.workspace, 'file'), 'step 2');
+  assert.ok(!fs.existsSync(path.join(f.workspace, 'deleted')));
+  for (const row of preview.attempts) {
+    const result = await undoRun({ hiveDir: f.hiveDir });
+    assert.equal(result.runId, row.runId);
+    for (const [action, actual] of [['remove', result.removed], ['restore', result.restored]])
+      assert.deepEqual(row.files.filter(x => x.action === action).map(x => x.path), actual);
+  }
+  assert.equal(read(f.workspace, 'file'), 'original');
+  assert.equal((await previewUndo({ ...f, history })).totals.undone, 4);
+});
+
+test('a later changed file blocks earlier attempt operations until the later conflict clears', async t => {
+  const f = fixture(t);
+  record(f, 'a', 'earlier');
+  record(f, 'b', 'later');
+  write(f.workspace, 'earlier', 'after');
+  write(f.workspace, 'later', 'edited');
+  const history = [{ runId: 'a', number: 1 }, { runId: 'b', number: 2 }];
+  const preview = await previewUndo({ ...f, history });
+  assert.equal(preview.attempts[0].status, 'conflicts');
+  assert.deepEqual(preview.attempts[1].blockedBy, ['b']);
+  assert.equal(preview.attempts[1].files[0].action, 'blocked');
+  assert.equal(preview.totals.restore, 0);
+  await assert.rejects(undoRun({ ...f, runId: 'a' }), /Newer runs/);
+  write(f.workspace, 'later', 'after');
+  assert.equal((await previewUndo({ ...f, history })).totals.restore, 2);
+});
+
+test('undo preview blocks a deleted file whose parent was replaced by a later user file', async t => {
+  const f = fixture(t);
+  write(f.workspace, 'folder/item', 'before');
+  record(f, 'a', 'folder/item', entry('before'), null);
+  fs.unlinkSync(path.join(f.workspace, 'folder/item'));
+  fs.rmdirSync(path.join(f.workspace, 'folder'));
+  write(f.workspace, 'folder', 'later edit');
+  const preview = await previewUndo({ ...f, history: [{ runId: 'a', number: 1 }] });
+  assert.equal(preview.attempts[0].files[0].action, 'blocked');
+  assert.equal(preview.totals.restore, 0);
+  const actual = await undoRun({ ...f, runId: 'a' });
+  assert.equal(actual.conflicts[0].code, 'blocked');
+  assert.equal(read(f.workspace, 'folder'), 'later edit');
+});
+
+test('undo preview recognizes a later deletion before checking the parent for a restore', async t => {
+  const f = fixture(t);
+  record(f, 'a', 'folder/item', null, entry('created'));
+  write(f.workspace, 'folder', 'later edit');
+  const preview = await previewUndo({ ...f, history: [{ runId: 'a', number: 1 }] });
+  const actual = await undoRun({ ...f, runId: 'a' });
+  assert.equal(actual.conflicts[0].code, 'changed');
+  assert.equal(preview.attempts[0].files[0].action, actual.conflicts[0].code);
+  assert.equal(read(f.workspace, 'folder'), 'later edit');
+});
+
+test('undo preview keeps a created directory open while its missing child is in conflict', async t => {
+  const f = fixture(t);
+  const initial = new Map([['a', entry('original')]]), after = new Map([['a/b', entry('created')]]);
+  write(f.workspace, 'a', 'original');
+  prepareRestorePoint({ ...f, runId: 'one', changes: ['a', 'a/b'], before: initial, initial, after }).commit();
+  fs.unlinkSync(path.join(f.workspace, 'a'));
+  fs.mkdirSync(path.join(f.workspace, 'a'));
+  const preview = await previewUndo({ ...f, history: [{ runId: 'one', number: 1 }] });
+  const actual = await undoRun({ ...f, runId: 'one' });
+  assert.deepEqual(actual.conflicts.map(c => [c.path, c.code]), [['a/b', 'changed'], ['a', 'blocked']]);
+  assert.deepEqual(preview.attempts[0].files.map(f => [f.path, f.action]), actual.conflicts.map(c => [c.path, c.code]));
+  assert.equal(preview.totals.restore, 0);
+});
+
+test('undo preview preserves a user file that a later reversal puts back inside a created directory', async t => {
+  const f = fixture(t);
+  const initial = new Map([['a', entry('original')]]), after = new Map([['a/b', entry('created')]]);
+  write(f.workspace, 'a', 'original');
+  prepareRestorePoint({ ...f, runId: 'one', changes: ['a', 'a/b'], before: initial, initial, after }).commit();
+  fs.unlinkSync(path.join(f.workspace, 'a'));
+  write(f.workspace, 'a/b', 'created');
+  write(f.workspace, 'a/user', 'intervening edit');
+  record(f, 'two', 'a/user', entry('intervening edit'), null);
+  fs.unlinkSync(path.join(f.workspace, 'a/user'));
+  const history = [{ runId: 'one', number: 1 }, { runId: 'two', number: 2 }];
+  const preview = await previewUndo({ ...f, history });
+  assert.equal(preview.attempts[0].files[0].action, 'restore');
+  assert.equal(preview.attempts[1].files.find(file => file.path === 'a').action, 'blocked');
+  assert.equal(preview.totals.restore, 1);
+  await undoRun({ ...f, runId: 'two' });
+  assert.equal((await undoRun({ ...f, runId: 'one' })).conflicts[0].code, 'blocked');
+  assert.equal(read(f.workspace, 'a/user'), 'intervening edit');
+});
+
+test('undo preview detects intervening edits, missing or corrupt originals and gaps in retained points', async t => {
+  const f = fixture(t);
+  record(f, 'a', 'file', entry('initial'), entry('first'));
+  record(f, 'b', 'file', entry('user edit'), entry('final'));
+  record(f, 'b', 'missing', entry('abc'), entry('xyz'));
+  record(f, 'b', 'bad', entry('def'), entry('changed'));
+  for (const file of manifest(f, 'b').files) {
+    if (file.path === 'missing') fs.unlinkSync(path.join(path.dirname(manifestPath(f, 'b')), file.preimage));
+    if (file.path === 'bad') fs.writeFileSync(path.join(path.dirname(manifestPath(f, 'b')), file.preimage), 'ghi');
+  }
+  write(f.workspace, 'file', 'final');
+  const history = [{ runId: 'expired', number: 1, hadBackup: true }, { runId: 'a', number: 2 }, { runId: 'b', number: 3 }];
+  const preview = await previewUndo({ ...f, history });
+  assert.equal(preview.totals.changed, 1);
+  assert.equal(preview.totals.unrestorable, 2);
+  assert.equal(preview.attempts[1].files[0].action, 'changed');
+  assert.equal(preview.attempts[2].status, 'missing');
+  assert.equal(read(f.workspace, 'file'), 'final');
+  const hidden = await previewUndo({ ...f, history: [history[1]] });
+  assert.deepEqual(hidden.attempts[0].blockedBy, ['b']);
+  assert.equal(hidden.attempts.length, 1);
+});
+
+test('undo preview refuses an unrelated workspace and notices unsafe targets and unreadable manifests', async t => {
+  const f = fixture(t);
+  record(f, 'a');
+  record(f, 'b');
+  fs.writeFileSync(manifestPath(f, 'a'), '{');
+  write(f.root, 'outside', 'after');
+  fs.linkSync(path.join(f.root, 'outside'), path.join(f.workspace, 'file'));
+  const history = [{ runId: 'a', number: 1 }, { runId: 'b', number: 2 }];
+  const preview = await previewUndo({ ...f, history });
+  assert.equal(preview.totals.blocked, 1);
+  assert.equal(preview.attempts[1].status, 'unreadable');
+  const mismatch = await previewUndo({ ...f, workspace: f.root, history });
+  assert.equal(mismatch.attempts[0].status, 'blocked');
+  assert.equal(mismatch.attempts[0].files.length, 0);
+  assert.ok(!JSON.stringify(mismatch).includes(f.workspace));
+});
 
 test('dirty Git and plain folders: multi-milestone undo restores first bytes, deletions, creations and nested directories', async (t) => {
   for (const repository of [false, true]) {
@@ -207,6 +353,70 @@ test('missing point, all-undone default, and unchanged permission bits have expl
   await undoRun({ hiveDir: f.hiveDir });
   await assert.rejects(undoRun({ hiveDir: f.hiveDir }), /No restore point available/);
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(f.workspace, 'file')).mode & 0o777, 0o644);
+});
+
+test('a restrictive umask keeps new files private and preserves existing modes through integration and undo', { skip: process.platform === 'win32' }, async (t) => {
+  const f = fixture(t);
+  const modes = { data: 0o640, script: 0o750, owner: 0o700 };
+  const permissions = name => fs.statSync(path.join(f.workspace, name)).mode & 0o777;
+  for (const [name, mode] of Object.entries(modes)) {
+    write(f.workspace, name, 'before');
+    fs.chmodSync(path.join(f.workspace, name), mode);
+  }
+  const original = process.umask(0o077);
+  try {
+    const m = await manager(t, f);
+    await integrate(m, 'm1', dir => {
+      for (const name of Object.keys(modes)) write(dir, name, 'after');
+      write(dir, 'new', 'created');
+      fs.chmodSync(path.join(dir, 'new'), 0o666);
+    });
+    const integrated = Object.keys(modes).map(permissions);
+    assert.equal(permissions('new'), 0o600);
+    const result = await undoRun({ hiveDir: f.hiveDir });
+    assert.deepEqual(result.conflicts, []);
+    assert.deepEqual(result.removed, ['new']);
+    assert.deepEqual(Object.keys(modes).map(permissions), Object.values(modes), 'undo');
+    assert.deepEqual(integrated, Object.values(modes), 'integration');
+  } finally { process.umask(original); }
+});
+
+test('a permission error during integration rolls back earlier bytes and modes', { skip: process.platform === 'win32' }, async (t) => {
+  const f = fixture(t);
+  const modes = { a: 0o750, b: 0o640 };
+  for (const [name, mode] of Object.entries(modes)) {
+    write(f.workspace, name, 'before');
+    fs.chmodSync(path.join(f.workspace, name), mode);
+  }
+  const m = await manager(t, f);
+  const chmod = fs.fchmodSync;
+  const failure = t.mock.method(fs, 'fchmodSync', (fd, mode) => {
+    if (mode === modes.b) throw Error('Cannot apply permissions');
+    chmod(fd, mode);
+  });
+  await assert.rejects(integrate(m, 'm1', dir => {
+    for (const name of Object.keys(modes)) write(dir, name, 'after');
+  }), /Cannot apply permissions/);
+  failure.mock.restore();
+  for (const [name, mode] of Object.entries(modes)) {
+    assert.equal(read(f.workspace, name), 'before');
+    assert.equal(fs.statSync(path.join(f.workspace, name)).mode & 0o777, mode);
+  }
+  assert.deepEqual(fs.readdirSync(f.workspace).sort(), ['a', 'b']);
+});
+
+test('a failed permission restore leaves the target intact and undo retryable', { skip: process.platform === 'win32' }, async (t) => {
+  const f = fixture(t);
+  record(f, 'run');
+  write(f.workspace, 'file', 'after');
+  const failure = t.mock.method(fs, 'fchmod', (_fd, _mode, cb) => cb(Object.assign(Error('denied'), { code: 'EPERM' })));
+  const result = await undoRun({ hiveDir: f.hiveDir });
+  failure.mock.restore();
+  assert.equal(result.conflicts[0]?.code, 'blocked');
+  assert.equal(read(f.workspace, 'file'), 'after');
+  assert.deepEqual(fs.readdirSync(f.workspace), ['file']);
+  assert.deepEqual((await undoRun({ hiveDir: f.hiveDir })).restored, ['file']);
+  assert.equal(read(f.workspace, 'file'), 'before');
 });
 
 test('failure finalizing the first restore manifest rolls integration back and leaves undo usable', async (t) => {
@@ -611,6 +821,8 @@ test('fix6 A: file to directory integrates and one undo restores the exact tree'
   await integrate(m, 'm1', (dir) => { fs.unlinkSync(path.join(dir, 'a')); write(dir, 'a/b', 'created'); });
   assert.equal(read(f.workspace, 'a/b'), 'created'); assert.equal(listRestorePoints(f.hiveDir)[0].files, 2);
   assert.deepEqual(manifest(f).files.map((e) => e.path), ['a', 'a/b']);
+  const preview = await previewUndo({ ...f, history: [{ runId: 'run', number: 1 }] });
+  assert.deepEqual(preview.attempts[0].files, [{ path: 'a/b', action: 'remove' }, { path: 'a', action: 'restore' }]);
   assert.deepEqual(await undoRun({ hiveDir: f.hiveDir }), { runId: 'run', restored: ['a'], removed: ['a/b'], conflicts: [], warnings: [] });
   assert.deepEqual(tree(f.workspace), before);
 });

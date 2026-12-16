@@ -9,6 +9,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
+import { Token } from '@astryxdesign/core/Token';
 import { VisuallyHidden } from '@astryxdesign/core/VisuallyHidden';
 import { VStack } from '@astryxdesign/core/VStack';
 import { StatusLine } from '../status-line.jsx';
@@ -26,15 +27,19 @@ const control = (id) => {
 
 function Empty({ e, store }) {
   return (
-    <Text as="p" display="block" id="thread-empty">
-      <Text weight="semibold" id="thread-empty-title">{e.title}</Text> {e.detail && <span id="thread-empty-detail">{e.detail}</span>}{' '}
-      {e.action && <Button id="thread-empty-action" size="sm" label={e.action} onClick={() => store.press('emptyAction')} />}
+    <VStack gap={3} id="thread-empty">
+      <Heading level={1} id="thread-empty-title">{e.title}</Heading>
+      {e.detail && <Text id="thread-empty-detail">{e.detail}</Text>}
+      <HStack gap={2} wrap="wrap">
+        {e.action && <Button id="thread-empty-action" variant="primary" label={e.action} onClick={() => store.press('emptyAction')} />}
+        {e.alt && <Button id="thread-empty-alt" label={e.alt} onClick={() => store.press('emptyAlt')} />}
+      </HStack>
       {e.accounts && (
-        <span id="thread-empty-accounts"> No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment.{' '}
+        <Text type="supporting" id="thread-empty-accounts">Agents need a signed-in account unless an API key is set in the environment.{' '}
           <Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts" onClick={() => store.press('accounts')} />
-        </span>
+        </Text>
       )}
-    </Text>
+    </VStack>
   );
 }
 
@@ -47,15 +52,18 @@ export function ChatHead({ store }) {
   const { name, picker, banner, rail } = s;
   const chat = s.thread.chat;
   return (
-    <section className="thread" id="thread" hidden={!s.thread.shown} aria-labelledby="thread-title">
+    <section className="thread" id="thread" hidden={!s.thread.shown} aria-labelledby={s.empty.shown && !chat ? 'thread-empty-title' : 'thread-title'} data-welcome={s.empty.shown && !chat || s.thread.fresh ? 'true' : undefined}>
       <HStack gap={3} vAlign="center" wrap="wrap" className="thread-head">
-        <HStack gap={2} vAlign="center" style={{ flex: '1 1 16rem', minWidth: 0 }}>
-          {name.project && <Text type="supporting" id="thread-project" title={name.projectTitle} maxLines={1} style={{ flex: '0 0 auto', maxWidth: '50%' }}>{name.project}</Text>}
-          {name.project && chat && <Text type="supporting" aria-hidden="true">/</Text>}
-          <Heading level={1}><span id="thread-title" tabIndex={-1} title={name.title} style={CLAMP}>{name.title}</span></Heading>
+        <VStack gap={1} className="thread-identity">
+          {name.project && <Text type="supporting" id="thread-project" title={name.projectTitle} maxLines={1}>{name.project}</Text>}
+          {name.task && chat && <Text type="supporting" id="thread-kind" title="A task chat: one instruction for this computer, in no project">Task</Text>}
+          <HStack gap={2} vAlign="center" className="thread-title-row">
+            {name.title && <Heading level={1}><span id="thread-title" tabIndex={-1} title={name.title} style={CLAMP}>{name.title}</span></Heading>}
+            {chat && name.rename && <Button id="thread-rename" size="sm" variant="ghost" label="Rename" aria-haspopup="dialog" onClick={() => store.press('rename')} />}
+            {chat && name.host && <Token id="thread-host" label={name.host} />}
+          </HStack>
           {chat && <VisuallyHidden><span id="thread-state" data-tone={name.loud ? 'loud' : undefined}>{name.state}</span></VisuallyHidden>}
-          {chat && name.rename && <Button id="thread-rename" size="sm" variant="ghost" label="Rename" aria-haspopup="dialog" onClick={() => store.press('rename')} />}
-        </HStack>
+        </VStack>
         {rail.shown && (
           <Button id="rail-toggle" size="sm" icon={<RailIcon />} label={rail.fig ? `${rail.label} ${rail.fig}` : rail.label} tooltip="Agents, cost and board of this run"
             aria-expanded={rail.expanded} aria-controls={rail.controls} aria-haspopup={rail.popup ? 'dialog' : undefined} onClick={() => store.press('rail')} />

@@ -6,7 +6,7 @@ Register workspaces, continue a chat, and choose what context carries forward.
 
 ## Projects and chats
 
-A project corresponds to a folder on your computer. Each chat is a thread with its own run history and Hive. **Follow up** starts a new run in the same thread. Scranton rebuilds bounded context from past turns and project knowledge, not full Pi transcripts or reused Pi sessions. Live instance chat for steering agents is separate.
+A project corresponds to a folder on your computer. Each chat is a thread with its own run history and Hive. **Follow up** starts a new run in the same thread. Automatic selects Team or Pipeline from each request, and the conversation includes runs from both engines. Scranton rebuilds bounded context from past turns and project knowledge, not full Pi transcripts or reused Pi sessions. Live instance chat for steering agents is separate.
 
 In **New project**, **Browse...** opens the native folder picker in the desktop app. Selecting a folder only fills the editable absolute workspace path. **Create project** registers it after server-side validation; cancelling the picker leaves the previous value. In a regular browser enter the absolute path by hand. Leaving the field empty uses the default projects folder.
 
@@ -21,6 +21,8 @@ node bin/scranton.js run "Add tests" --data .scranton-data --project PROJECT-ID 
 node bin/scranton.js visualize --data .scranton-data
 node bin/scranton.js projects remove PROJECT-ID --data .scranton-data
 ```
+
+For instructions about the computer rather than a project (troubleshooting, configuration), use a [task chat](tasks.md): it needs no project and never appears in the project list.
 
 Copy IDs from the lists. Without `--chat`, `run` creates a thread. With it, the command adds a run to that thread. In Registry mode, the project sets the workspace and the chat sets the Hive, so `run` does not take additional `--workspace` or `--hive` flags. To create a missing folder, use `projects add ... --create`; without `--workspace`, the folder is created under `Documents\Scranton\projects\<id>`. The same real folder cannot be registered twice. Removing a project never changes workspace files. `--delete-history` also removes the associated Scranton data under the data directory.
 

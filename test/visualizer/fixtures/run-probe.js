@@ -152,8 +152,9 @@ export function runProbe({ form, picker = null, pipe = null, submit = null }, pa
     'models-accounts': () => button(() => false, () => picker.openAccounts(), { get hidden() { return !m().signin?.canOpen; } }),
     // pipeline
     'f-engine': () => shown(() => p()?.choice),
-    'f-engine-team': () => radio(() => p()?.engine === 'team', () => pipe.pickEngine('team')),
-    'f-engine-pipeline': () => radio(() => p()?.engine === 'pipeline', () => pipe.pickEngine('pipeline'), { disabled: () => p()?.choice?.pipelineDisabled }),
+    'f-engine-auto': () => radio(() => p()?.choice?.preference === 'auto', () => pipe.pickEngine('auto')),
+    'f-engine-team': () => radio(() => p()?.choice?.preference === 'team', () => pipe.pickEngine('team')),
+    'f-engine-pipeline': () => radio(() => p()?.choice?.preference === 'pipeline', () => pipe.pickEngine('pipeline'), { disabled: () => p()?.choice?.pipelineDisabled }),
     'f-engine-pipeline-hint': () => text(() => p()?.choice?.hint),
     'pipeline-fields': () => shown(() => p()?.engine === 'pipeline'),
     'pf-unavailable': () => text(() => p()?.unavailable, true),

@@ -22,6 +22,12 @@ pub fn node_path(target: &str, development: bool, manifest: &Path, executable: &
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_documents_dir<E>(documents: Result<PathBuf, E>, home: impl FnOnce() -> Result<PathBuf, E>) -> Result<PathBuf, E> {
+    // XDG may omit Documents. Match the project registry's default for legacy imports.
+    documents.or_else(|_| home().map(|dir| dir.join("Documents")))
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub fn sidecar_path(target: &str, inherited: &str, home: Option<&str>) -> String {
     if !matches!(target, "aarch64-apple-darwin" | "x86_64-apple-darwin") {
@@ -42,6 +48,15 @@ pub fn sidecar_path(target: &str, inherited: &str, home: Option<&str>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_documents_preserve_xdg_or_fall_back_to_home() {
+        let configured = PathBuf::from("/media/Zoë 工/My Documents");
+        assert_eq!(linux_documents_dir(Ok::<_, ()>(configured.clone()), || panic!("unexpected home lookup")), Ok(configured));
+        let home = PathBuf::from("/home/tester");
+        assert_eq!(linux_documents_dir(Err(()), || Ok(home.clone())), Ok(home.join("Documents")));
+        assert_eq!(linux_documents_dir(Err("no XDG entry"), || Err("no home")), Err("no home"));
+    }
 
     #[test]
     fn finder_path_reaches_native_tools() {

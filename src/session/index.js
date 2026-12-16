@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { PACKAGE_ROOT } from '../core/config.js';
 import { createSession, modelRows, thinkingRows } from '../core/session.js';
+import { SESSION_TABS } from '../core/session-inspect.js';
 import { selectorRows, selectorView } from './selector.js';
 import { visibleWidth } from '../dashboard/text.js';
 import { createEditor } from './editor.js';
@@ -78,30 +79,55 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
 
   let scroll = 0, lastTotal = 0, hint = null, exitArmed = false, running = null, busy = false, pasting = false, burst = false;
   let shown = null, timer = null, spin = null, closed = false, suspended = false, raw = false, waitingEnter = null, finish;
+  let tab = 'chat', tabLines = [], refreshTimer = null;
+  const positions = new Map();
   const width = () => stdout.columns || 80, height = () => stdout.rows || 24;
   const finished = new Promise((resolve) => { finish = resolve; });
+
+  let selectedCommand = 0, completionsHidden = false;
+  function commandMatches() {
+    if (busy || running || panel || pasting || completionsHidden || editor.cursor !== editor.text.length) return [];
+    return session.completions(editor.text);
+  }
 
   const frameState = () => {
     const s = session.state;
     return {
-      header: { folder: shortHome(s.folder), project: s.project ? s.project.name : null, engine: s.engineName, chat: s.chat ? `chat ${s.chat.id.slice(0, 8)} ${s.chat.title}` : 'new chat' },
-      lines: transcript.lines(), scroll,
-      input: { text: editor.text, cursor: editor.cursor, placeholder: running ? 'Answers for the running command go here; Enter sends' : 'Ask for a change, or type /help' },
-      status: { running: running && { label: running.label, elapsedMs: Date.now() - running.started, stopping: running.stopping, frame: running.frame, hint: running.hint }, hint },
+      header: { folder: shortHome(s.folder), project: s.task ? 'task chat' : s.project ? s.project.name : null, engine: s.engineName, chat: s.chat?.title ?? 'New chat' },
+      tab, lines: tab === 'chat' ? transcript.lines() : tabLines, scroll,
+      commands: { matches: commandMatches(), selected: selectedCommand },
+      input: { text: editor.text, cursor: editor.cursor, placeholder: running && tab !== 'chat' ? 'Enter returns to Chat to answer the run' : running ? 'Reply to the running command' : 'Ask a question or describe a change' },
+      status: { running: running && { label: running.label, elapsedMs: Date.now() - running.started, stopping: running.stopping, frame: running.frame, hint: running.hint },
+        hint: hint ?? (!panel && !busy && !running && tab === 'chat' ? session.routeHint(editor.text) : null) },
       panel: panel && panelView()
     };
   };
 
-  // ---- The model selector: roles, then a model, then a thinking level.
+  function openTab(next) {
+    if (tab === next) return;
+    positions.set(tab, { scroll, lastTotal });
+    tab = next;
+    ({ scroll, lastTotal } = positions.get(next) ?? { scroll: 0, lastTotal: 0 });
+    clearInterval(refreshTimer);
+    if (tab !== 'chat') {
+      const refresh = () => { tabLines = session.inspect(tab); schedule(); };
+      refresh();
+      refreshTimer = setInterval(refresh, 1000);
+    }
+    schedule();
+  }
+
+  // Views and model settings share the keyboard picker.
   let panel = null;
   const panelRows = () => selectorRows(panel);
   const panelView = () => selectorView(panel);
   async function openModels() {
-    panel = { level: 'roles', choices: null, selected: 0, filter: '' };
+    const modelPanel = { level: 'roles', choices: null, selected: 0, filter: '' };
+    panel = modelPanel;
     hint = null;
     schedule();
-    try { panel.choices = await session.modelChoices(); }
-    catch (err) { panel = null; transcript.add(styled(`scranton: ${String(err?.message ?? err).split('\n')[0]}`, 'error')); }
+    try { modelPanel.choices = await session.modelChoices(); }
+    catch (err) { if (panel === modelPanel) panel = null; transcript.add(styled(`scranton: ${String(err?.message ?? err).split('\n')[0]}`, 'error')); }
     schedule();
   }
   function applyChoice(choice) {
@@ -118,10 +144,11 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
   }
   function panelKey(str, key) {
     const name = key.name;
-    if (key.ctrl && name === 'c') { panel = null; hint = null; return; }
-    if (!panel.choices) return;
-    const rows = panelRows(), page = Math.max(1, height() - 8);
+    if (key.ctrl && (name === 'c' || (name === 'p' && panel.level === 'views'))) { panel = null; hint = null; return; }
     if (name === 'escape' || name === 'left') { panelBack(); return; }
+    if (!panel.choices && panel.level !== 'views') return;
+    const rows = panelRows(), page = Math.max(1, height() - 8);
+    const searchable = panel.level === 'models' || panel.level === 'views';
     hint = null;
     if (name === 'up') panel.selected = Math.max(0, panel.selected - 1);
     else if (name === 'down') panel.selected = Math.min(Math.max(0, rows.length - 1), panel.selected + 1);
@@ -130,6 +157,7 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
     else if (name === 'return' || name === 'enter') {
       const row = rows[panel.selected];
       if (!row) return;
+      if (panel.level === 'views') { panel = null; openTab(row.value); return; }
       if (panel.level === 'roles') {
         if (row.pinned) { hint = `${row.label}: the model is ${row.note}; change it there.`; return; }
         const role = panel.choices.roles.find((r) => r.id === row.value);
@@ -141,8 +169,8 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
         Object.assign(panel, { level: 'thinking', model: row.value, modelLabel: row.label, modelIndex: panel.selected });
         panel.selected = Math.max(0, thinkingRows().findIndex((t) => t.value === (panel.role?.thinking ?? null)));
       } else applyChoice({ model: panel.model, thinking: row.value });
-    } else if (panel.level === 'models' && name === 'backspace') { panel.filter = panel.filter.slice(0, -1); panel.selected = 0; }
-    else if (panel.level === 'models' && str && !key.ctrl && !key.meta && !/^[\x00-\x1f\x7f]$/.test(str)) { panel.filter += str; panel.selected = 0; }
+    } else if (searchable && name === 'backspace') { panel.filter = panel.filter.slice(0, -1); panel.selected = 0; }
+    else if (searchable && str && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(str)) { panel.filter += str; panel.selected = 0; }
   }
 
   function draw() {
@@ -150,10 +178,12 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
     if (closed || suspended) return;
     const w = width(), h = height();
     // While scrolled up, new output must not move the view.
-    const total = wrapLines(transcript.lines(), w).length;
+    const state = frameState();
+    const total = wrapLines(state.lines, w).length;
     if (scroll > 0 && total > lastTotal) scroll += total - lastTotal;
     lastTotal = total;
-    const frame = renderFrame(frameState(), { width: w, height: h, color, ascii });
+    state.scroll = scroll;
+    const frame = renderFrame(state, { width: w, height: h, color, ascii });
     if (!panel) scroll = frame.scroll;
     let out = '';
     frame.forEach((line, i) => {
@@ -171,8 +201,8 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
   const ui = {
     notice(text, kind = 'dim') { transcript.add(styled(text, kind === 'plain' ? null : kind)); schedule(); },
     clear() { transcript.clear(); scroll = 0; schedule(); },
-    openModels,
-    async run(argv, label) {
+    openModels, openTab,
+    async run(argv, label, { onGoalChat } = {}) {
       transcript.finish();
       const input = new PassThrough();
       input.isTTY = true;
@@ -181,7 +211,7 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
       spin = setInterval(() => { if (running) { running.frame++; schedule(); } }, SPIN_MS);
       schedule();
       try {
-        const code = await runCommand(argv, streams);
+        const code = await runCommand(argv, { ...streams, onGoalChat });
         transcript.finish();
         if (code === 130) transcript.add(styled('Stopped.', 'dim'));
         return code;
@@ -231,6 +261,7 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
 
   async function submit() {
     if (running) {
+      if (tab !== 'chat') { openTab('chat'); return; }
       const text = editor.take();
       transcript.answer(text, styled(text, 'bold'));
       running.stdin.write(`${text}\n`);
@@ -241,9 +272,12 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
     if (busy) return;
     const text = editor.text;
     if (!text.trim()) { editor.clear(); schedule(); return; }
+    openTab('chat');
     editor.take();
     transcript.add('');
-    transcript.add(text.split('\n').map((line, i) => styled(`${i ? '  ' : '> '}${line}`, 'bold')).join('\n'));
+    transcript.add(styled('You', 'bold'));
+    transcript.add(text);
+    transcript.add('');
     scroll = 0;
     busy = true;
     schedule();
@@ -275,16 +309,50 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
   function onKey(str, key = {}) {
     if (closed) return;
     if (waitingEnter) { if (key.name === 'return' || key.name === 'enter') waitingEnter(); return; }
-    if (panel && !running) { if (key.name !== 'paste-start' && key.name !== 'paste-end') panelKey(str, key); schedule(); return; }
     const name = key.name;
-    if (name === 'paste-start') { pasting = true; return; }
+    if (name === 'paste-start') { pasting = true; selectedCommand = 0; completionsHidden = false; schedule(); return; }
     if (name === 'paste-end') { pasting = false; schedule(); return; }
+    if (panel) {
+      if (pasting || burst) {
+        if (['views', 'models'].includes(panel.level) && str && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(str)) {
+          panel.filter += str;
+          panel.selected = 0;
+        }
+      } else panelKey(str, key);
+      schedule();
+      return;
+    }
     if (pasting || (burst && (name === 'return' || name === 'enter'))) {
       if (name === 'return' || name === 'enter') editor.newline();
       else if (str && !key.ctrl && !key.meta) editor.insert(str === '\t' ? '    ' : str);
       schedule();
       return;
     }
+    if (key.ctrl && name === 'p') {
+      panel = { level: 'views', filter: '', selected: SESSION_TABS.indexOf(tab) };
+      hint = null;
+      schedule();
+      return;
+    }
+    if (!key.ctrl && !key.meta && /^f[1-4]$/.test(name)) {
+      openTab(SESSION_TABS[Number(name.slice(1)) - 1]);
+      return;
+    }
+    const matches = commandMatches();
+    if (matches.length && (name === 'escape' || !key.ctrl && !key.meta && ['up', 'down', 'tab'].includes(name))) {
+      if (name === 'escape') completionsHidden = true;
+      else if (name === 'tab') {
+        editor.complete(() => [matches[selectedCommand]]);
+        selectedCommand = 0;
+      } else {
+        const step = name === 'up' ? -1 : 1;
+        selectedCommand = (selectedCommand + step + matches.length) % matches.length;
+      }
+      schedule();
+      return;
+    }
+    selectedCommand = 0;
+    completionsHidden = false;
     if (key.ctrl && name === 'c') { interrupt(); return; }
     // Ctrl+\ (FS): leave even though the running command has not stopped. Idle it does nothing.
     if (key.sequence === '\x1c') { if (running) quit(); return; }
@@ -309,12 +377,7 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
     else if (name === 'down') editor.down();
     else if (name === 'pageup') scroll += page;
     else if (name === 'pagedown') scroll = Math.max(0, scroll - page);
-    else if (name === 'tab') {
-      if (!running) {
-        const matches = editor.complete((line) => session.completions(line));
-        if (matches.length > 1) hint = matches.join('  ');
-      }
-    } else if (key.ctrl && name === 'l') shown = null;
+    else if (key.ctrl && name === 'l') shown = null;
     else if (str && !key.ctrl && !key.meta && !/^[\x00-\x1f\x7f]$/.test(str)) editor.insert(str);
     schedule();
   }
@@ -347,7 +410,7 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
   function restore() {
     if (closed) return;
     closed = true;
-    clearTimeout(timer); clearInterval(spin);
+    clearTimeout(timer); clearInterval(spin); clearInterval(refreshTimer);
     stdin.off('data', onData);
     stdin.off('keypress', onKey);
     stdin.off('end', onEnd);
@@ -385,6 +448,8 @@ export async function runSession({ values = {}, stdout = process.stdout, stderr 
     restore();
     const resumeLine = aborted ? null : session.resumeLine();
     if (resumeLine) stdout.write(`Resume this chat: ${resumeLine}\n`);
+    const goalLine = aborted ? null : session.goalStatusLine();
+    if (goalLine) stdout.write(`Inspect project goal: ${goalLine}\n`);
     return code;
   } finally {
     restore();

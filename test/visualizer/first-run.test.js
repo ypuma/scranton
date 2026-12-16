@@ -293,7 +293,7 @@ test('the empty states of a fresh installation lead to Accounts while nobody is 
   state.missing = false;
   thread.render();
   assert.equal($('thread-empty-accounts').hidden, true, 'a signed-in installation is not told');
-  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /<span id="thread-empty-accounts"> No account is signed in and no API key was found, so the agents have no model to use unless an API key is set in the environment\.\{' '\}\s*<Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts"/);
+  assert.match(readFileSync(new URL('../../visualizer/src/thread/chat-head.jsx', import.meta.url), 'utf8'), /<Text type="supporting" id="thread-empty-accounts">Agents need a signed-in account unless an API key is set in the environment\.\{' '\}\s*<Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts"/);
 });
 
 test('the empty states ask for an account only when the Accounts panel can open and its list is known to be empty', () => {
@@ -308,8 +308,8 @@ test('the empty states ask for an account only when the Accounts panel can open 
 
 test('newcomer words: roles before names, where the default folder is, and the Options line in plain words', () => {
   const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
-  assert.ok(view.includes('label="Team"\n                      description="the Planner splits the request into milestones, the Developer builds each one, and the Code Reviewer, the Security Auditor and the QA Tester check every turn"'));
-  assert.ok(read('js/pipeline-form-store.js').includes('fixed steps: a planner writes a plan you approve, implementers build it, the project checks and a reviewer verify it, and you approve the changes before they reach the folder'));
+  assert.ok(view.includes('label="Team"\n                      description="Coordinate agents across milestones, reviews and tests."'));
+  assert.ok(read('js/pipeline-form-store.js').includes('Review the plan, run project checks and approve delivery.'));
   // the New project dialog says it through folderHint (undo.test.js covers it with and without projectsRoot)
   assert.ok(read('js/nav.js').includes('folderHint(doc?.projectsRoot)'));
 });

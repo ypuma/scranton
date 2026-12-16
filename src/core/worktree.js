@@ -134,6 +134,29 @@ function readEntry(root, relative) {
   return { data: fs.readFileSync(file), mode: st.mode & 0o111 ? '100755' : '100644', permissions: st.mode & 0o777 };
 }
 
+function writeEntry(root, name, entry, createdDirs, previous) {
+  const file = safePath(root, name);
+  if (!entry) { fs.unlinkSync(file); return; }
+  const missing = [];
+  for (let dir = path.dirname(file); dir !== root && !fs.existsSync(dir); dir = path.dirname(dir)) missing.unshift(dir);
+  for (const dir of missing) { fs.mkdirSync(dir); createdDirs.push(dir); }
+  safePath(root, name);
+  const temp = path.join(path.dirname(file), `.scranton-${randomUUID()}.tmp`);
+  const executable = entry.mode === '100755';
+  const preserve = previous?.mode === entry.mode && process.platform !== 'win32';
+  const mode = previous ? (previous.permissions & 0o666) | (executable ? 0o111 : 0)
+    : entry.permissions ?? (executable ? 0o755 : 0o644);
+  try {
+    const fd = fs.openSync(temp, 'wx', preserve ? 0o600 : mode);
+    try {
+      fs.writeFileSync(fd, entry.data);
+      // An edit that leaves Git's executable flag alone must preserve the workspace mode.
+      if (preserve) fs.fchmodSync(fd, previous.permissions);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
 const activeStorage = new Set();
 const metadataPath = (storage) => path.join(storage, 'shadow', '.git', 'worktrees', 'w' + '0'.repeat(32));
 
@@ -262,10 +285,11 @@ export async function readRunDiff({ hiveDir, runId, maxBytes = 1024 * 1024, time
 }
 
 export class WorktreeManager {
-  constructor({ workspace, hiveDir, runId }) {
+  constructor({ workspace, hiveDir, runId, recoverable = false }) {
     this.workspace = path.resolve(workspace);
     this.hiveDir = path.resolve(hiveDir);
     this.runId = id(runId);
+    this.recoverable = recoverable;
     if (inside(this.hiveDir, this.workspace)) throw new Error('Hive must not contain the workspace');
     this.worktrees = new Map();
     this.snapshots = new Map();
@@ -300,6 +324,7 @@ export class WorktreeManager {
     let root = resolveIsolationRoot({ hiveDir: this.hiveDir });
     if (!path.isAbsolute(root) || /[,\x00-\x1f\x7f]/.test(root)) throw new Error('SCRANTON_ISOLATION_ROOT must be an absolute path without commas or control characters');
     root = canonicalRoot(root);
+    this.isolationRoot = root;
     const hiveLocal = !process.env.SCRANTON_ISOLATION_ROOT && process.platform !== 'win32' && root === path.join(this.hiveDir, 'isolation');
     if (!hiveLocal && (inside(this.workspace, root) || inside(root, this.workspace))) throw new Error('Isolation root must not overlap the workspace (integration target)');
     const token = randomUUID().replaceAll('-', '');
@@ -430,8 +455,8 @@ export class WorktreeManager {
     this.assertReady();
     const key = `${id(agent)}-${id(milestoneId)}`;
     if (this.worktrees.has(key)) {
-      const { dir, ref } = this.worktrees.get(key);
-      return { dir, ref };
+      const { dir, ref, base } = this.worktrees.get(key);
+      return { dir, ref, baseRef: base };
     }
     const base = baseRef ?? this.integratedRef;
     if (!/^[a-f0-9]{40,64}$/.test(base)) throw new Error('Invalid private snapshot ref');
@@ -458,13 +483,16 @@ export class WorktreeManager {
       if (++written % 32 === 0) await setImmediate();
     }
     const record = { dir, ref, base, baseline };
+    if (this.recoverable && agent === 'dwight') {
+      fs.writeFileSync(path.join(this.storage, name + '.recovery.json'), JSON.stringify({ agent, milestoneId, baseRef: base }), { flag: 'wx', mode: 0o600 });
+    }
     this.worktrees.set(key, record);
-    return { dir, ref };
+    return { dir, ref, baseRef: base };
   }
 
-  async readSnapshot(ref) {
+  async readSnapshot(ref, env = {}) {
     const result = new Map();
-    const rows = (await this.git(['ls-tree', '-rz', ref])).toString('utf8').split('\0').filter(Boolean).map((row) => {
+    const rows = (await this.git(['ls-tree', '-rz', ref], undefined, env)).toString('utf8').split('\0').filter(Boolean).map((row) => {
       const tab = row.indexOf('\t');
       const [mode, type, hash] = row.slice(0, tab).split(' ');
       const name = row.slice(tab + 1);
@@ -473,7 +501,7 @@ export class WorktreeManager {
       return { mode, hash, name };
     });
     if (!rows.length) return result;
-    const data = await this.git(['cat-file', '--batch'], rows.map((row) => row.hash).join('\n') + '\n');
+    const data = await this.git(['cat-file', '--batch'], rows.map((row) => row.hash).join('\n') + '\n', env);
     let offset = 0;
     for (const { mode, hash, name } of rows) {
       const end = data.indexOf(10, offset);
@@ -486,6 +514,82 @@ export class WorktreeManager {
     }
     if (offset !== data.length) throw new Error('Unexpected snapshot blob response');
     return result;
+  }
+
+  async recoverDeveloper({ milestoneId, prior }) {
+    this.assertReady();
+    const key = `dwight-${id(milestoneId)}`;
+    const { runId, worktree, baseRef } = prior;
+    id(runId);
+    if (runId === this.runId || !/^[a-f0-9]{40,64}$/.test(baseRef) || typeof worktree !== 'string' || !path.isAbsolute(worktree)) throw new Error('Invalid prior Developer checkout');
+    const name = path.basename(worktree);
+    const storage = path.dirname(worktree);
+    const token = path.basename(storage);
+    if (!/^w[a-f0-9]{32}$/.test(name) || !/^[a-f0-9]{32}$/.test(token) || path.dirname(storage) !== this.isolationRoot || activeStorage.has(storage)) throw new Error('Prior Developer checkout is outside retained isolation storage');
+    const readRecord = (root, file) => JSON.parse(readEntry(root, file)?.data.toString('utf8') ?? 'null');
+    const pointer = readRecord(this.hiveDir, `isolation/${token}.json`);
+    const owner = readRecord(storage, '.scranton-isolation.json');
+    for (const record of [pointer, owner]) {
+      if (record?.v !== 1 || record.runId !== runId || record.storage !== storage || record.hiveDir !== this.hiveDir || record.workspace !== this.workspace) throw new Error('Prior Developer checkout does not belong to this workspace and Hive');
+    }
+    const manifest = readRecord(storage, name + '.recovery.json');
+    if (manifest?.agent !== 'dwight' || manifest.milestoneId !== milestoneId || manifest.baseRef !== baseRef) throw new Error('Prior Developer checkout base or milestone could not be verified');
+    const source = safePath(storage, name);
+    if (readEntry(source, '.scranton-sandbox-owned')?.data.toString('utf8') !== 'scranton-sandbox-v1\n') throw new Error('Prior Developer checkout ownership could not be verified');
+    const objects = safePath(storage, 'shadow/.git/objects');
+    if (!fs.statSync(objects).isDirectory()) throw new Error('Prior Developer object directory is invalid');
+    for (const file of ['info/alternates', 'info/http-alternates']) {
+      if (readEntry(objects, file)) throw new Error('Prior Developer snapshot has external object storage');
+    }
+    // Read retained objects through this run's Git config, without interpreting the old checkout's Git files.
+    const oldBase = await this.readSnapshot(baseRef, {
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(objects),
+      GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_NO_LAZY_FETCH: '1',
+    });
+    const oldFiles = await this.collect(source, oldBase);
+    await this.createWorktree({ agent: 'dwight', milestoneId });
+    const { dir, baseline } = this.worktrees.get(key);
+    const conflicts = [];
+    const changes = new Map();
+    for (const name of [...new Set([...oldBase.keys(), ...oldFiles.keys()])].sort()) {
+      const before = oldBase.get(name);
+      const after = oldFiles.get(name);
+      if (same(before, after)) continue;
+      try {
+        const file = safePath(dir, name);
+        for (let parent = path.dirname(file); parent !== dir; parent = path.dirname(parent)) {
+          if (fs.existsSync(parent) && !fs.lstatSync(parent).isDirectory()) throw new Error('Recovery path ancestor is a file');
+        }
+        const current = readEntry(dir, name);
+        const fresh = baseline.get(name);
+        if (same(current, after)) continue;
+        if (!same(fresh, before) || !same(current, fresh)) conflicts.push(name);
+        else changes.set(name, { before: current, after });
+      } catch {
+        conflicts.push(name);
+      }
+    }
+    // Pause on an ambiguous checkout before applying any portion of the old edits.
+    if (conflicts.length) return { files: [], conflicts };
+    const files = [];
+    const createdDirs = [];
+    try {
+      for (const [name, { after }] of changes) {
+        writeEntry(dir, name, after, createdDirs);
+        files.push(name);
+      }
+    } catch (error) {
+      const failures = [];
+      for (const name of files.reverse()) {
+        try { writeEntry(dir, name, changes.get(name).before, createdDirs); }
+        catch (failure) { failures.push(failure); }
+      }
+      for (const dir of createdDirs.reverse()) { try { fs.rmdirSync(dir); } catch {} }
+      if (failures.length) throw new AggregateError([error, ...failures], 'Developer recovery failed and rollback was incomplete');
+      throw error;
+    }
+    return { files, conflicts };
   }
 
   async snapshotWorktree({ agent, milestoneId }) {
@@ -578,23 +682,11 @@ export class WorktreeManager {
     const applied = [];
     const createdDirs = [];
     let refUpdated = false;
-    const write = (name, entry) => {
-      const file = safePath(root, name);
-      if (!entry) { fs.unlinkSync(file); return; }
-      const missing = [];
-      for (let dir = path.dirname(file); dir !== root && !fs.existsSync(dir); dir = path.dirname(dir)) missing.unshift(dir);
-      for (const dir of missing) { fs.mkdirSync(dir); createdDirs.push(dir); }
-      safePath(root, name);
-      const temp = path.join(path.dirname(file), `.scranton-${randomUUID()}.tmp`);
-      try { fs.writeFileSync(temp, entry.data, { flag: 'wx', mode: entry.permissions ?? (entry.mode === '100755' ? 0o755 : 0o644) }); fs.renameSync(temp, file); }
-      finally { fs.rmSync(temp, { force: true }); }
-    };
+    const write = (name, entry) => writeEntry(root, name, entry, createdDirs, before.get(name));
     try {
       for (const name of changes) {
         if (!same(readEntry(root, name), before.get(name))) throw new Error(`Concurrent integration conflict: ${name}`);
-        const entry = snapshot.entries.get(name);
-        const previous = before.get(name);
-        write(name, entry && previous ? { ...entry, permissions: (previous.permissions & 0o666) | (entry.mode === '100755' ? 0o111 : 0) } : entry);
+        write(name, snapshot.entries.get(name));
         applied.push(name);
       }
       await this.git(['update-ref', 'refs/heads/integrated', ref]);

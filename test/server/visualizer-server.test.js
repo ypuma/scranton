@@ -1,15 +1,17 @@
+import './runtime-env.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { startVisualizerServer } from '../../src/server/visualizer-server.js';
 
 const SECRET = 'TOP-SECRET-OUTSIDE-PUBLIC';
 
 function setup({ withPublic = true } = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'scranton-server-'));
+  const root = path.resolve('.scratch/visualizer-server');
+  fs.mkdirSync(root, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(root, 'server-'));
   const hiveDir = path.join(tmp, 'hive');
   const publicDir = path.join(tmp, 'public');
   fs.mkdirSync(hiveDir);
@@ -257,6 +259,31 @@ test('SSE: a line appended later arrives live; each connection replays everythin
     await c2.waitFor((x) => x.events().length === 2);
     c.destroy();
     c2.destroy();
+  });
+});
+
+test('SSE: separate heartbeats flush a decision and a final event without closing the stream', async () => {
+  await withServer({}, async ({ srv, events }) => {
+    const c = sse(srv);
+    try {
+      await c.ready;
+      // Busy clients can still be rendering the previous batch at the first heartbeat.
+      async function burst(first, last) {
+        fs.appendFileSync(events, `${first}\n${last}\n`);
+        await c.waitFor((x) => x.events().at(-1)?.data === last);
+        assert.ok(c.frames.at(-1).endsWith(`data: ${last}`));
+        await c.waitFor((x) => x.frames.at(-1) === ': ping' && x.frames.at(-2) === ': ping', 4000);
+      }
+      await burst(ev(1, 'run_started'), ev(2, 'hitl_request', { milestoneId: null, reason: 'Blocked', options: ['retry', 'abort'] }));
+      await burst(ev(3, 'hitl_response', { milestoneId: null, decision: 'retry' }), ev(4, 'run_finished', { status: 'failed', summary: 'Tests failed' }));
+      fs.writeFileSync(events, `${ev(1, 'run_started', { runId: 'r2' })}\n`);
+      await c.waitFor((x) => x.events().length === 5);
+      assert.deepEqual(c.events().map(({ obj }) => [obj.runId, obj.type]), [
+        ['r1', 'run_started'], ['r1', 'hitl_request'], ['r1', 'hitl_response'], ['r1', 'run_finished'], ['r2', 'run_started'],
+      ]);
+    } finally {
+      c.destroy();
+    }
   });
 });
 

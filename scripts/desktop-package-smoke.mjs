@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { artifactPlan, readDesktopVersion } from './desktop-artifact-receipt.mjs';
+import { nodeTestResults } from '../src/core/agent/suite-results.js';
 
 export function readyUrl(line, pid) {
   const value = JSON.parse(line);
@@ -169,7 +171,57 @@ async function probeDashboard(url) {
   assert.match(await response.text(), /<title>Scranton\b/i, 'Expected the packaged Scranton dashboard');
 }
 
-async function runSidecar(app, node, helper, work, env, dirs) {
+export async function probeProject(url, node, env, previous) {
+  const workspace = path.join(env.HOME, 'desktop-project');
+  const api = async (endpoint, body) => {
+    const response = await fetch(new URL(endpoint, url), {
+      method: body ? 'POST' : 'GET', headers: { 'X-Scranton-Client': '1', 'Content-Type': 'application/json' },
+      body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(5000)
+    });
+    assert.ok(response.ok, `${endpoint} returned HTTP ${response.status}`);
+    return response.json();
+  };
+  const registry = await api('/api/projects');
+  assert.equal(registry.mode, 'registry');
+  assert.equal(registry.projectsRoot, path.join(env.HOME, 'Documents', 'Scranton', 'projects'), 'Expected an isolated home');
+  let project, chat;
+  if (previous) {
+    project = registry.projects.find(p => p.id === previous.project);
+    assert.equal(project?.workspace, workspace, 'Project registration lost on restart');
+    chat = project.chats.find(c => c.id === previous.chat);
+    assert.ok(chat, 'Chat lost on restart');
+  } else {
+    assert.equal(registry.projects.length, 0, 'Expected a fresh profile');
+    fs.mkdirSync(workspace);
+    ({ project } = await api('/api/projects', { name: 'Desktop check', workspace }));
+    ({ chat } = await api(`/api/projects/${project.id}/chats`, { title: 'Verify package' }));
+  }
+  const scope = `/api/projects/${project.id}/chats/${chat.id}`;
+  if (!previous) {
+    await api(scope + '/runs', { demo: { scenario: 'happy', delayMs: 0 } });
+    const deadline = Date.now() + 90_000;
+    while ((await api(scope + '/control')).run) {
+      assert.ok(Date.now() < deadline, 'Scripted project timed out');
+      await delay(250);
+    }
+  }
+  const { runs } = await api(scope + '/runs');
+  const state = await api(scope + '/state');
+  assert.equal(runs.length, 1);
+  assert.ok(state.runId && state.runId === runs[0].runId);
+  assert.equal(runs[0].status, 'success', runs[0].summary);
+  assert.deepEqual(state.milestones.map(m => m.status), ['passed', 'passed', 'passed']);
+  const files = ['README.md', 'cli.js', 'todo.js', 'test/todo.test.js'];
+  const hashes = files.map(file => createHash('sha256').update(fs.readFileSync(confinedFile(workspace, path.join(workspace, file)))).digest('hex'));
+  const receipt = { project: project.id, chat: chat.id, run: state.runId, hashes };
+  if (previous) assert.deepEqual(receipt, previous, 'Run history or project files changed on restart');
+  // The demo simulates shell results. Execute its delivered tests with the package's own Node.
+  const output = run(node, ['--test', 'test/todo.test.js'], { cwd: workspace, env, timeout: 30000 });
+  assert.equal(nodeTestResults(output)?.tests.passed, 2, output);
+  return receipt;
+}
+
+async function runSidecar({ app, node, helper }, { env, dirs }, previous) {
   const envFile = path.join(dirs.data, '.env');
   const proc = launch(node, [`--env-file-if-exists=${envFile}`, path.join(app, 'bin/scranton.js'),
     'app-server', '--data', dirs.data, '--legacy-workspace', path.join(dirs.home, 'legacy-workspace')], {
@@ -193,7 +245,9 @@ async function runSidecar(app, node, helper, work, env, dirs) {
       });
     });
     await probeDashboard(url);
+    const receipt = await probeProject(url, node, env, previous);
     ready = true;
+    return receipt;
   } catch (error) {
     throw Error(`${error.message}\n${proc.stderr()}`, { cause: error });
   } finally {
@@ -220,11 +274,30 @@ function smokePipeline({ app, root }, host, work, env) {
   ].join('; '), path.join(runtime, 'site-packages')], opts);
 }
 
-function sidecarPid(guiPid) {
-  for (const line of run('ps', ['-axo', 'pid=,ppid=,comm='], { timeout: 3000 }).split('\n')) {
+function linuxExecutable(pid) {
+  try { return fs.readlinkSync(`/proc/${pid}/exe`); }
+  catch { return ''; } // A WebKit child may already have exited.
+}
+
+export function sidecarPid(guiPid, listing = run('ps', ['-axo', 'pid=,ppid=,comm='], { timeout: 3000 }),
+  executable = process.platform === 'linux' ? linuxExecutable : null) {
+  // Node can set its Linux comm to MainThread. Match the actual bundled executable.
+  const gui = executable?.(guiPid);
+  if (executable && !gui) return;
+  for (const line of listing.split('\n')) {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
-    if (match && Number(match[2]) === guiPid && path.basename(match[3]) === 'scranton-node') return Number(match[1]);
+    if (!match || Number(match[2]) !== guiPid) continue;
+    const pid = Number(match[1]);
+    if (executable ? executable(pid) === path.join(path.dirname(gui), 'scranton-node') : path.basename(match[3]) === 'scranton-node') return pid;
   }
+}
+
+export function sidecarUrl(pid) {
+  let sockets = '';
+  try { sockets = run('lsof', ['-nP', '-a', '-p', String(pid), '-iTCP@127.0.0.1', '-sTCP:LISTEN', '-Fn'], { timeout: 2000 }); }
+  catch (error) { if (error.status !== 1) throw error; }
+  const listener = sockets.match(/^n(127\.0\.0\.1:\d+)$/m);
+  if (listener) return `http://${listener[1]}/`;
 }
 
 async function smokeGui(exe, work, env) {
@@ -237,11 +310,8 @@ async function smokeGui(exe, work, env) {
       pid = sidecarPid(proc.child.pid) ?? pid;
       if (pid) {
         // Tauri consumes the ready line itself. Observe the child it launched, not an arbitrary listener.
-        let sockets = '';
-        try { sockets = run('lsof', ['-nP', '-a', '-p', String(pid), '-iTCP@127.0.0.1', '-sTCP:LISTEN', '-Fn'], { timeout: 2000 }); }
-        catch (error) { if (error.status !== 1) throw error; }
-        const listener = sockets.match(/^n(127\.0\.0\.1:\d+)$/m);
-        if (listener) { await probeDashboard(`http://${listener[1]}/`); return; }
+        const url = sidecarUrl(pid);
+        if (url) { await probeDashboard(url); return; }
       }
       await delay(250);
     }
@@ -262,7 +332,55 @@ async function smokeGui(exe, work, env) {
   }
 }
 
+function packagedRuntime({ root, bin, app }, host) {
+  const executable = file => {
+    const exe = confinedFile(root, path.join(bin, file), fs.constants.X_OK);
+    requireArchitecture(inspect(exe), host, exe);
+    return exe;
+  };
+  confinedFile(root, path.join(app, 'bin/scranton.js'));
+  const pkg = JSON.parse(fs.readFileSync(confinedFile(root, path.join(app, 'package.json')), 'utf8'));
+  assert.equal(pkg.name, 'project-scranton');
+  return { app, version: pkg.version, exe: executable('scranton-desktop'),
+    node: executable('scranton-node'), helper: executable('scranton-sandbox-helper') };
+}
+
+export function checkUpgrade(from, to) {
+  const parts = [from, to].map(version => {
+    assert.match(version, /^\d+\.\d+\.\d+$/);
+    return version.split('.').map(Number);
+  });
+  const changed = parts[0].findIndex((n, i) => parts[1][i] !== n);
+  assert.ok(changed >= 0 && parts[1][changed] > parts[0][changed], 'Expected a newer second package');
+}
+
+async function checkPackages(before, after) {
+  const mac = process.platform === 'darwin';
+  assert.ok(mac || process.platform === 'linux', 'Only macOS and Linux packages are supported');
+  const [first, second] = [before, after].map(dir => {
+    const root = fs.realpathSync(dir);
+    if (mac) run('codesign', ['--verify', '--deep', '--strict', root]);
+    return packagedRuntime({ root, bin: path.join(root, mac ? 'Contents/MacOS' : 'usr/bin'),
+      app: path.join(root, mac ? 'Contents/Resources/app' : 'usr/lib/Scranton/app') },
+    { format: mac ? 'mach-o' : 'elf', arch: process.arch });
+  });
+  checkUpgrade(first.version, second.version);
+  const base = path.resolve(import.meta.dirname, '../.scratch/desktop-upgrade');
+  fs.mkdirSync(base, { recursive: true });
+  const work = fs.mkdtempSync(path.join(base, 'check-'));
+  try {
+    const profile = isolatedEnv(work, false);
+    const receipt = await runSidecar(first, profile);
+    await runSidecar(second, profile, receipt);
+    console.log(`Packaged server ${first.version} to ${second.version} preserved the project, chat, run and four files. Both test runs passed.`);
+  } finally { fs.rmSync(work, { recursive: true, force: true }); }
+}
+
 async function main([target, dir, mode, ...extra]) {
+  if (target === '--upgrade') {
+    if (!dir || !mode || extra.length) throw Error('Usage: node scripts/desktop-package-smoke.mjs --upgrade <old-package-root> <new-package-root>');
+    return checkPackages(dir, mode);
+  }
   if (!target || !dir || (mode !== undefined && mode !== '--gui') || extra.length) throw Error('Usage: node scripts/desktop-package-smoke.mjs <target> <artifact-directory> [--gui]');
   const version = await readDesktopVersion();
   const { platform, files } = artifactPlan(target, version);
@@ -285,24 +403,18 @@ async function main([target, dir, mode, ...extra]) {
         continue;
       }
       const layout = unpack(bundle, artifact, extracted, host);
-      const { root, bin, app } = layout;
-      const executable = file => {
-        const exe = confinedFile(root, path.join(bin, file), fs.constants.X_OK);
-        requireArchitecture(inspect(exe), host, exe);
-        return exe;
-      };
-      const exe = executable('scranton-desktop');
-      const { dirs, env } = isolatedEnv(work, gui);
-      if (gui) await smokeGui(exe, work, env);
+      const runtime = packagedRuntime(layout, host);
+      assert.equal(runtime.version, version);
+      const profile = isolatedEnv(work, gui);
+      if (gui) await smokeGui(runtime.exe, work, profile.env);
       else {
-        const count = scanNative(root, host);
+        const count = scanNative(layout.root, host);
         console.log(`${name}: checked ${count} native files for ${host.format}/${host.arch}`);
-        const node = executable('scranton-node'), helper = executable('scranton-sandbox-helper');
-        confinedFile(root, path.join(app, 'bin/scranton.js'));
-        smokePipeline(layout, host, work, env);
-        await runSidecar(app, node, helper, work, env, dirs);
+        smokePipeline(layout, host, work, profile.env);
+        const receipt = await runSidecar(runtime, profile);
+        await runSidecar(runtime, profile, receipt);
       }
-      console.log(`${name}: ${gui ? 'GUI-launched server HTTP 200' : 'Pipeline version/graph/native extensions and packaged dashboard ready (HTTP 200)'}`);
+      console.log(`${name}: ${gui ? 'GUI-launched server HTTP 200' : 'Pipeline, dashboard HTTP 200, project run, restart and delivered tests passed'}`);
     } finally { fs.rmSync(work, { recursive: true, force: true }); }
   }
 }

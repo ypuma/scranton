@@ -1,0 +1,33 @@
+import '../core/isolation-test-root.js';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { tempDir } from '../core/helpers.js';
+import { createProjectRegistry } from '../../src/core/projects.js';
+import { startVisualizerServer } from '../../src/server/visualizer-server.js';
+
+test('Git HTTP actions require local control and resolve only the registered project', async (t) => {
+  const root = tempDir(t, 'http-', '.scratch/project-git'), workspace = path.join(root, 'work'), dataDir = path.join(root, 'data');
+  await fs.mkdir(workspace);
+  const registry = createProjectRegistry({ dataDir }), project = registry.addProject({ name: 'Repo', workspace });
+  const control = { auth: { listAccounts: () => [], close() {} }, modelWindows: { warm() {} } };
+  const server = await startVisualizerServer({ dataDir, publicDir: root, port: 0, control });
+  t.after(() => server.close());
+  const route = (id = project.id) => server.url + '/api/projects/' + id + '/git';
+  const headers = { 'x-scranton-client': '1', 'content-type': 'application/json' };
+  const post = (body, extra = {}, id) => fetch(route(id), { method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  assert.equal((await post({ action: 'init' }, { origin: 'https://example.invalid' })).status, 403);
+  assert.equal((await post({ action: 'init' }, { 'x-scranton-client': '0' })).status, 403);
+  assert.equal((await post({ action: 'init', workspace: root })).status, 400);
+  assert.equal((await post({ action: 'init' }, {}, 'tasks')).status, 400);
+  assert.deepEqual(await (await post({ action: 'status' })).json(), { repository: false });
+  assert.equal((await post({ action: 'init' })).status, 200);
+  await fs.writeFile(path.join(workspace, 'note'), 'staged through the API');
+  assert.equal((await post({ action: 'stage', args: ['note'] })).status, 200);
+  const status = await (await post({ action: 'status' })).json();
+  assert.deepEqual(status.files, [{ index: 'A', worktree: ' ', path: 'note' }]);
+  assert.equal((await post({ action: 'reset', args: ['--hard'] })).status, 400);
+  assert.equal((await post({ action: 'stage', args: ['../elsewhere'] })).status, 400);
+  assert.deepEqual(registry.listChats(project.id), []);
+});

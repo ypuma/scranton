@@ -1,10 +1,19 @@
-// The model selector's view: what the panel shows for its state, built from the core's rows.
+// Searchable views and model settings for the session picker.
 import { roleRows, modelRows, thinkingRows } from '../core/session.js';
+import { SESSION_TABS } from '../core/session-inspect.js';
+
+const VIEW_DETAILS = { chat: 'Messages and replies', thinking: 'Reasoning and plans', activity: 'Tools and progress', usage: 'Tokens and cost' };
+export const viewLabel = (view) => view[0].toUpperCase() + view.slice(1);
 
 export const SELECTOR_KEYS = 'Up/Down move · Enter selects · Esc or Left goes back · Ctrl+C closes';
 
-/** Rows of the current level. panel: { level: 'roles'|'models'|'thinking', choices, filter } */
+/** Rows shown for the current picker and filter. */
 export function selectorRows(panel) {
+  if (panel?.level === 'views') {
+    const query = panel.filter.toLowerCase().trim();
+    return SESSION_TABS.filter((view) => (view + ' ' + VIEW_DETAILS[view]).toLowerCase().includes(query))
+      .map((view) => ({ value: view, cells: [viewLabel(view), VIEW_DETAILS[view]] }));
+  }
   if (!panel?.choices) return [];
   if (panel.level === 'roles') return roleRows(panel.choices);
   if (panel.level === 'models') return modelRows(panel.choices, panel.filter);
@@ -13,6 +22,11 @@ export function selectorRows(panel) {
 
 /** The panel for renderFrame: title, optional filter line, rows of cells, notes and the key hint. */
 export function selectorView(panel) {
+  if (panel.level === 'views') {
+    const rows = selectorRows(panel);
+    return { title: 'Switch view', filter: panel.filter, rows, selected: panel.selected,
+      notes: rows.length ? [] : ['No matching views.'], keys: 'Up/Down move · Enter opens · Esc closes' };
+  }
   if (!panel.choices) return { title: 'Models', rows: [], selected: 0, loading: true, keys: SELECTOR_KEYS };
   const rows = selectorRows(panel);
   if (panel.level === 'roles') {

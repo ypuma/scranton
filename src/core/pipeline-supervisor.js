@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { createCredentials, PROVIDER_ENV_NAMES } from './credentials/index.js';
 import { models as llmModels } from './llm/index.js';
 import { createModelWindows } from './model-windows.js';
+import { acquireRunLease, readRunLease, releaseRunLease, startRunHeartbeat } from './run-lease.js';
 import { validateId } from './projects.js';
 import { writeFileAtomicSync, withFsRetry } from './util.js';
 import { killTree } from './process-tree.js';
@@ -102,19 +103,7 @@ function runLearner(spec, args, childEnv, signal) {
   });
 }
 
-export function createPipelineSupervisor({ dataDir, env = process.env, auth, checkCapacity = () => {}, onStarting = () => {}, dreaming, context, agentsMd, cwd = PACKAGE_ROOT, flags = {}, modelWindows = createModelWindows() } = {}) {
-  const children = new Map(), starting = new Set(), diagnostics = new Map(), secrets = new Set(), normalizing = new Map();
-  let closing = false, sandboxProbe = null, buildEntry = null, buildStarting = false;
-  const sandboxFlights = new Map(), probeStop = new AbortController();
-  const learners = new Map(), learnStop = new AbortController(), exits = new Set(), skillCalls = new Set();
-  let nativeProbe = null, nativeFlight = null;
-  const build = { state: 'idle', startedAt: null, finishedAt: null, tail: '' };
-  const workspaceRoot = path.resolve(env.SCRANTON_PIPELINE_WORKSPACE_ROOT || (process.platform === 'win32' && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Scranton', 'pipeline') : path.join(dataDir, 'pipeline-workspaces')));
-  const scrub = (value) => {
-    let text = typeof value === 'string' ? value : JSON.stringify(value);
-    for (const key of secrets) text = text.split(key).join('[REDACTED]');
-    return typeof value === 'string' ? text : JSON.parse(text);
-  };
+function pipelineStorage(dataDir) {
   function root(chat) {
     const target = path.join(dataDir, 'projects', validateId(chat.projectId), 'chats', validateId(chat.id), 'pipeline');
     if (fs.existsSync(dataDir)) safe(dataDir, path.relative(dataDir, target), false);
@@ -149,6 +138,27 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
       return s ? [{ ...s, run_id: id }] : error ? [{ run_id: id, status: 'failed', phase: 'done', task: meta?.task ?? '', created_at: meta?.createdAt ?? '', updated_at: meta?.createdAt ?? '' }] : [];
     }).sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
+  return { root, safe, dir, statuses };
+}
+
+export function pipelinePending(dataDir, chat) {
+  return pipelineStorage(dataDir).statuses(chat).some((run) => !terminal.has(run.status));
+}
+
+export function createPipelineSupervisor({ dataDir, registry, env = process.env, auth, checkCapacity = () => {}, onStarting = () => {}, dreaming, context, agentsMd, cwd = PACKAGE_ROOT, flags = {}, modelWindows = createModelWindows() } = {}) {
+  const children = new Map(), starting = new Set(), diagnostics = new Map(), secrets = new Set(), normalizing = new Map();
+  let closing = false, sandboxProbe = null, buildEntry = null, buildStarting = false;
+  const sandboxFlights = new Map(), probeStop = new AbortController();
+  const learners = new Map(), learnStop = new AbortController(), exits = new Set(), skillCalls = new Set();
+  let nativeProbe = null, nativeFlight = null;
+  const build = { state: 'idle', startedAt: null, finishedAt: null, tail: '' };
+  const workspaceRoot = path.resolve(env.SCRANTON_PIPELINE_WORKSPACE_ROOT || (process.platform === 'win32' && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Scranton', 'pipeline') : path.join(dataDir, 'pipeline-workspaces')));
+  const scrub = (value) => {
+    let text = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const key of secrets) text = text.split(key).join('[REDACTED]');
+    return typeof value === 'string' ? text : JSON.parse(text);
+  };
+  const { root, safe, dir, statuses } = pipelineStorage(dataDir);
   function list(chat) {
     const values = statuses(chat);
     return { active: values.find((s) => !terminal.has(s.status))?.run_id ?? null, runs: values.map((s) => {
@@ -430,7 +440,7 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     const { library, enabled } = skillLibrary(dataDir, chat.projectId), config = safe(root(chat), `requests/${id}.json`, false);
     if (enabled && fs.existsSync(config)) learn(spec, chat.projectId, library, observedDir, config, extra);
   }
-  function launch(spec, args, runDir, chat, extra, observedDir = runDir) {
+  function launch(spec, args, runDir, chat, extra, observedDir = runDir, release) {
     if (closing) throw fail(409, 'Server is closing');
     const errorFile = safe(root(chat), `requests/${path.basename(observedDir)}.error.json`, false);
     const before = fs.existsSync(observedDir) ? optional(safe(observedDir, 'status.json', false)) : null;
@@ -447,21 +457,43 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         const after = fs.existsSync(observedDir) ? optional(safe(observedDir, 'status.json', false)) : null;
         if (runStatus(value) || after && JSON.stringify(after) !== JSON.stringify(before)) fs.rmSync(errorFile, { force: true });
         else writeJson(errorFile, scrub({ code, message: String(value?.failure?.message ?? entry.tail ?? '').trim().slice(-8192) || `Pipeline invocation exited ${code ?? 'without a code'}` }));
+        release?.(); release = null;
         children.delete(runDir); diagnostics.set(runDir, entry.tail);
         try { await normalize(observedDir); } catch { diagnostics.set(runDir, entry.tail + '\nCould not normalize Pipeline status'); }
         // The cancel sentinel invocation carries no model credentials; the owner's own exit triggers learning.
         if (runDir === observedDir) try { afterRun(spec, chat, observedDir, before, extra); } catch {}
       } catch { diagnostics.set(runDir, 'Could not record Pipeline invocation result'); }
-      finally { children.delete(runDir); resolve(); }
+      finally { try { release?.(); } finally { children.delete(runDir); resolve(); } }
     }));
     exits.add(entry.done); void entry.done.then(() => exits.delete(entry.done));
     return entry;
+  }
+  // The shared lease covers the gap before Python publishes status. A waiting gate keeps the chat busy on disk.
+  function reserve(chat, runId, action) {
+    if (!registry) return;
+    const lease = registry.locked(() => {
+      registry.getChat(chat.projectId, chat.id);
+      const active = statuses(chat).find(run => !terminal.has(run.status));
+      if (action ? active?.run_id !== runId : active) throw fail(409, 'Chat has a non-terminal Pipeline run or the run has finished');
+      const current = readRunLease(chat.hiveDir);
+      // A cancellation can signal an existing owner from another process.
+      if (action === 'cancel' && current?.mode === 'pipeline' && current.runId === runId) return;
+      if (action !== 'cancel') checkCapacity();
+      try { return acquireRunLease(chat.hiveDir, { mode: 'pipeline', runId, startedAt: new Date().toISOString() }); }
+      catch (err) { if (err.code === 'EEXIST') throw fail(409, 'Chat is running or requires recovery'); throw err; }
+    });
+    if (!lease) return;
+    try {
+      const stop = startRunHeartbeat(chat.hiveDir, lease.token);
+      return () => { stop(); releaseRunLease(chat.hiveDir, lease.token); };
+    } catch (err) { releaseRunLease(chat.hiveDir, lease.token); throw err; }
   }
   async function start(project, chat, body) {
     const key = root(chat);
     try { Promise.resolve(dreaming?.(chat.projectId)?.cancelReflection?.()).catch(() => {}); } catch {}
     if (busy(chat)) throw fail(409, 'Chat has a non-terminal Pipeline run');
     starting.add(key);
+    let release;
     try {
       const spec = await available(), cfg = await config(spec, body);
       let projectMemory = [], dreamingWarning = null;
@@ -478,8 +510,9 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
       }
       const planner = body.demo ? null : await modelWindows.resolve(body.models.planner);
       if (closing) throw fail(409, 'Server is closing');
-      checkCapacity();
+      if (!registry) checkCapacity();
       const runId = randomBytes(6).toString('hex'), runRoot = path.join(key, 'runs'), runDir = path.join(runRoot, runId);
+      release = reserve(chat, runId);
       fs.mkdirSync(key, { recursive: true }); safe(path.dirname(key), 'pipeline');
       safe(key, 'runs', false); fs.mkdirSync(runRoot, { recursive: true });
       const request = path.join(key, 'requests', `${runId}.json`);
@@ -504,9 +537,10 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
       }
       try { Promise.resolve(dreaming?.(chat.projectId)?.cancelReflection?.()).catch(() => {}); } catch {}
       onStarting(chat, body.task);
-      launch(spec, args, runDir, chat, cfg.extra);
+      launch(spec, args, runDir, chat, cfg.extra, runDir, release);
+      release = null;
       return { ok: true, runId, ...(dreamingWarning ? { dreamingWarning } : {}) };
-    } finally { starting.delete(key); }
+    } finally { release?.(); starting.delete(key); }
   }
   async function inspect(chat, id, after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) throw fail(400, 'Invalid event sequence');
@@ -571,12 +605,13 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     const key = root(chat);
     if (starting.has(key)) throw fail(409, 'Pipeline operation is starting');
     starting.add(key);
+    let release;
     try {
       const spec = await available();
       const meta = optional(safe(root(chat), `requests/${id}.json.launch.json`));
       const extra = action === 'cancel' || !meta.models ? {} : (await credentials(meta.models)).extra;
       if (closing) throw fail(409, 'Server is closing');
-      if (action !== 'cancel') checkCapacity();
+      if (!registry && action !== 'cancel') checkCapacity();
       const current = children.get(runDir);
       if (action === 'cancel' && current) {
         // The owner's lock stays held: cancel is a separate short sentinel-writing invocation.
@@ -587,10 +622,12 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
         const args = [action === 'cancel' ? 'cancel' : 'resume', '--run-dir', runDir];
         if (meta.trustHost && action !== 'cancel') args.push('--trust-host');
         if (action === 'decision') { for (const name of ['gate', 'decision', 'digest', 'comment']) if (body[name] !== undefined) args.push(`--${name}=${body[name]}`); }
-        launch(spec, args, runDir, chat, extra);
+        release = reserve(chat, id, action);
+        launch(spec, args, runDir, chat, extra, runDir, release);
+        release = null;
       }
       return { ok: true };
-    } finally { starting.delete(key); }
+    } finally { release?.(); starting.delete(key); }
   }
   function artifact(chat, id, name) {
     if (!Object.hasOwn(artifactPaths, name)) throw fail(404, 'Unknown Pipeline artifact');
@@ -640,7 +677,7 @@ export function createPipelineSupervisor({ dataDir, env = process.env, auth, che
     if (r.code !== 0 || r.error || !object(r.value) || r.value.status === 'error') throw fail(500, `Skill ${argv[0]} failed: ${scrub(message)}`);
     return scrub(r.value);
   }
-  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, skills, learning, cancelLearning, skillsCommand, get liveCount() { return children.size; },
+  return { capability, buildSandbox, list, busy, snapshot, start, inspect, action, artifact, remove, skills, learning, cancelLearning, skillsCommand, owns(chat) { return [...children.values()].some(entry => entry.chatKey === root(chat)); }, get liveCount() { return children.size; },
     async detect(project, body) { pipelineFields(body, []); const spec = await available(); const r = await execPipeline(spec, ['detect', '--source', project.workspace], { env }); if (r.code !== 0 || !r.value) throw fail(503, 'Pipeline detection failed'); return { git: r.value.git, languages: r.value.languages, ...Object.fromEntries(['checks', 'setup'].map((name) => [name, (r.value[name] ?? []).map(({ argv, ...v }) => ({ ...v, command: formatPipelineCommand(argv) }))])) }; },
     stopLearning() { learnStop.abort(); },
     async close() {

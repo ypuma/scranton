@@ -81,14 +81,21 @@ export function createSidePanel({ onChange, onPlan, viewbar = createViewbarStore
     notify();
   };
   const browser = (patch) => update({ browser: { ...snap.browser, ...patch } });
+  // the panel the human chose (kept across chats), and the panels the chat on screen has no use for (a task chat
+  // has no plan and no project diff): a chosen panel that is hidden there is closed, not forgotten
+  let chosen = snap.open;
+  let hidden = new Set();
+  const shownOf = (name) => (name && !hidden.has(name) ? name : null);
 
   function sync() {
     if (snap.open) document.body.dataset.side = snap.open;
     else delete document.body.dataset.side;
-    for (const name of SIDE_VIEWS) viewbar.set(name, { pressed: name === snap.open });
+    for (const name of SIDE_VIEWS) viewbar.set(name, { pressed: name === snap.open, shown: !hidden.has(name) });
   }
 
   function set(next, { focus = false } = {}) {
+    if (next && hidden.has(next)) return;
+    chosen = next;
     store.set(SIDE_KEY, next ?? '');
     update({ open: next, ...(focus && next ? { focus: { to: next === 'browser' && !snap.browser.shown ? 'browser-url' : 'side-title', seq: snap.focus.seq + 1 } } : {}) });
     sync();
@@ -148,6 +155,15 @@ export function createSidePanel({ onChange, onPlan, viewbar = createViewbarStore
     render,
     get: () => snap.open,
     set,
+    // names: the panels the chat on screen does not offer
+    hide(names) {
+      const next = new Set(names ?? []);
+      if ([...next].join() === [...hidden].join()) return;
+      hidden = next;
+      update({ open: shownOf(chosen) });
+      sync();
+      onChange?.(snap.open);
+    },
     // the close button: the focus goes back to the view bar button that opened the panel
     close() {
       const from = snap.open ? viewbar.target(snap.open) : null;

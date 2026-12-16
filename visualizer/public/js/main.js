@@ -3,7 +3,8 @@ import { startFeed } from './feed.js';
 import { createDashboard } from './dashboard.js';
 import { createPipeline } from './pipeline.js';
 import { createLog } from './log.js';
-import { createControlPanel } from './control-panel.js';
+import { createControlPanel, postJson, store as prefStore } from './control-panel.js';
+import { createTaskHost } from './task-host.js';
 import { createLanes } from './lanes.js';
 import { createChatPanel } from './chat-panel.js';
 import { createAccountsPanel } from './accounts-panel.js';
@@ -11,14 +12,16 @@ import { createModelPickerStore } from './model-picker-store.js';
 import { accountsMissing } from './accounts.js';
 import { createAgentsPanel } from './agents-panel.js';
 import { createDreamingPanel } from './dreaming-panel.js';
+import { createGitStore } from './git-store.js';
+import { createGoalStore } from './goal-store.js';
 import { createSkillsStore } from './skills-store.js';
 import { createContextPanel } from './context-panel.js';
 import { createUndo } from './undo-panel.js';
 import { createApprovals } from './approval-panel.js';
 import { CLIENT_HEADERS } from './control.js';
-import { createScope, parseHash, hashFor, pickScope, scopeGone, findProject, chatEngine, streamSuffix } from './scope.js';
+import { createScope, parseHash, hashFor, pickScope, scopeGone, scopedUrl, findChat, findProject, chatEngine, streamSuffix, isTaskScope } from './scope.js';
 import { createPipelineFormStore } from './pipeline-form-store.js';
-import { trustKey } from './trust.js';
+import { trustKey, migrateChatTrust } from './trust.js';
 import { createPipelineView } from './pipeline-view.js';
 import { createNav } from './nav.js';
 import { createThread } from './thread.js';
@@ -76,6 +79,13 @@ const log = createLog();
 
 // null until /api/projects answered: a server without projects keeps the unscoped routes of a single hive
 const scope = createScope(null);
+// a task chat on screen (docs/CONTROL.md "Task chats"): the team's stream and routes, without project, plan or gates
+const taskOn = () => projectsMode && isTaskScope(scope.get());
+// whether a task chat runs on this computer: a per-viewer choice kept per chat
+const taskHost = createTaskHost(prefStore);
+globalThis.addEventListener?.('storage', (event) => {
+  if (event.storageArea === globalThis.localStorage) taskHost.storageChanged(event.key);
+});
 let projectsMode = false;
 let live = createState();
 // an archived run on screen instead of the live one: { runId, state, run }
@@ -112,7 +122,7 @@ function forgetLive() {
 // control document is read, for the Accounts and New run buttons; nothing else has anywhere to go. A pipeline
 // chat has none of the team routes either: its runs go through the pipeline view.
 function urlFor(suffix) {
-  if (!projectsMode || (scope.get()?.chat && engine !== 'pipeline')) return scope.url(suffix);
+  if (!projectsMode || (scope.get()?.chat && (engine !== 'pipeline' || ['runs', 'control'].includes(suffix)))) return scope.url(suffix);
   return suffix === 'control' ? '/api/control' : null;
 }
 const readOnlyView = () => Boolean(replay) || (projectsMode && (!scope.get()?.chat || engine === 'pipeline'));
@@ -148,20 +158,22 @@ const viewMode = createViewMode({
 // The conversation of the chat on screen: its earlier runs, the live run and what was sent but not echoed yet.
 // A pipeline chat's comes from what its view polls.
 function chatEntries() {
-  if (engine === 'pipeline') {
-    const c = pipelineView.chat();
-    const key = `pipeline|${c.version}`;
-    if (key !== entriesKey) {
-      entriesKey = key;
-      entries = pipelineChatAdapter(c);
-    }
-    return entries;
-  }
+  const mixed = findChat(nav?.doc(), scope.get())?.mixed;
+  const c = pipelineView.chat();
   const outbox = chat.steering.pending();
-  const key = [live.runId, live.lastSeq, liveEvents.length, thread?.version() ?? 0, outbox.map((o) => `${o.id}:${o.delivery}:${o.stale}`).join(',')].join('|');
+  const task = taskOn();
+  const key = [engine, mixed, task, c.version, live.runId, live.lastSeq, liveEvents.length, thread?.version() ?? 0,
+    outbox.map((o) => `${o.id}:${o.delivery}:${o.stale}`).join(',')].join('|');
   if (key !== entriesKey) {
     entriesKey = key;
-    entries = teamChatAdapter({ events: [...(thread?.details() ?? []), ...liveEvents], state: live, runs: thread?.runs() ?? [], outbox });
+    const pipe = engine === 'pipeline' || mixed ? pipelineChatAdapter(c) : [];
+    const team = engine === 'team' || mixed ? teamChatAdapter({ events: [...(thread?.details() ?? []), ...liveEvents], state: live,
+      runs: thread?.runs() ?? [], outbox, replyFrom: task ? 'pam' : 'michael' }) : [];
+    entries = [...team, ...pipe];
+    if (mixed) {
+      const starts = new Map([...entries].reverse().map(e => [e.runId, e.ts ?? '']));
+      entries.sort((a, b) => starts.get(a.runId).localeCompare(starts.get(b.runId)));
+    }
   }
   return entries;
 }
@@ -170,7 +182,7 @@ const chatView = createChatView({
   plan: { brief: true, open: () => side.set('plan', { focus: true }) },
   getEntries: chatEntries,
   currentRunId: () => (engine === 'pipeline' ? pipelineView.chat().current : live.runId),
-  loadRun: (runId) => (engine === 'pipeline' ? pipelineView.loadRun(runId) : thread.loadRun(runId)),
+  loadRun: (runId) => (pipelineView.chat().list?.runs.some(r => r.runId === runId) ? pipelineView.loadRun(runId) : thread.loadRun(runId)),
   announce: (text, kind) => {
     // a page that can answer the question says so itself when its answer panel opens
     if (kind === 'question' && engine !== 'pipeline' && control.snapshot().gates.on && !readOnlyView()) return;
@@ -325,8 +337,10 @@ const rail = createRunRail({
   viewMode: () => viewMode.get(),
   liveOff: () => livePoll.off() && !streams.serving(),
   // a pipeline run's changes wait as a patch until they are approved, so only a team run names the folder
-  folder: () => (engine === 'team' ? view().workspace || findProject(nav?.doc(), scope.get()?.project)?.workspace || null : null),
+  // a task run's private folder is not where its changes are: it works on the computer through commands
+  folder: () => (engine === 'team' && !taskOn() ? view().workspace || findProject(nav?.doc(), scope.get()?.project)?.workspace || null : null),
   openChanges: () => side.set('changes', { focus: true }),
+  hasBoard: () => !taskOn(),
   earlier: () => Boolean(replay),
   openBoard: () => {
     if (boardsView.sheetOpen()) return;
@@ -342,7 +356,7 @@ function renderActivity(v = view()) {
   const summary = rv.board.total ? boardSummary(rv.board) : '';
   // a pipeline chat's live board and usage are part of its view (an island), drawn from boardsView
   if (engine !== 'pipeline') lanes.render(v, rv);
-  boardsView.set(rv, summary, engine);
+  boardsView.set(rv, summary, engine, taskOn());
   rail.render(rv);
   renderThinking(rv);
   side.render(rv, engine === 'pipeline' ? pipelineView.changes() : teamChanges(rv, summary), engine === 'pipeline' ? '' : undo.note(rv.runId));
@@ -383,27 +397,59 @@ const pipelineView = createPipelineView({
   },
 });
 // a pipeline chat's main area is an island; its live board and usage come from boardsView
-island('pipeline').then((mount) => mount($('pipeline-island'), { view: pipelineView, boards: boardsView, onStart: () => pipelineView.newRun() }));
+island('pipeline').then((mount) => mount($('pipeline-island'), { view: pipelineView, boards: boardsView, onStart: () => { if (pipelineView.canStart()) openProjectRun(); } }));
 
 // a new planner pick changes the recipient of a Pipeline chat's context
 const pipelineForm = createPipelineFormStore({ onPlanner: () => context.plannerChanged() });
+function projectRunTarget() {
+  const here = scope.get();
+  const project = findProject(nav.doc(), here.project);
+  return { title: 'New run', project: here.project, workspace: project.workspace,
+    start: (body) => postJson(scopedUrl(here, 'runs'), body),
+    startPipeline: (body) => postJson(scopedUrl(here, 'pipeline/runs'), body) };
+}
+
+function openProjectRun(opts = {}) {
+  const mine = scope.gen();
+  control.openRun({ ...opts, target: projectRunTarget(), sameChat: true, onStarted: () => {
+    if (mine !== scope.gen()) return;
+    opts.onStarted?.();
+    nav.refresh();
+  } });
+}
+
 control = createControlPanel({
   dashboard, pipeline, lanes, models, getState: current, pipelineForm, topbar,
   url: urlFor,
-  chatKey: () => trustKey(scope.get(), { projects: projectsMode }),
+  chatKey: (requested = 'team') => {
+    const here = scope.get();
+    const chat = findChat(nav?.doc(), here);
+    if (!chat || taskOn() || nav.doc()?.mode !== 'registry') return trustKey(here, { projects: projectsMode });
+    if (!chat.mixed) migrateChatTrust(prefStore, here, chat.engine ?? 'team');
+    return trustKey(here, { engine: requested });
+  },
   workspace: () => (projectsMode ? findProject(nav?.doc(), scope.get()?.project)?.workspace || null : null),
   limits: () => nav?.doc() ?? null,
   replaying: () => Boolean(replay),
   // without a chat on screen, New run starts a chat (or asks for a project first). The drawer of the chat on
   // screen is only right while that chat has a route to start a run at.
   onNewRun: () => {
-    if (projectsMode && scope.get()?.chat && engine === 'pipeline') {
-      pipelineView.newRun();
+    if (projectsMode && nav.doc()?.mode === 'registry' && scope.get()?.chat && !taskOn()) {
+      if (topbar.snapshot().newRun.disabled || (engine === 'pipeline' && !pipelineView.canStart())) return true;
+      openProjectRun();
+      return true;
+    }
+    // a task chat starts its next run in the task form; a run in progress says why it cannot
+    if (taskOn() && scope.get()?.chat) {
+      if (topbar.snapshot().newRun.disabled) return false;
+      nav.openTask(scope.get());
       return true;
     }
     if (urlFor('runs')) return false;
     const p = scope.get()?.project;
     if (p) nav.newChat(p);
+    // nothing selected: an instruction for this computer first, where the server has task chats
+    else if (nav.hasTasks()) nav.newTask();
     else nav.newProject();
     return true;
   },
@@ -443,6 +489,14 @@ const dreams = createDreamingPanel({
   announce: (text) => { $('control-announcer').textContent = text; },
 });
 island('dreams').then((mount) => mount($('dreams-island'), { store: dreams.store }));
+const git = createGitStore();
+island('git').then((mount) => mount($('git-island'), { store: git }));
+const goal = createGoalStore();
+island('goal').then((mount) => mount($('goal-island'), { store: goal, openChat(target) {
+  navigate(target);
+  thread.live();
+  nav.view.act.chosen();
+} }));
 // a project's Pipeline skills: opened from the sidebar next to Dreams, Registry only
 const skills = createSkillsStore({
   confirm: control.confirm,
@@ -519,8 +573,9 @@ function bind(next) {
   chatLive.reset();
   thinking.reset();
   thread.setScope();
-  context.setScope(scope.get());
-  undo.setScope(scope.get());
+  // a task chat has no project context or notes, and no restore point to undo
+  context.setScope(taskOn() ? null : scope.get());
+  undo.setScope(taskOn() ? null : scope.get());
   nav.render();
   attach();
   schedule();
@@ -532,8 +587,12 @@ function applyEngine() {
   const changed = next !== engine;
   engine = next;
   document.body.dataset.engine = next;
-  // the second view of a pipeline chat is its pipeline view
-  viewMode.name(next === 'pipeline' ? 'Details' : 'Dashboard');
+  // the second view of a pipeline chat is its pipeline view; a task chat's has its agent, events and usage, no plan
+  const task = taskOn();
+  viewMode.name(next === 'pipeline' ? 'Details' : task ? 'Activity' : 'Dashboard');
+  side.hide(task ? ['plan', 'changes'] : []);
+  if (task) document.body.dataset.task = 'true';
+  else delete document.body.dataset.task;
   pipelineHistory = true;
   return changed;
 }
@@ -546,7 +605,8 @@ function attach() {
     pipelineView.show(scope.get(), findProject(nav.doc(), scope.get()?.project)?.workspace ?? '');
     return;
   }
-  pipelineView.hide();
+  if (findChat(nav?.doc(), scope.get())?.mixed) pipelineView.show(scope.get(), '', true);
+  else pipelineView.hide();
   const url = urlFor('events');
   if (url) feed = startFeed({ mode: 'live', url, headers: CLIENT_HEADERS, onEvent, onMode });
 }
@@ -577,6 +637,7 @@ function onReplay(next) {
 
 nav = createNav({
   topbar,
+  taskHost,
   getScope: () => scope.get(),
   navigate,
   openRun: (opts) => control.openRun(opts),
@@ -584,6 +645,8 @@ nav = createNav({
   onProjects: (doc) => {
     dreams.projects(doc);
     skills.projects(doc);
+    git.projects(doc);
+    goal.projects(doc);
     // a run of the chat on screen that finished shows here first, for either engine
     context.projects(doc);
     undo.projects(doc);
@@ -598,25 +661,46 @@ nav = createNav({
       streams.reset();
       approvals.reset();
       rail.reset();
-      undo.setScope(scope.get());
+      undo.setScope(taskOn() ? null : scope.get());
       attach();
+      thread.loadRuns();
       schedule();
     }
   },
   announce: (text) => { $('control-announcer').textContent = text; },
   openDreams: (projectId) => dreams.open(projectId),
+  openGit: (projectId) => git.open(projectId, nav.doc()?.projects.find((p) => p.id === projectId)?.name),
+  openGoal: ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? goal.open : null,
   openSkills: (projectId) => skills.open(projectId),
 });
 island('nav-dialogs').then((mount) => mount($('nav-dialogs-island'), { nav }));
 island('sidebar').then((mount) => mount($('sidebar-island'), { nav }));
 island('chat-head').then((mount) => mount($('chat-head-island'), { store: head }));
+taskHost.subscribe(() => control.runForm.syncTaskHost());
 thread = createThread({
   head,
+  taskHost,
+  confirm: (opts) => control.confirm(opts),
   scope, nav, control, onReplay,
   view: () => viewMode.get(),
   hasRun: () => Boolean(current().runId),
   onRuns: schedule,
   keepEvent: (event) => CHAT_EVENT_TYPES.has(event.type),
+  projectRun: {
+    options: openProjectRun,
+    hint: pipelineForm.routeHint,
+    async start(prompt) {
+      const mine = scope.gen();
+      const target = projectRunTarget();
+      const selected = await pipelineForm.route(prompt);
+      if (mine !== scope.gen()) return { error: 'Another chat is open.' };
+      if (selected === 'team') return control.startFollowUp(prompt);
+      const next = engine === 'pipeline' ? pipelineView.nextRun() : null;
+      const result = await control.startPipelineFollowUp(prompt, target);
+      if (result.ok) next?.started(result);
+      return result;
+    },
+  },
   pipeline: {
     gate() {
       const c = pipelineView.chat();

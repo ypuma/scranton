@@ -177,13 +177,16 @@ function Body({ s, rail, undo }) {
       <Access a={s.view.access ?? null} />
       <Agents s={s} epoch={s.epoch} />
       <Usage s={s} />
-      <Section id="rail-board" title="Board">
-        <button type="button" className="rail-board" id="rail-board" aria-haspopup="dialog" onClick={() => rail.openBoard()}>
-          <span className="rail-board-summary" id="rail-board-summary">{s.board.summary}</span>
-          <span className="rail-board-open">Open board</span>
-        </button>
-        {s.board.notice && <p className="board-notice" id="rail-board-notice" role="status" aria-live="polite" data-loud={String(s.board.loud)}>{s.board.notice}</p>}
-      </Section>
+      {/* a task run has no plan or milestones: no board */}
+      {s.board && (
+        <Section id="rail-board" title="Board">
+          <button type="button" className="rail-board" id="rail-board" aria-haspopup="dialog" onClick={() => rail.openBoard()}>
+            <span className="rail-board-summary" id="rail-board-summary">{s.board.summary}</span>
+            <span className="rail-board-open">Open board</span>
+          </button>
+          {s.board.notice && <p className="board-notice" id="rail-board-notice" role="status" aria-live="polite" data-loud={String(s.board.loud)}>{s.board.notice}</p>}
+        </Section>
+      )}
     </div>
   );
 }

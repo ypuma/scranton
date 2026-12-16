@@ -6,10 +6,10 @@ export const TRUST_KEY = 'scranton.trustedChats';
 const MAX = 200;
 
 // 'project/chat' for a chat of a project; 'single' for the one chat of a server without projects; null: no chat
-export function trustKey(scope, { projects = true } = {}) {
+export function trustKey(scope, { projects = true, engine } = {}) {
   if (!projects) return 'single';
   const { project, chat } = scope ?? {};
-  return typeof project === 'string' && project && typeof chat === 'string' && chat ? `${project}/${chat}` : null;
+  return typeof project === 'string' && project && typeof chat === 'string' && chat ? `${project}/${chat}${engine ? `/${engine}` : ''}` : null;
 }
 
 // The stored list, newest last; anything else is an empty list.
@@ -32,4 +32,12 @@ export function rememberTrust(store, key) {
 
 export function forgetTrust(store, key) {
   store.set(TRUST_KEY, JSON.stringify(parseTrusted(store.get(TRUST_KEY)).filter((k) => k !== key)));
+}
+
+// Older versions saved a single acknowledgement for the chat's then-fixed engine.
+export function migrateChatTrust(store, scope, engine) {
+  const legacy = trustKey(scope);
+  if (!isTrusted(store, legacy)) return;
+  rememberTrust(store, trustKey(scope, { engine }));
+  forgetTrust(store, legacy);
 }

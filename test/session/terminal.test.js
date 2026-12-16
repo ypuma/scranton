@@ -44,14 +44,16 @@ function asking(log) {
 test('typed keys reach the editor and Enter sends a message to the runner', async (t) => {
   const f = fixture(t), term = fakeTerminal();
   const s = start(f, term, {}, t);
-  await term.until(/Ask for a change, or type \/help/);
-  assert.match(term.screen(), /^Scranton {2}.*ws · none yet|^Scranton {2}.*ws · no project yet/m);
-  assert.match(term.screen(), /\/help lists the commands\. Ctrl\+C stops a run, Ctrl\+D exits\./);
+  await term.until(/Ask a question or describe a change/);
+  assert.match(term.screen(), /^Scranton \/ Chat +Automatic/m);
+  assert.match(term.screen(), /Ctrl\+P views/);
   term.type('Fix the parser');
-  await term.until(/│ > Fix the parser/);
+  await term.until(/  › Fix the parser/);
+  assert.match(term.screen(), /Pipeline.*default/);
+  assert.equal(s.calls.length, 0);
   term.type('\r');
   await term.until(() => s.calls.length === 1, 'one run');
-  await term.until(/^> Fix the parser$/m);
+  await term.until(/^You\nFix the parser$/m);
   assert.equal(s.calls[0][0], 'pipeline');
   assert.equal(s.calls[0].at(-1), 'Fix the parser');
   term.type('\x04');
@@ -60,26 +62,56 @@ test('typed keys reach the editor and Enter sends a message to the runner', asyn
   assert.equal(term.stdin.isRaw, false);
 });
 
+test('typing / opens live completions, arrows choose a match and Tab fills it without submitting', async (t) => {
+  const term = fakeTerminal(), s = start(fixture(t), term, {}, t);
+  await term.until(/Ask a question/);
+  term.type('/');
+  await term.until(/^> \/accounts$/m);
+  term.type('g');
+  await term.until(/^> \/git\n  \/goal$/m);
+  term.type('\x1b[B');
+  await term.until(/^> \/goal$/m);
+  term.type('\x1b[A\t');
+  await term.until(/^> \/git ask$/m);
+  assert.match(term.screen(), /  › \/git/);
+  term.type('s');
+  await term.until(/^> \/git show\n  \/git stage\n  \/git status$/m);
+  term.type('\x1b[B\x1b[B\t');
+  await term.until(/  › \/git status/);
+  assert.doesNotMatch(term.screen(), /Tab completes/);
+  assert.equal(s.calls.length, 0);
+  term.type('\r');
+  await term.until(() => s.calls.length === 1, 'Git status submitted');
+  assert.equal(s.calls[0].at(-1), 'status');
+  term.type('/st');
+  await term.until(/^> \/status$/m);
+  term.type('\x1b');
+  await term.until(() => !term.screen().includes('Tab completes'), 'menu dismissed');
+  assert.match(term.screen(), /  › \/st/);
+  term.type('\x03\x04');
+  assert.equal(await s.done, 0);
+});
+
 test('a bracketed paste with newlines is one message; a burst without markers is inserted too', async (t) => {
   const f = fixture(t), term = fakeTerminal();
   const s = start(f, term, {}, t);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('\x1b[200~Fix these:\r- the parser\r- the printer\r\x1b[201~');
-  await term.until(/│   - the printer/);
+  await term.until(/    - the printer/);
   assert.equal(s.calls.length, 0, 'a paste never submits by itself');
   term.type('\x7f\r');
   await term.until(() => s.calls.length === 1, 'one run');
   assert.equal(s.calls[0].at(-1), 'Fix these:\n- the parser\n- the printer');
   term.type('one\rtwo\rthree');
-  await term.until(/│   three/);
+  await term.until(/    three/);
   assert.equal(s.calls.length, 1);
   term.type('\r');
   await term.until(() => s.calls.length === 2, 'second run');
   assert.equal(s.calls[1].at(-1), 'one\ntwo\nthree');
   term.type('end \\');
-  await term.until(/│ > end \\/);
+  await term.until(/  › end \\/);
   term.type('\r');
-  await term.until(/│ > end +│\n│ +│/);
+  await term.until(/  › end\n\n/);
   term.type('next\x1b\r');
   term.type('last\r');
   await term.until(() => s.calls.length === 3, 'third run');
@@ -91,16 +123,19 @@ test('a bracketed paste with newlines is one message; a burst without markers is
 test('input while a command runs reaches its stdin, shown once on the prompt line', async (t) => {
   const f = fixture(t), term = fakeTerminal(), log = [];
   const s = start(f, term, { runCommand: asking(log) }, t);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('do it\r');
   await term.until(/Approve the plan\? \[y\]es, \[n\]o:$/m);
   assert.match(term.screen(), /Running Pipeline .*Ctrl\+C stops/);
-  assert.match(term.screen(), /Answers for the running command go here/);
-  term.type('/help\r');
+  assert.match(term.screen(), /Reply to the running command/);
+  term.type('/help');
+  await term.until(/  › \/help/);
+  assert.doesNotMatch(term.screen(), /Tab completes/);
+  term.type('\r');
   await term.until(/Got \/help/);
   assert.match(term.screen(), /^Approve the plan\? \[y\]es, \[n\]o: \/help$/m);
   assert.ok(!term.screen().split('\n').includes('/help'), 'the answer is not shown a second time on its own line');
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   assert.equal(log.length, 1, 'slash commands are answers while running');
   term.type('\x03');
   await term.until(/Press Ctrl\+C again or Ctrl\+D to exit/);
@@ -118,7 +153,7 @@ test('Ctrl+C while running emits SIGINT to the command and the session survives'
     finally { process.off('SIGINT', onSigint); }
   };
   const s = start(f, term, { runCommand }, t);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('long task\r');
   await term.until(/Running Pipeline/);
   term.type('\x03');
@@ -126,11 +161,11 @@ test('Ctrl+C while running emits SIGINT to the command and the session survives'
   assert.equal(interrupts, 1);
   assert.match(term.screen(), /interrupt 1\ncleaning up\nStopped\./);
   term.type('next\r');
-  await term.until(/^> next$/m);
+  await term.until(/^You\nnext$/m);
   await term.until(/Running Pipeline/);
   term.type('\x03');
   await term.until(/interrupt 2/);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   assert.equal(interrupts, 2);
   term.type('\x04');
   assert.equal(await s.done, 0);
@@ -139,17 +174,17 @@ test('Ctrl+C while running emits SIGINT to the command and the session survives'
 test('a throwing command is shown and the prompt comes back; the leave sequence is written after a thrown error', async (t) => {
   const f = fixture(t), term = fakeTerminal();
   const s = start(f, term, { runCommand: async () => { throw new Error('exploded'); } }, t);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('boom\r');
   await term.until(/scranton: exploded/);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('\x04');
   assert.equal(await s.done, 0);
 
   const term2 = fakeTerminal();
   const failing = runSession({ values: { data: f.data, workspace: f.ws }, stdin: term2.stdin, stdout: term2.stdout, stderr: term2.stderr, env: {}, cwd: f.dir, frameMs: 1, pipelineCheck: () => null,
     runCommand: async () => 0 });
-  await term2.until(/Ask for a change/);
+  await term2.until(/Ask a question/);
   // A broken registry makes the next message throw inside the session itself.
   fs.mkdirSync(f.data, { recursive: true });
   fs.writeFileSync(path.join(f.data, 'projects.json'), '{broken');
@@ -176,7 +211,7 @@ test('PgUp scrolls the transcript, new output keeps the view, PgDn returns', asy
   await term.until(/newer lines below/);
   const view = term.screen().split('\n').filter((l) => /^line \d+$/.test(l));
   release();
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   await term.until(/newer lines below/);
   assert.deepEqual(term.screen().split('\n').filter((l) => /^line \d+$/.test(l)), view, 'the view did not move');
   term.type('\x1b[6~\x1b[6~\x1b[6~');
@@ -189,7 +224,7 @@ test('sign-in commands leave the screen, run outside and come back after Enter',
   const f = fixture(t), term = fakeTerminal();
   const outside = [];
   const s = start(f, term, { runInteractive: async (argv) => { outside.push([argv, term.stdin.isRaw]); return 0; } }, t);
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('/login claude\r');
   await term.until(() => /Press Enter to return to the session/.test(term.plain), 'the return hint');
   assert.deepEqual(outside, [[['login', 'claude'], false]]);
@@ -210,19 +245,19 @@ test('end to end: the scripted Team run asks the human, answered through the inp
   const runCommand = async (argv, streams) => { const code = await runCli(argv, { ...streams, env, cwd: f.dir }); codes.push(code); return code; };
   const s = runSession({ values: { data: f.data, workspace: f.ws }, stdin: term.stdin, stdout: term.stdout, stderr: term.stderr, env, cwd: f.dir, frameMs: 1, runCommand, pipelineCheck: () => 'No runtime' });
   t.after(() => term.stdin.end());
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('Build a tiny todo CLI\r');
   await term.until(/\[f\] feedback for .*\[a\] abort/);
   await term.until(/^ {3}>$/m);
   term.type('s\r');
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   assert.match(term.screen(), /^ {3}> s$/m, 'the answer is shown on the prompt line');
   assert.ok(!term.screen().split('\n').includes('s'), 'and not again as an echo');
   term.type('Add a done command\r');
   await term.until(/request: {3}Add a done command[^]*\[a\] abort\n {3}>$/m);
   term.type('a\r');
   await term.until(() => codes.length === 2, 'second run');
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('\x04');
   assert.equal(await s, 0);
   assert.deepEqual(codes, [1, 1], 'a skipped milestone and an abort both end as not fully successful');
@@ -257,7 +292,7 @@ test('Ctrl+\\ quits without waiting while a command does not stop; idle it does 
   const done = runSession({ values: { data: f.data, workspace: f.ws }, stdin: term.stdin, stdout: term.stdout, stderr: term.stderr, env: {}, cwd: f.dir, frameMs: 1,
     pipelineCheck: () => 'No runtime', runCommand, exit: (code) => exits.push(code) });
   t.after(() => term.stdin.end());
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('\x1c');
   term.type('hang\r');
   await term.until(/^stuck$/m);
@@ -286,7 +321,7 @@ test('an uncaught error restores the terminal before it is printed, then exits 1
   const done = runSession({ values: { data: f.data, workspace: f.ws }, stdin: term.stdin, stdout: term.stdout, stderr, env: {}, cwd: f.dir, frameMs: 1,
     pipelineCheck: () => null, exit: (code) => exits.push(code) });
   t.after(() => term.stdin.end());
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   const [handler] = process.listeners('uncaughtException').filter((l) => !before.includes(l));
   assert.ok(handler, 'a handler is installed while the session is open');
   handler(new Error('kaboom in a run'));
@@ -315,7 +350,7 @@ test('/model opens the selector: keys navigate, typing filters, Enter saves, Esc
     listModels: async () => ({ providers, automatic: { provider: 'openai', model: 'gpt-6.2-sol' } }),
     saveAgentSetting: (config, id, patch) => { saves.push([id, patch]); } });
   t.after(() => term.stdin.end());
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('/model\r');
   await term.until(/^Models: choose a role$/m);
   assert.doesNotMatch(term.screen(), /╭/);
@@ -354,17 +389,153 @@ test('/model opens the selector: keys navigate, typing filters, Enter saves, Esc
   term.type('/model\r');
   await term.until(/^Models: choose a role$/m);
   term.type('\x03');
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('/model\r');
   await term.until(/^Models: choose a role$/m);
   term.type('\x1b');
-  await term.until(/Ask for a change/);
+  await term.until(/Ask a question/);
   term.type('hello\r');
   await term.until(() => calls.length === 1, 'a run after the panel closed');
   assert.equal(calls[0].at(-1), 'hello');
   assert.equal(saves.length, 2);
-  await term.until(/^> hello$/m);
-  await term.until(/Ask for a change/);
+  await term.until(/^You\nhello$/m);
+  await term.until(/Ask a question/);
   term.type('\x04');
   assert.equal(await done, 0);
+});
+
+test('tabs inspect the resumed Team run, preserve drafts and leave answers with Chat', async t => {
+  const f = fixture(t), term = fakeTerminal();
+  const registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'tabs', workspace: f.ws });
+  const chat = registry.createChat(project.id, { title: 'Inspect this run' });
+  fs.mkdirSync(chat.hiveDir, { recursive: true });
+  const runId = 'run-tab-test';
+  const write = (file, value) => fs.writeFileSync(path.join(chat.hiveDir, file), JSON.stringify(value) + '\n');
+  const usage = { input: 1200, output: 34, cost: 0.02, calls: 2 };
+  write('state.json', { runId, status: 'running', usage: { ...usage, byAgent: { dwight: usage } },
+    instances: { dev: { id: 'dev', agent: 'dwight', activity: 'Checking files', tool: { tool: 'read', targetFile: 'parser.js' } } } });
+  write('thoughts.jsonl', { runId, n: 1, agent: 'dwight', kind: 'reasoning', text: 'Comparing the two parsers' });
+  write('live.json', { v: 1, runId, instances: { dev: { agent: 'dwight', open: 'thinking', thinking: 'Checking the newer parser' } } });
+  const calls = [];
+  const s = start(f, term, { values: { chat: chat.id }, pipeline: false, runCommand: asking(calls) }, t);
+  await term.until(/Scranton \/ Chat/);
+  term.type('/us');
+  await term.until(/^> \/usage$/m);
+  term.type('\t\r');
+  await term.until(/Scranton \/ Usage/);
+  assert.match(term.screen(), /Total tokens +1,234/);
+  assert.match(term.screen(), /Model calls +2/);
+  assert.match(term.screen(), /Developer +1,200 in +\/ +34 out/);
+  assert.match(term.screen(), /Recorded cost +\$0.0200/);
+  term.type('Try this\x10');
+  await term.until(/Switch view/);
+  term.type('missing');
+  await term.until(/No matching views/);
+  term.type('\x10');
+  await term.until(/  › Try this/);
+  term.type('\x1bOQ');
+  await term.until(/Scranton \/ Thinking/);
+  assert.match(term.screen(), /Comparing the two parsers/);
+  assert.match(term.screen(), /Checking the newer parser/);
+  assert.match(term.screen(), /  › Try this/);
+  term.type('\x1bOR');
+  await term.until(/Tool +read +parser\.js/);
+  term.type('\x1bOP\r');
+  await term.until(/Approve the plan/);
+  term.type('\x10');
+  await term.until(/Switch view/);
+  term.type('\x1b[200~cost\n\x1b[201~');
+  await term.until(/^> Usage +Tokens and cost/m);
+  term.type('\r');
+  await term.until(/Scranton \/ Usage/);
+  term.type('yes\r');
+  await term.until(/Scranton \/ Chat/);
+  assert.match(term.screen(), /  › yes/);
+  assert.doesNotMatch(term.screen(), /Got yes/);
+  term.type('\r');
+  await term.until(/Got yes/);
+  term.type('/new\r');
+  await term.until(/next message starts a new .*chat/);
+  term.type('/usage\r');
+  await term.until(/Start a chat or use \/resume/);
+  assert.doesNotMatch(term.screen(), /1,234/);
+  assert.equal(calls.length, 1);
+  term.type('\x04');
+  assert.equal(await s.done, 0);
+});
+
+test('Pipeline tabs refresh completed call totals and show pending approvals', async t => {
+  const f = fixture(t), term = fakeTerminal();
+  const registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'pipeline', workspace: f.ws });
+  const chat = registry.createChat(project.id, { title: 'Pipeline usage', engine: 'pipeline' });
+  const id = 'abcdef123456', dir = path.join(f.data, 'projects', project.id, 'chats', chat.id, 'pipeline', 'runs', id);
+  fs.mkdirSync(path.join(dir, 'artifacts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'artifacts', 'plan.json'), JSON.stringify({ summary: 'Repair the parser', steps: [{ id: 's1', title: 'Handle EOF' }] }));
+  fs.writeFileSync(path.join(dir, 'status.json'), JSON.stringify({ run_id: id, phase: 'approve_plan', status: 'awaiting_approval',
+    node: 'plan', pending: { gate: 'plan' }, progress: { steps_done: 0 }, usage: { calls: 2, input_tokens: 1040, output_tokens: 104 } }));
+  const rows = [{ role: 'planner', input_tokens: 40, output_tokens: 4 }, { role: 'planner', input_tokens: 1000, output_tokens: 100, reserved: true }];
+  const ledger = () => fs.writeFileSync(path.join(dir, 'usage.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  ledger();
+  const s = start(f, term, { values: { chat: chat.id } }, t);
+  term.type('/activity\r');
+  await term.until(/Awaiting approval +plan/);
+  term.type('/thinking\r');
+  await term.until(/Pipeline does not record model reasoning/);
+  assert.match(term.screen(), /Published plan\nRepair the parser\n +s1 +Handle EOF/);
+  term.type('/usage\r');
+  await term.until(/Total tokens +44$/m);
+  assert.match(term.screen(), /Model calls +1/);
+  assert.match(term.screen(), /Recorded cost +unavailable/);
+  rows[1] = { role: 'reviewer', input_tokens: 2, output_tokens: 1, reserved: false };
+  ledger();
+  await term.until(/Total tokens +47$/m);
+  assert.match(term.screen(), /reviewer +2 in +\/ +1 out/);
+  term.type('/chat\r');
+  await term.until(/Scranton \/ Chat/);
+  assert.equal(s.calls.length, 0);
+  term.type('\x04');
+  assert.equal(await s.done, 0);
+});
+
+test('live session views follow the goal, then return to the open Pipeline chat', async t => {
+  const f = fixture(t), term = fakeTerminal({ columns: 120, rows: 40 });
+  const registry = createProjectRegistry({ dataDir: f.data });
+  const project = registry.addProject({ name: 'Parser', workspace: f.ws });
+  const chat = registry.createChat(project.id, { title: 'Earlier conversation', engine: 'pipeline' });
+  const env = { PATH: process.env.PATH, SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: 'blocked',
+    SCRANTON_FAKE_DELAY_MS: '0', SCRANTON_FAKE_DETERMINISTIC: '1', SCRANTON_CREDENTIALS_DIR: path.join(f.dir, 'credentials'),
+    PI_CODING_AGENT_DIR: path.join(f.dir, 'pi'), SCRANTON_ISOLATION_ROOT: path.join(f.dir, 'iso') };
+  const done = runSession({ values: { data: f.data, project: project.id, chat: chat.id }, stdin: term.stdin,
+    stdout: term.stdout, stderr: term.stderr, env, cwd: f.dir, frameMs: 1, pipelineCheck: () => null });
+  t.after(() => term.stdin.end());
+  await term.until(/Earlier conversation/);
+  term.type('/goal Build a tiny todo CLI\r');
+  await term.until(/\[f\] feedback for .*\[a\] abort/);
+  const goal = registry.projectGoal(project.id);
+  term.type('\x1bOR');
+  await term.until(/Scranton \/ Activity/);
+  const activity = term.screen();
+  term.type('\x1bOS');
+  await term.until(/Scranton \/ Usage/);
+  const usage = term.screen();
+  term.type('\x1bOP');
+  await term.until(/\[f\] feedback for .*\[a\] abort/);
+  term.type('a\r');
+  await term.until(/Ask a question/);
+  const idle = term.screen();
+  term.type('\x04');
+  assert.equal(await done, 0);
+  assert.match(activity, new RegExp(`Run ${goal.runId}`));
+  assert.match(activity, /Team/);
+  assert.match(activity, /Build a tiny todo CLI/);
+  assert.match(usage, /Total tokens +[1-9]/);
+  assert.doesNotMatch(usage, /Earlier conversation/);
+  assert.match(idle, /Earlier conversation/);
+  assert.match(idle, /Pipeline/);
+  assert.match(idle, /Continue: \/goal resume/);
+  const afterExit = term.raw.slice(term.raw.lastIndexOf(LEAVE));
+  assert.ok(afterExit.includes('Resume this chat: scranton --project ' + project.id + ' --chat ' + chat.id));
+  assert.match(afterExit, new RegExp(`Inspect project goal: scranton goal status --data .* --project ${project.id}`));
 });

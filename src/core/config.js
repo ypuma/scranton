@@ -20,7 +20,9 @@ export const DEFAULT_TOOLS = {
   // Read-only by allowlist: no write/edit. bash can still modify files - see README "Security".
   oscar: ['read', 'grep', 'find', 'ls', 'bash'],
   hank: ['read', 'grep', 'find', 'ls', 'bash'],
-  angela: ['read', 'grep', 'find', 'ls', 'bash']
+  angela: ['read', 'grep', 'find', 'ls', 'bash'],
+  // request_access is added to every agent by the runtime.
+  pam: ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']
 };
 
 export class ConfigError extends Error {

@@ -15,15 +15,17 @@ export const relativeFile = (value) => isRelativeFile(value) ? value.toWellForme
 const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const array = (value) => Array.isArray(value) ? value : [];
 export function readTurns({ dataDir, projectId, chat, activeRunId, since = null, inspect = false, sibling = false, maxRuns = LIMITS.runs, redact = defaultRedact, budget = { bytes: LIMITS.readBytes } }) {
-  let rows, truncated, degraded = false, unread = 0;
+  let rows = [], truncated = false, degraded = false, unread = 0;
   const clean = (value, cap) => clip(redact(typeof value === 'string' ? value : ''), cap);
-  if (chat.engine !== 'pipeline') {
+  if (chat.mixed || chat.engine !== 'pipeline') {
     const source = listContextRuns(chat.hiveDir, { maxRuns, activeRunId, excludeRoot: (inspect || sibling) && !activeRunId && Boolean(readRunLease(chat.hiveDir)), budget });
     rows = source.runs; truncated = source.truncated; unread = source.unread; degraded = source.degraded;
-  } else {
-    const source = listPipelineHistoryRuns(dataDir, projectId, chat.id, { maxRuns }); truncated = source.truncated; unread = source.unread;
+  }
+  if (chat.mixed || chat.engine === 'pipeline') {
+    const source = listPipelineHistoryRuns(dataDir, projectId, chat.id, { maxRuns });
+    truncated ||= source.truncated; unread += source.unread;
     const scope = `projects/${projectId}/chats/${chat.id}/pipeline`;
-    rows = []; degraded = Boolean(source.degraded);
+    degraded ||= Boolean(source.degraded);
     for (const [index, id] of source.ids.entries()) {
       if (id === activeRunId) continue;
       if (budget.exhausted) { unread += source.ids.length - index; truncated = true; break; }
@@ -41,7 +43,13 @@ export function readTurns({ dataDir, projectId, chat, activeRunId, since = null,
         files: array(report?.changed_files).map((f) => f?.path), reply: reply && typeof reply.text === 'string' ? reply : null });
     }
   }
-  const all = rows.sort((a, b) => (a.startedAt ?? a.id).localeCompare(b.startedAt ?? b.id) || a.id.localeCompare(b.id)).map((r, i) => ({
+  rows.sort((a, b) => (a.startedAt ?? a.id).localeCompare(b.startedAt ?? b.id) || a.id.localeCompare(b.id));
+  if (rows.length > maxRuns) {
+    unread += rows.length - maxRuns;
+    rows = rows.slice(-maxRuns);
+    truncated = true;
+  }
+  const all = rows.map((r, i) => ({
     id: r.id.toWellFormed(), engine: r.engine, index: unread + i + 1, startedAt: date(r.startedAt), endedAt: date(r.endedAt), status: r.status,
     request: clean(r.request, LIMITS.request), outcome: clean(r.outcome, LIMITS.outcome).replace(/[\r\n\u2028\u2029]+/g, ' '),
     plan: array(r.plan).slice(0, LIMITS.plan).map((s) => ({ title: clean(s.title, LIMITS.planLine), status: clean(s.status, 80) })),

@@ -103,7 +103,7 @@ async function pair(req, res, code, sessions, failures, isClosing) {
 }
 
 // Forward dashboard operations explicitly. Account setup and agent definitions stay local.
-const STATIC = /^\/(?:index\.html|favicon\.ico|styles\.css|js\/[a-z0-9-]+\.js|fonts\/[A-Za-z0-9.-]+\.woff2|demo\/sample-events\.jsonl)$/;
+const STATIC = /^\/(?:index\.html|favicon\.ico|workspace-folds\.jpg|app\/(?:app\.js|app\.css|layer-slide\.css)|styles\.css|js\/[a-z0-9-]+\.js|fonts\/[A-Za-z0-9.-]+\.woff2|demo\/sample-events\.jsonl)$/;
 const PROJECT = /^\/api\/projects\/[a-z0-9][a-z0-9-]{0,39}(\/.*)$/;
 const CHAT = /^\/chats\/[a-z0-9][a-z0-9-]{0,39}(\/.*)$/;
 const ID = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';

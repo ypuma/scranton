@@ -9,14 +9,91 @@ Use the Team CLI, inspect durable workflow streams, and recover interrupted owne
 Run `node bin/scranton.js` (or `scranton`) with no arguments in a terminal to open a full-screen session in the current folder, like a chat in the desktop app. Each message is one run of `scranton pipeline` (or `scranton run` for the Team engine) in the same chat, and its output streams into the transcript. Without a terminal (piped input or output), `scranton` with no arguments still prints the short help.
 
 - **Project and data.** The session uses the desktop app's data folder (or `--data DIR`, or `SCRANTON_DATA`) and the project whose workspace holds the folder (`--workspace DIR` to pick another folder). Opening a session registers nothing; the first message registers the folder as a project if it is not one yet. `--project ID [--chat ID]` continues a project or chat. `--ascii` draws without Unicode box characters. Run options such as `--gates` or `--yes` belong on `scranton run` and `scranton pipeline`.
-- **Engine.** New chats use the Pipeline when its runtime is available, else the Team engine (the session says why). A continued chat keeps its engine.
-- **Input.** Enter sends; Alt+Enter, Ctrl+J or a trailing `\` adds a line; a paste is inserted and never sends by itself. Up and Down move between lines or through earlier inputs, Tab completes slash commands, PgUp and PgDn scroll the transcript.
-- **While a run works**, whatever you type and send goes to that run: plan and delivery approvals, tool approvals and the questions a run asks a human are answered in the same input box. Ctrl+C asks the run to stop. If it does not stop, Ctrl+\ quits the session without waiting and says how to inspect what was left behind (`scranton recover` with the chat's scope).
+- **Engine.** Each project message selects its engine independently. Pipeline can answer a question directly in the chat or propose an implementation plan. Requests for parallel milestones, specialist review gates or agent coordination select Team. Other requests use Pipeline when available and Team otherwise. Both engines receive bounded history from the same chat. For one-shot use, run `scranton auto "<request>" [--project ID --chat ID]`. Pass `--yes` to approve Pipeline gates without a terminal.
+- **Saved goal.** Start one with `/goal <objective>`. The welcome screen and `/status` show an unfinished goal. Use [`/goal status`](#goal-mode) for the evidence and next step. `/chats` labels goal chats so you can distinguish them from ordinary conversations.
+- **Session views.** Press Ctrl+P, type a view name, and press Enter to open Chat, Thinking, Activity, or Usage. Esc closes the picker. You can switch views during a run and keep your draft. To answer a running command from another view, press Enter to return to Chat, then Enter again to send. At the idle prompt you can also type `/chat`, `/thinking`, `/activity`, or `/usage`. Team and Task chats show reasoning as the provider emits it and keep recorded blocks after the run. Activity shows each agent’s current or last tool. Pipeline shows its published plan in Thinking and its phases, completed step count, and approval gate in Activity. Usage shows the displayed run’s recorded input and output tokens, model calls, cost when available, and a breakdown by role when recorded.
+- **Folders that cannot be a project.** In the home folder, a filesystem root or a folder that holds registered projects, the session registers nothing and each chat is a [task chat](tasks.md) for the Assistant (`scranton task`). `/pipeline`, `/team`, `/undo`, `/skills`, `/context` and `/dreaming` need a project folder there; on leaving, the session prints `scranton task "<instruction>" --chat C`.
+- **Input.** Enter sends; Alt+Enter, Ctrl+J or a trailing `\` adds a line; a paste is inserted and never sends by itself. Type `/` to see commands and keep typing to filter them. Up and Down highlight a match, Tab inserts it, and Esc dismisses the list. Type `/git ` to see Git actions. Enter submits the input. With the list closed, Up and Down move between lines or through earlier inputs. PgUp and PgDn scroll the transcript.
+- **While a run works**, whatever you type and send goes to that run: plan and delivery approvals, tool approvals and the questions a run asks a human are answered in the message composer. Ctrl+C asks the run to stop. If it does not stop, Ctrl+\ quits the session without waiting and says how to inspect what was left behind (`scranton recover` with the chat's scope).
 - **Leaving.** At the prompt, Ctrl+C clears the input; on an empty input a second Ctrl+C exits, as does Ctrl+D or `/exit`. On leaving, the session prints how to continue the chat: `scranton --project P --chat C`.
 
-Slash commands: `/help`, `/new` (the next message starts a new chat), `/pipeline` and `/team` (engine for new chats), `/chats`, `/resume <id>` (a unique id prefix is enough), `/undo` (Team chats), `/model`, `/status` (also lists each role's model), `/clear`, `/exit`. `/doctor`, `/accounts`, `/agents`, `/agent set-model|remove-model`, `/projects`, `/skills`, `/context` and `/dreaming` run the matching command, scoped to this project and chat when you give no `--data`/`--project`. `/login`, `/logout` and `/provider` leave the full-screen view while they run, then return after Enter.
+Slash commands: `/help`, `/new` (the next message starts a new chat), `/auto`, `/pipeline` and `/team` (routing for subsequent messages in this session), `/chats`, `/resume <id>` (a unique id prefix is enough), `/undo` (Team restore points), `/model`, `/status` (also lists each role's model), `/clear`, `/exit`. `/doctor`, `/accounts`, `/agents`, `/agent set-model|remove-model`, `/projects`, `/skills`, `/context` and `/dreaming` run the matching command, scoped to this project and chat when you give no `--data`/`--project`. `/login`, `/logout` and `/provider` leave the full-screen view while they run, then return after Enter.
 
 **Models per role.** `/model` opens a selector: pick a role (or "All roles"), then a model of a signed-in provider or Automatic (type to filter), then a thinking level (skipped for models without reasoning). Up/Down and PgUp/PgDn move, Enter selects, Esc or Left goes back, Ctrl+C closes. The text form does the same without the panel: `/model <role|all> PROVIDER/MODEL [THINKING]` or `/model <role|all> auto`, where a role is its id or name, or an unambiguous prefix (`dev`, `qa`, `planner`); `default` as THINKING clears the level. The choice is saved per role, the same setting as the desktop app's Agents panel and `scranton agent set-model`, and applies from the next run in both engines: Pipeline steps take the Planner's (plan), the Developer's (implement) and the QA Tester's (review) model; the gates are Team only. A model pinned by the environment or `scranton.config.json` cannot be changed here; "All roles" skips it and says so.
+
+## Project Git
+
+Open the **…** menu beside a project in the desktop sidebar and choose **Git**. Stage the files you want, choose **Review staged diff**, enter a message and select **Commit staged changes**. Select a hash in **Commit history** to see its message and patch. **Ask about commit** sends your question and up to 24 KB of that commit to the Planner’s configured model. It uses the same account as the Planner and requires no agent run or open chat.
+
+In the terminal session, use the same operations with `/git`. From the shell:
+
+```sh
+scranton git status
+scranton git stage "src/parser.js"
+scranton git diff staged
+scranton git commit "Handle empty input"
+scranton git log
+scranton git show HEAD
+scranton git ask HEAD "How does this change handle empty input?"
+```
+
+Git operates on the repository rooted in the current folder, `--workspace DIR`, or the workspace registered under `--project ID` (optionally with `--data DIR`). A project can be a linked worktree. Choose **Initialize repository** or run `scranton git init` to create a repository in a new project. Git must be on PATH. Commits use Git’s configured author, signing settings and hooks.
+
+Use `unstage <path>` to remove a file from the index while keeping its edits. `diff` shows unstaged tracked changes. `log` lists 30 commits at a time and prints the offset for the next page. Both `show` and `ask` accept a full or abbreviated commit hash. Large patches are marked where the excerpt ends.
+
+## Commands and engines
+
+The composer and terminal preview the automatic choice as you type. “Pipeline if available” means Scranton has yet to check the local engine. A Team-specific request skips that check. To see the decision and its reason from the shell without starting a run or registering a project, use `scranton auto "Split this into parallel milestones" --explain`. Add `--json` for `engine` and `reason`.
+
+| Command | Engine | Works in |
+| --- | --- | --- |
+| `scranton auto "<request>"` | [Automatic selection](pipeline.md#which-engine-to-use) between Pipeline and Team | a project |
+| `scranton pipeline "<task>"` | Pipeline: plan, edit, check, review, delivery approval | a project (the folder is registered once) |
+| `scranton goal "<objective>"` | Team milestones and final QA against a saved objective | a project (the folder is registered once) |
+| `scranton run "<request>"` | Team: Planner, Developer, gates, milestones | a project (`--data --project`) or `--workspace` |
+| `scranton task "<instruction>"` | Task: the Assistant alone, earlier turns of the chat as context | no project; a private folder per chat, the computer through access requests ([Tasks](tasks.md)) |
+| `scranton agent <id> "<task>"` | One agent alone, changes kept private | `--workspace` or a project |
+
+## Goal mode
+
+From the target project folder, give Scranton an outcome QA can check. The Planner splits the work into milestones. Once they pass, the QA Tester checks the integrated project against the original objective. Only a passing final verification completes the goal. A goal has its own Team chat and keeps the configured gates, sandbox, approvals and milestone limits. If the gate list omits the QA Tester, Scranton adds that gate.
+
+```sh
+scranton goal start "Preserve quoted fields and embedded newlines in CSV exports. Add regression tests." --expect-test "quotes=exports quoted fields" --expect-test "lines=preserves embedded newlines" --goal-tokens 250000
+scranton goal status --json
+scranton goal resume
+scranton goal undo-preview
+```
+
+- **Scope.** Start from the project folder or a subfolder, or pass `--workspace DIR` or `--project ID`. The first goal in an unregistered folder registers it. Use the same `--data DIR` on each command if you keep a separate registry. Each project can have one unfinished goal.
+- **Progress.** From another terminal, run `scranton goal status` for the number of passed milestones, the gates that verified them, outstanding findings, the last meaningful progress and the next step. Both status and completion show cumulative attempts and recorded tokens. Use `--json` for run IDs, reports, per-role `openChecks` on milestones and the final QA checklist. A project with no goal returns JSON `null`.
+- **Evidence.** To pass, each gate must give a report and a single closing verdict on its own line. When a report includes a structured checklist, every check needs a unique ID, a status and evidence. Failed checks send the work back for repair. A blocker, invalid checklist or missing earlier unresolved ID prevents approval. A later report must explicitly recheck the same ID. Plain text reports still work when there are no unresolved IDs.
+- **Required tests.** On start, repeat `--expect-test "ID=TEST NAME"` for up to 30 unique check IDs. Use the exact, case-sensitive Node test title, without the enclosing suite name. The title must be 1–240 characters. IDs allow 1–120 ASCII letters, digits, underscores, dots, colons or hyphens. The mapping stays fixed on resume. Final QA must report each ID and cite a successful shell request whose Node spec or TAP output shows that test passing. A different passing test, skipped test, suite heading, truncated result or inspection alone cannot satisfy it. If a large suite gets clipped, ask QA to rerun a narrower selection. Review the assertions as well. A matching title cannot establish what the test covers.
+- **Final QA tools.** A check labelled `(shell #1)` cites the first shell request during final verification. Status shows the exit code and any recognized Node test totals. A cited command that failed, was never observed or reported no passing tests cannot support a pass. `inspection only` identifies explicit inspection. `report only` means the check has no linked command. Scripted runs are labelled.
+- **Desktop and web.** On the local dashboard, expand the project and choose **View goal**. See the objective, open checks, next steps and recorded usage across attempts. **Open goal chat** takes you to the conversation. Review the suggested terminal commands before running them. **Preview undo** [checks the files](restore-points.md#preview-a-goal) without changing them.
+- **Stop and resume.** Press Ctrl+C to stop the active attempt. A later `scranton goal resume` uses the saved plan and skips milestones whose evidence still applies. Changes to the project snapshot or gate configuration trigger gate revalidation. Scranton inspects retained Developer worktrees and carries applicable edits into fresh checkouts for QA. If edits conflict or a tool may have affected something outside the checkout, inspect the reported outcome before resuming with `--acknowledge-uncertain`. Use `--feedback "…"` to carry your findings or direction into the next attempt. Explicit Team execution flags carry forward and can be overridden on resume.
+- **Goal token budget.** Optionally set `--goal-tokens N` on start. Scranton totals recorded input and output tokens for planning, development, gates and final QA across attempts and processes. It checks the ceiling before each new model request or tool call. Requests already in flight can put recorded usage over the ceiling. Status identifies missing or incomplete usage, including interrupted requests whose usage was unavailable. Use `scranton goal resume --extend-tokens N` to add to the saved limit. Milestone limits and tool approvals continue to apply.
+- **Retries.** After a failing final QA report, the Team gets a repair milestone based on the findings. Further automatic repairs require a changed project snapshot and evidence that the earlier failures narrowed. Reworded findings retain their check IDs. Start and resume allow up to three attempts per invocation by default. Use `--attempts 1` to stop after one, or choose a limit up to 10.
+- **Finish or retire.** Resuming a completed goal prints its result. To retire an unfinished goal, stop its active run first, then use `scranton goal abandon`. The chat and integrated changes are kept. If status shows `owned`, use the printed recovery command to inspect the previous process.
+
+To inspect a cited command in `goal status --json`, find the check's `testResult.runId` and match its `seq` to an `agent_tool` event in that run's journal. The last ten shell requests are also in `finalQA.shell.recent`. Missing counts mean Scranton could not identify a single Node spec or TAP summary. A missing exit code can mean the tool was denied before launch. See [the verification rules](../EVENTS.md#goal-mode).
+
+### Using goals in a session
+
+The following examples use the current project. Use `/goal <objective>` for plain text or `/goal start [options] -- <objective>` to set a budget or limit attempts. Everything after `--` is literal, including apostrophes and option names.
+
+```text
+/goal start --goal-tokens 50000 --attempts 1 -- Fix the CLI's --help output and test it
+/goal status
+/goal status --json
+/goal undo-preview
+/goal resume --feedback "The expected help text is in docs/cli.md"
+/goal resume --extend-tokens 20000 --attempts 1
+```
+
+Choose the resume action that addresses the pause. If a command outcome is uncertain, inspect it first. Then use `/goal resume --acknowledge-uncertain --feedback "What you verified"`. Use `/goal abandon` to retire the goal.
+
+The session header and live views follow the goal's Team run. When it ends, the previous chat and engine return. `/resume <id>` opens a conversation. Use `/goal resume` to continue the saved objective. Leaving the session prints a separate inspection command for an unfinished goal.
 
 ## Run options
 

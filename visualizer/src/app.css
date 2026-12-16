@@ -40,6 +40,15 @@
   }
 }
 
+@layer astryx-theme {
+  #goal-panel { overflow-wrap: anywhere; }
+  #goal-objective, #goal-report { white-space: pre-wrap; }
+  #goal-panel :is([data-goal-status="passed"], [data-goal-status="success"], [data-goal-status="complete"]) { color: var(--color-text-success); }
+  #goal-panel [data-goal-status="failed"] { color: var(--color-text-error); }
+  #goal-panel :is([data-goal-status="running"], [data-goal-status="active"]) { color: var(--color-text-info); }
+  #goal-panel :is([data-goal-status="paused"], [data-goal-status="owned"]) { color: var(--color-text-warning); }
+}
+
 /* The desktop shell draws its window controls in the top bar (public/styles.css): an island's drawer opens below
    the bar with its shadow kept off it, a dialog keeps as far from it as the shadow reaches, and the backdrop dims
    the bar up to the controls only, as for the older dialogs. */
@@ -86,8 +95,75 @@
   }
 }
 
+@layer astryx-theme {
   .rail-sec-head h3 { font-family: inherit; font-size: var(--fs); font-weight: 600; line-height: inherit; color: var(--text); }
   .section-head h2, .lanes-head h3 { font-family: inherit; font-size: var(--fs-m); font-weight: 600; line-height: inherit; color: var(--text); }
   .board-col-head h3 { font-family: inherit; font-size: var(--fs-s); font-weight: 600; line-height: inherit; color: var(--text-2); }
 }
+
+@layer astryx-theme {
+  .topbar .wordmark { font-size: 1.15rem; color: var(--text); font-weight: 650; }
+  .astryx-side-nav.sidebar { background: var(--panel); }
+  #nav-title, #nav-tasks-title { color: var(--lilac); font-size: var(--fs); }
+  .viewbar .bar-btn[aria-pressed="true"] { background: var(--selection); color: var(--lilac); }
+  #tasks, #projects, #nav-status { padding-inline: var(--s1); }
+  #tasks-empty, #nav-empty { line-height: 1.55; }
+  #projects [data-toggle] svg:first-child { color: var(--lilac); }
+  .sidebar [aria-current="page"] { background: var(--selection); color: var(--text); }
+
+  .thread-identity { flex: 1 1 16rem; min-width: 0; }
+  .thread-title-row, .thread-title-row h1 { min-width: 0; }
+  #thread-project, #thread-kind { color: var(--lilac); font-weight: 600; }
+  #thread-title, #thread-empty-title { letter-spacing: -0.035em; line-height: 1.12; }
+  #thread-rename { color: var(--text-2); }
+  #thread[data-welcome] {
+    position: relative; isolation: isolate; overflow: hidden;
+    margin: var(--s5) var(--gutter) 0; padding: clamp(1.25rem, 3.5vw, 3rem);
+    border: 1px solid var(--line); border-radius: 1.25rem;
+    background: var(--hero-ink);
+  }
+  #thread[data-welcome]::before {
+    content: ""; z-index: -1; position: absolute; inset: 0;
+    background: var(--workspace-art) right center / cover no-repeat;
+    mask-image: linear-gradient(90deg, transparent 26%, rgba(0,0,0,.18) 49%, black 84%);
+    pointer-events: none;
+  }
+  #thread[data-welcome] .thread-head { align-content: center; min-height: 8rem; }
+  #thread[data-welcome] .thread-title-row { flex-wrap: wrap; }
+  #thread[data-welcome] :is(#thread-title, #thread-empty-title) { font-size: clamp(1.65rem, 3.5vw, 3rem); }
+  #thread[data-welcome] .thread-identity, #thread-empty { max-width: min(64%, 42rem); }
+  #thread[data-welcome]:has(#thread-empty) .thread-head { min-height: 0; }
+  #thread[data-welcome] .thread-title-row:empty,
+  #thread[data-welcome] .thread-head:has(.thread-identity:empty),
+  #thread[data-welcome] > :has(> #thread-status:empty) { display: none; }
+  #thread-empty-detail { color: var(--text-2); }
+  #thread-empty-accounts { margin-top: var(--s2); line-height: 1.55; }
+  .compose-box { border: 1px solid var(--line-strong); border-radius: 1rem; background: var(--panel-2); padding: var(--s2); }
+  .compose-box:focus-within { border-color: var(--lilac); }
+  .compose-box .astryx-text-area { background: transparent; border-color: transparent; box-shadow: none; }
+  .compose-box #followup-text { background: transparent; }
+  .compose-tools { padding: 0 var(--s1) var(--s1); }
+  #followup-options { margin-right: auto; }
+  #followup-send { padding-inline: var(--s4); }
+  #context-line { align-self: flex-start; }
+  .prompt-suggestions { margin-block: var(--s2); }
+  .prompt-suggestions button { color: var(--lilac); background: var(--panel); border: 1px solid var(--line); border-radius: 999px; }
+  #f-engine { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); }
+  #f-engine .astryx-radio-list-item {
+    align-items: flex-start; border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--panel-2); padding: var(--s3); min-width: 0;
+  }
+  #f-engine .astryx-radio-list-item:has(input:checked) { border-color: var(--lilac); background: var(--selection); }
+  #f-engine .astryx-radio-list-item:focus-within { outline: 2px solid var(--lilac); outline-offset: 2px; }
+  @media (max-width: 600px) {
+    #f-engine { grid-template-columns: 1fr; }
+    #thread[data-welcome] { margin-top: var(--s3); padding: var(--s4); }
+    #thread[data-welcome] .thread-head { min-height: 6rem; }
+    #thread[data-welcome] .thread-identity, #thread-empty { max-width: 90%; }
+    #thread[data-welcome]::before { mask-image: linear-gradient(90deg, transparent 12%, rgba(0,0,0,.12) 48%, rgba(0,0,0,.72) 100%); }
+  }
+  @media (forced-colors: active) {
+    #thread[data-welcome]::before { display: none; }
+    .compose-box:focus-within { outline: 1px solid Highlight; }
+  }
 }

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { nodeTestResults } from './suite-results.js';
 import { errorTail } from '../redact.js';
 import { errorMessage, errorRecord } from './redaction.js';
 import path from 'node:path';
@@ -24,6 +25,7 @@ export function describeTool(tool, args, root) {
   }
   const verbs = { read: 'Reading', write: 'Writing', edit: 'Editing', ls: 'Listing' };
   if (verbs[tool]) return { tool, activity: `${verbs[tool]} ${file || (tool === 'ls' ? '.' : 'a file')}`, detail: file || (tool === 'ls' ? '.' : ''), targetFile: file || null, command: null };
+  if (tool === 'agent_chat') return { tool, activity: 'Sending agent chat', detail: oneLine(args?.to), targetFile: null, command: null };
   if (['bash', 'powershell'].includes(tool)) return { tool, activity: `Running ${clip(command, 60) || 'a command'}`, detail: command, command: command || null, targetFile: null };
   return { tool, activity: tool === 'grep' ? (pattern ? `Searching for ${clip(pattern, 40)}` : 'Searching...') : tool === 'find' ? (pattern ? `Finding ${clip(pattern, 40)}` : 'Finding files...') : `Using ${tool}`, detail: pattern || file || command, targetFile: null, command: null };
 }
@@ -35,7 +37,8 @@ export async function runAgentWorkflow(wf, input, deps) {
   const started = await wf.now();
   const sessionId = input.sessionId ?? await wf.randomUUID();
   const messages = [...input.messages];
-  let history = messages, last = null, failure = null, turns = 0, contextTokens = null;
+  let history = messages, last = null, failure = null, turns = 0, contextTokens = null, reportedUsage = false;
+  let shellRequests = 0;
   const usage = { input: 0, output: 0, cost: 0 };
   const state = async (phase, detail) => wf.setEvent('agent_state', { phase, detail, ts: new Date(await wf.now()).toISOString() });
   const append = async (message) => {
@@ -45,8 +48,11 @@ export async function runAgentWorkflow(wf, input, deps) {
   };
   const account = (message) => {
     const u = messageUsage(message);
-    if (u) for (const key of ['input', 'output', 'cost']) usage[key] += u[key];
-    deps.onAccountUsage?.({ ...usage });
+    if (u && (!deps.onUsageMissing || u.input || u.output)) {
+      reportedUsage = true;
+      for (const key of ['input', 'output', 'cost']) usage[key] += u[key];
+    }
+    if (reportedUsage || !deps.onUsageMissing) deps.onAccountUsage?.({ ...usage });
   };
   const request = async (name, context) => {
     await state('thinking', { step: name });
@@ -58,35 +64,42 @@ export async function runAgentWorkflow(wf, input, deps) {
         for (const part of pending) await wf.writeStream('output', { v: 1, step: name, attempt, seq: seq++, ...part });
         pending = []; flushed = Date.now();
       };
-      const stream = deps.llm.stream(input.model, context, { signal, reasoning: input.thinking, cacheKey: sessionId });
-      for await (const event of stream) {
-        if (event.type === 'start') deps.onLive?.({ type: 'message_start', message: event.partial });
-        else if (event.type === 'done' || event.type === 'error') deps.onLive?.({ type: 'message_end',
-          discard: event.type === 'error' && event.reason !== 'aborted' && !signal.aborted,
-          message: errorMessage(event.message ?? event.error, errorEnv) });
-        else deps.onLive?.({ type: 'message_update', message: event.partial, assistantMessageEvent: event });
-        if (event.type === 'error') await wf.writeStream('output', { type: 'error', step: name, attempt,
-          message: errorTail((event.message ?? event.error)?.errorMessage ?? (event.message ?? event.error)?.error?.message ?? 'LLM request failed', errorEnv) });
-        if (event.type === 'text_delta' || event.type === 'thinking_delta') {
-          const kind = event.type === 'text_delta' ? 'text' : 'thinking';
-          if (pending.at(-1)?.kind === kind) pending.at(-1).delta += event.delta;
-          else pending.push({ kind, delta: event.delta });
-          if (Date.now() - flushed >= 100) await flush();
+      deps.beforeRequest?.();
+      try {
+        const stream = deps.llm.stream(input.model, context, { signal, reasoning: input.thinking, cacheKey: sessionId });
+        for await (const event of stream) {
+          if (event.type === 'start') deps.onLive?.({ type: 'message_start', message: event.partial });
+          else if (event.type === 'done' || event.type === 'error') deps.onLive?.({ type: 'message_end',
+            discard: event.type === 'error' && event.reason !== 'aborted' && !signal.aborted,
+            message: errorMessage(event.message ?? event.error, errorEnv) });
+          else deps.onLive?.({ type: 'message_update', message: event.partial, assistantMessageEvent: event });
+          if (event.type === 'error') await wf.writeStream('output', { type: 'error', step: name, attempt,
+            message: errorTail((event.message ?? event.error)?.errorMessage ?? (event.message ?? event.error)?.error?.message ?? 'LLM request failed', errorEnv) });
+          if (event.type === 'text_delta' || event.type === 'thinking_delta') {
+            const kind = event.type === 'text_delta' ? 'text' : 'thinking';
+            if (pending.at(-1)?.kind === kind) pending.at(-1).delta += event.delta;
+            else pending.push({ kind, delta: event.delta });
+            if (Date.now() - flushed >= 100) await flush();
+          }
         }
+        await flush();
+        const result = await stream.result();
+        if (result.stopReason === 'error' || result.stopReason === 'aborted') {
+          throw Object.assign(new Error(result.errorMessage ?? 'LLM request failed'), { transient: result.error?.transient === true,
+            name: result.error?.code === 'CONTEXT_WINDOW_EXCEEDED' || result.error?.status === 413 ? 'AgentContextWindowExceeded' : 'Error' });
+        }
+        return result;
+      } catch (error) {
+        await deps.onUsageMissing?.();
+        throw error;
       }
-      await flush();
-      const result = await stream.result();
-      if (result.stopReason === 'error' || result.stopReason === 'aborted') {
-        throw Object.assign(new Error(result.errorMessage ?? 'LLM request failed'), { transient: result.error?.transient === true,
-          name: result.error?.code === 'CONTEXT_WINDOW_EXCEEDED' || result.error?.status === 413 ? 'AgentContextWindowExceeded' : 'Error' });
-      }
-      return result;
     }, { name, retries: { maxAttempts: 5, intervalSeconds: input.retrySeconds, backoffRate: 2, shouldRetry: e => e.transient === true && !signal.aborted } });
     account(response);
     await wf.runStep(async () => {
       if (!name.startsWith('compact:')) await deps.onAssistantMessage?.(textOf(response), response.content.some(b => b.type === 'toolCall'));
       const u = messageUsage(response);
-      if (u) await deps.onUsage?.({ model: response.model ?? input.model.id, usage: u });
+      if (u && (!deps.onUsageMissing || u.input || u.output)) await deps.onUsage?.({ model: response.model ?? input.model.id, usage: u });
+      else await deps.onUsageMissing?.();
     }, { name: `${name}:callbacks` });
     return response;
   };
@@ -122,6 +135,7 @@ export async function runAgentWorkflow(wf, input, deps) {
       const calls = last.content.filter(b => b.type === 'toolCall');
       for (const [index, call] of calls.entries()) {
         const name = `tool:${turn}:${index}`;
+        if (deps.beforeTool) await wf.runStep(() => deps.beforeTool(), { name: `${name}:budget` });
         let approved = true, reply = null;
         const accessRequest = call.name === 'request_access' ? await wf.runStep(() => {
           try {
@@ -148,6 +162,7 @@ export async function runAgentWorkflow(wf, input, deps) {
         await state('tool_call', { tool: call.name, callId: call.id });
         let result = await wf.runStep(async () => {
           signal.throwIfAborted();
+          deps.beforeTool?.();
           deps.onLive?.({ type: 'tool_execution_start', toolCallId: call.id, toolName: call.name, args: call.arguments });
           await deps.onTool?.(describeTool(call.name, call.arguments, input.cwd));
           const output = call.name === 'request_access' && accessRequest?.error ? { content: accessRequest.error, isError: true } : approved || call.name === 'request_access' ? await runTool(call.name, call.arguments, {
@@ -160,12 +175,20 @@ export async function runAgentWorkflow(wf, input, deps) {
           return output;
         }, { name, atMostOnce: ['bash', 'powershell', 'agent_chat', ...ORCHESTRATION_TOOLS].includes(call.name) });
         if (call.name === 'request_access' && result?.details?.decision === 'granted') deps.access.observe('access_decision', result.details);
-        if (result?.status === 'interrupted') result = { content: 'Command interrupted; its outcome is unknown. Do not automatically repeat it.', isError: true };
+        const interrupted = result?.status === 'interrupted';
+        if (interrupted) result = { content: 'Command interrupted; its outcome is unknown. Do not automatically repeat it.', isError: true };
         await wf.runStep(async () => {
           deps.onLive?.({ type: 'tool_execution_end', toolCallId: call.id, toolName: call.name, isError: !!result.isError, result: result.isError ? errorRecord(result, errorEnv) : result });
-          await deps.onToolEnd?.({ tool: call.name, isError: !!result.isError });
+          const exitCode = result.details?.exitCode;
+          const summary = Number.isInteger(exitCode) && nodeTestResults(result.content, input.numberShellRequests && !result.details.truncated);
+          await deps.onToolEnd?.({ tool: call.name, isError: !!result.isError,
+            uncertain: signal.aborted || interrupted || result.details?.ack?.delivery === 'unknown',
+            ...(input.numberShellRequests && result.details?.truncated && { truncated: true }),
+            ...(Number.isInteger(exitCode) ? { exitCode } : {}), ...summary });
         }, { name: `${name}:end` });
-        await append({ role: 'toolResult', toolCallId: call.id, toolName: call.name, content: result.content, isError: !!result.isError });
+        const numbered = input.numberShellRequests && (call.name === 'bash' || call.name === 'powershell');
+        const content = numbered ? `[shell #${++shellRequests}]\n${result.content}` : result.content;
+        await append({ role: 'toolResult', toolCallId: call.id, toolName: call.name, content, isError: !!result.isError });
       }
       const tokens = last.usage?.totalTokens || ['input', 'output', 'cacheRead', 'cacheWrite'].reduce((n, key) => n + (last.usage?.[key] ?? 0), 0);
       contextTokens = tokens;
@@ -189,7 +212,7 @@ export async function runAgentWorkflow(wf, input, deps) {
     try { await state('done', errorRecord(failure, errorEnv)); await wf.closeStream('output'); await wf.closeStream('history'); } catch (error) { if (!failure) throw error; }
   }
   const text = textOf(last);
-  return { ok: !failure, text, keyword: failure ? null : extractKeyword(text, input.keywords ?? KEYWORDS[input.agentId] ?? []), usage,
+  return { ok: !failure, text, keyword: failure ? null : extractKeyword(text, input.keywords ?? KEYWORDS[input.agentId] ?? []), usage: reportedUsage || !deps.onUsageMissing ? usage : undefined,
     exitCode: failure ? 1 : 0, durationMs: await wf.now() - started, failure, sessionId, cleanupComplete: true,
     contextTokens, contextWindow: input.model?.contextWindow ?? null, turns };
 }

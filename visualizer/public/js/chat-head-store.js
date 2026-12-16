@@ -7,10 +7,11 @@ import { createPartsStore } from './parts-store.js';
 const INITIAL = {
   // shown: the header is on screen; chat: a chat is (the names, the picker and the banner belong to one)
   thread: { shown: false, chat: false },
-  name: { project: '', projectTitle: '', title: '', state: '', loud: false, rename: false },
+  // task: a task chat, named as one (it has no project); host: what is said while it runs on this computer
+  name: { project: '', projectTitle: '', title: '', state: '', loud: false, rename: false, task: false, host: '' },
   picker: { shown: false, choices: [], value: 'live', disabled: true, title: '' },
-  // the empty state: { title, detail, action: label or '', accounts: nobody is signed in }
-  empty: { shown: false, title: '', detail: '', action: '', accounts: false },
+  // the empty state: { title, detail, action: label or '', alt: a second action's label or '', accounts: nobody is signed in }
+  empty: { shown: false, title: '', detail: '', action: '', alt: '', accounts: false },
   banner: { shown: false, detail: '', title: '' },
   status: { text: '', tone: '' },
   // offered: a chat whose engine has a Chat view; dash: what its second view is called

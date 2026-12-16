@@ -333,7 +333,7 @@ test('a scoped stream whose server never answers is aborted after the connect ti
 test('the sidebar, chat header and dialogs keep their labels and bounds', () => {
   const html = readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
   assert.match(html, /<div class="island-contents" id="sidebar-island"><\/div>/);
-  assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /<SideNav id="sidebar" className="sidebar" hidden=\{!s\.shown\} aria-label=\{undefined\} aria-labelledby="nav-title"/, 'the sidebar waits for /api/projects');
+  assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /<SideNav id="sidebar" className="sidebar" hidden=\{!s\.shown\} aria-label=\{undefined\} aria-labelledby=\{s\.tasks \? 'nav-tasks-title nav-title' : 'nav-title'\}/, 'the sidebar waits for /api/projects; with task chats the Tasks title labels it too');
   assert.match(readFileSync(path.join(PUBLIC, 'js', 'nav.js'), 'utf8'), /setView\(\{ shown: show \}\);/);
   // a column of the shell, as tall as the window under the top bar (Astryx alone would size it to a shell without a fixed height)
   assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'app.css'), 'utf8'), /\.astryx-side-nav\.sidebar \{ height: calc\(100vh - var\(--topbar-h\)\); \}/);

@@ -125,8 +125,8 @@ export function createDreamingReflectionSources({ dataDir, projectId, env = proc
     for (const chatId of chats) try {
       const root = `${scope}/chats/${chatId}`, meta = read(`${root}/chat.json`, budget).value;
       if (meta.id !== chatId || meta.projectId !== projectId || meta.demo || meta.internal) fail();
-      if (meta.engine === 'pipeline') for (const run of entries(`${root}/pipeline/runs`)) { try { pipeline(`${root}/pipeline/runs/${run}`, run); } catch { excluded(); } }
-      else {
+      if (meta.mixed || meta.engine === 'pipeline') for (const run of entries(`${root}/pipeline/runs`)) { try { pipeline(`${root}/pipeline/runs/${run}`, run); } catch { excluded(); } }
+      if (meta.mixed || meta.engine !== 'pipeline') {
         if (path.resolve(meta.hiveDir ?? '') !== path.join(base, root, 'hive')) fail();
         for (const run of entries(`${root}/hive/runs`)) { try { team(`${root}/hive`, run); } catch { excluded(); } }
         try { team(`${root}/hive`); } catch (e) { if (e.code !== 'ENOENT') excluded(); }
