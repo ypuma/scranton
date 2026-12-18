@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { condensedTurn, detailedTurn } from '../../src/core/context/pack.js';
 import { readTurns } from '../../src/core/context/turns.js';
 import { listRuns, listContextRuns } from '../../src/core/thread.js';
 
@@ -85,4 +86,34 @@ test('derived requests retain 32768 characters with whole-pair clipping in both 
     else { f.write('runs/longrequest/status.json', { status: 'succeeded', created_at: '2026-01-01' }); f.write('runs/longrequest/run.json', { task: request }); }
     const turn = readTurns(f.scope).turns[0]; assert.equal(turn.request, 'q'.repeat(32767)); assert.ok(turn.request.isWellFormed());
   }
+});
+
+test('an integration summary supersedes private write attempts, even if it is empty', t => {
+  for (const paths of [[], ['new/name.js', 'old/name.js']]) {
+    const f = fixture(t);
+    const events = journal('run1', 'Rename').trim().split('\n').map(JSON.parse);
+    events.at(-1).integrated = { total: paths.length ? 35 : 0, paths };
+    f.write('events.jsonl', events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const turn = readTurns(f.scope).turns[0];
+    assert.deepEqual(turn.files, paths);
+    assert.equal(turn.integratedCount, paths.length ? 35 : 0);
+    for (const pack of [detailedTurn, condensedTurn]) {
+      const shown = pack(turn);
+      assert.doesNotMatch(shown, /src\/a.js|gate.js/);
+      if (paths.length) {
+        assert.match(shown, /integrated/i);
+        assert.match(shown, /33 (more|omitted)/);
+      } else assert.match(shown, /no net.*integrated|0.*integrated/i);
+    }
+  }
+});
+
+test('a malformed integration record cannot supply absolute, control or traversal paths to context', t => {
+  const f = fixture(t);
+  const events = journal('run1', 'Rename').trim().split('\n').map(JSON.parse);
+  events.at(-1).integrated = { total: 4, paths: ['/home/example', '../project', 'a\nb', 'ok.js'] };
+  f.write('events.jsonl', events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const turn = readTurns(f.scope).turns[0];
+  assert.deepEqual(turn.files, ['ok.js']);
+  assert.equal(turn.integratedCount, 4);
 });

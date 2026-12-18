@@ -101,15 +101,22 @@ test('a late file comparison cannot reopen a preview after another chat starts',
 
 test('goal drawer shows evidence, recovery and reverse undo without a write action', { skip: islandsSkip }, async () => {
   const { act, mountGoal } = await loadIsland('goal/index.jsx');
+  const shown = structuredClone(goal);
+  shown.finalQA.checks.push(
+    { id: 'headers', status: 'blocked', evidence: 'Ambiguous output', testName: 'exports headers', testMatched: false,
+      testRun: 2, testResult: { runId: 'second', seq: 46, status: 'ok', exitCode: 0, testReport: 'untyped', tests: { total: 3, passed: 3 } } },
+    { id: 'sample', status: 'passed', evidence: 'Returns a row',
+      testRun: 3, testResult: { runId: 'second', seq: 49, status: 'ok', exitCode: 0 } },
+  );
   const urls = [];
   const store = createGoalStore(async url => {
     urls.push(url);
-    return url.endsWith('/undo-preview') ? { preview } : { goal };
+    return url.endsWith('/undo-preview') ? { preview } : { goal: shown };
   });
   const text = () => document.body.textContent;
   await act(async () => { mountGoal(host('goal'), { store }); await store.open(project); });
   for (const fragment of ['Quote <fields> in CSV', '1,280', '720', 'incomplete', 'Command interrupted', 'Inspect the checkout',
-    '--acknowledge-uncertain', 'Empty field', 'handles a comma', 'handles an empty cell', 'Shell #1', 'event 42', '1/1 test passed', 'output truncated', 'Inspection only']) {
+    '--acknowledge-uncertain', 'Empty field', 'handles a comma', 'handles an empty cell', 'Shell #1', 'event 42', '1/1 test passed', 'output truncated', 'Inspection only', 'Ambiguous titles', '--test-reporter=tap', 'Exit code only']) {
     assert.ok(text().includes(fragment), fragment);
   }
   assert.ok(!document.querySelector('fields'));
@@ -124,4 +131,86 @@ test('goal drawer shows evidence, recovery and reverse undo without a write acti
   assert.match(text(), /backup is no longer available/);
   assert.equal(buttons().some(b => /^(Restore|Undo|Resume)$/.test(b.textContent.trim())), false);
   await act(async () => store.close());
+});
+
+test('unavailable goal poll preserves the last report and disables stale file comparisons until recovery', async () => {
+  let offline = false, compared = 0;
+  const store = createGoalStore(async url => {
+    if (url.endsWith('undo-preview')) { compared++; return { preview }; }
+    if (offline) throw Error('Read interrupted');
+    return { goal: structuredClone(goal) };
+  });
+  const poll = () => store.projects({ projects: [project] });
+  await store.open(project);
+  await store.preview();
+  offline = true;
+  await poll();
+  assert.equal(store.snapshot().goal?.runId, goal.runId);
+  assert.match(store.snapshot().stale, /interrupted/);
+  assert.equal(store.snapshot().preview, null);
+  await store.preview();
+  assert.equal(compared, 1);
+  await store.projects(null);
+  assert.equal(store.snapshot().project, project.id);
+  offline = false;
+  await poll();
+  assert.equal(store.snapshot().stale, '');
+  assert.equal(store.snapshot().error, '');
+  await store.preview();
+  assert.equal(compared, 2);
+});
+
+test('preview pagination belongs to its run and resets on invalidation', async () => {
+  const full = { ...preview, attempts: preview.attempts.map(row => ({ ...row,
+    files: Array.from({ length: 60 }, (_, i) => ({ path: row.runId + i, action: 'restore' })) })) };
+  const store = createGoalStore(async url => url.endsWith('undo-preview') ? { preview: full } : { goal });
+  await store.open(project);
+  await store.preview();
+  store.moreFiles('first');
+  assert.equal(store.snapshot().visibleFiles.first, 100);
+  assert.equal(store.snapshot().visibleFiles.second, undefined);
+  await store.projects({ projects: [project] });
+  assert.equal(store.snapshot().visibleFiles.first, 100);
+  await store.refresh();
+  assert.deepEqual(store.snapshot().visibleFiles, {});
+});
+
+test('an unchanged poll keeps the exact view, while a changed terminal attempt updates once', async () => {
+  let calls = 0;
+  const store = createGoalStore(async () => { calls++; return { goal: structuredClone(goal) }; });
+  await store.open(project);
+  const old = store.snapshot();
+  await store.projects({ projects: [project] });
+  assert.ok(store.snapshot() === old);
+  assert.equal(calls, 2);
+  let count = 0;
+  const terminal = createGoalStore(async () => {
+    count++;
+    return { goal: { ...goal, status: 'complete', runId: count === 1 ? 'second' : 'third' } };
+  });
+  await terminal.open(project);
+  const newer = { projects: [{ ...project, chats: [{ ...project.chats[0], runs: 3 }] }] };
+  await terminal.projects(newer);
+  await terminal.projects(newer);
+  assert.equal(terminal.snapshot().goal.runId, 'third');
+  assert.equal(count, 2);
+});
+
+test('a replaced goal cancels the previous read even before the initial response', async () => {
+  const slow = Promise.withResolvers();
+  let signal;
+  const store = createGoalStore(async (url, options) => {
+    if (!signal) { signal = options?.signal ?? {}; return slow.promise; }
+    return { goal: { ...goal, chatId: 'new' } };
+  });
+  const loading = store.open(project);
+  await store.projects({ projects: [{ ...project, goalChatId: 'new' }] });
+  slow.resolve({ goal });
+  await loading;
+  assert.equal(signal.aborted, true);
+  assert.equal(store.snapshot().goal.chatId, 'new');
+});
+
+test('older goal snapshots can omit the expected test mapping', () => {
+  assert.deepEqual(goalChecks({ ...goal, expectedTests: undefined }).open.map(c => c.id), ['quotes', 'escape']);
 });

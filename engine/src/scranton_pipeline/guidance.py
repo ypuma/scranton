@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from scranton_pipeline.errors import EngineError, FailureClass
-from scranton_pipeline.observability import _rows
+from scranton_pipeline.observability import iter_rows
 from scranton_pipeline.procedure import Graph, digest, load, render
 from scranton_pipeline.state import PipelineState
 
@@ -60,5 +60,8 @@ def pinned(run_dir: Path, enabled: bool) -> Graph | None:
 def status(run_dir: Path, enabled: bool, identity: dict[str, Any]) -> dict[str, Any]:
     if not enabled:
         return {"enabled": False, "name": None, "digest": None, "situation": None}
-    recent = next((r["data"]["situation"] for r in reversed(_rows(run_dir / "events.jsonl")) if r.get("type") == "procedure"), None)
+    recent = None
+    for row in iter_rows(run_dir / "events.jsonl"):
+        if row.get("type") == "procedure":
+            recent = row.get("data", {}).get("situation")
     return {"enabled": True, "name": identity.get("name"), "digest": identity.get("digest"), "situation": recent}

@@ -43,11 +43,13 @@ test('team form, Options, gates and models; the trusted host brings its acknowle
   const pipe = createPipelineFormStore();
   const stub = { setHumanWhere() {}, setRunMode() {} };
   const panel = createControlPanel({ dashboard: stub, pipeline: stub, lanes: stub, models: picker, pipelineForm: pipe, getState: () => createState(), url: (s) => `/api/projects/core/chats/a/${s}` });
-  t.after(() => panel.setMode('demo'));
+  t.after(() => act(async () => { panel.closeRun(); panel.setMode('demo'); await sleep(350); }));
   const run = (fn) => act(async () => { await fn(); await sleep(40); });
   await act(async () => { mountRun(host('run'), { form: panel.runForm, picker, pipe, onSubmit: panel.submitRun }); });
-  panel.setMode('live');
+  await run(() => panel.setMode('live'));
   await run(() => panel.refresh());
+  document.getElementById('new-run').tabIndex = 0;
+  document.getElementById('new-run').focus();
 
   await run(() => panel.openRun());
   assert.equal(document.querySelector('#run-dialog')?.open, true);
@@ -60,6 +62,15 @@ test('team form, Options, gates and models; the trusted host brings its acknowle
 
   await run(() => panel.runForm.setOptions(true));
   assert.equal($('f-workspace').value, '/work/core');
+  await run(() => panel.runForm.set('demo', true));
+  assert.match($('f-demo-state').textContent, /writes sample files in the selected workspace/);
+  await run(() => panel.runForm.set('demo', false));
+  assert.equal($('f-approve-timeout').input.maxLength, 5);
+  assert.equal($('f-stage-oscar').input.maxLength, 2);
+  assert.equal($('f-image').input.maxLength, 256);
+  await run(() => document.querySelector('.sheet-index [aria-controls="exec-fields"]').click());
+  assert.equal($('exec-fields').el.open, true);
+  assertSameNode(document.activeElement, $('exec-fields').el.querySelector('summary'));
   assert.deepEqual(['oscar', 'hank', 'angela'].map((id) => $(`f-gate-${id}`).checked), [true, true, true]);
   assert.deepEqual(['oscar', 'hank', 'angela'].map((id) => $(`f-stage-${id}`).value), ['1', '1', '2']);
   assert.equal($('f-gates-summary').textContent, 'Review + Security → Tests, after each developer turn');
@@ -103,8 +114,18 @@ test('team form, Options, gates and models; the trusted host brings its acknowle
   const key = pipe.snapshot().checks[0]?.key;
   assert.ok(key, 'a detected check row');
   assert.deepEqual([$(`${key}-id`).value, $(`${key}-cmd`).value], ['test', 'npm test']);
+  await run(() => pipe.setDemo(true));
+  assert.match($('pf-delivery').el.textContent, /sample folder/);
+  await run(() => pipe.setDemo(false));
+  assert.match($('pf-delivery').el.textContent, /project folder/);
   await run(() => panel.runForm.set('request', 'Split this into milestones'));
   assertSameNode($('f-request').input, request, 'typing through a route change keeps the request editor');
+  await run(() => panel.runForm.set('demo', true));
+  assert.match($('f-demo-state').textContent, /separate sample folder/);
+  assert.match($('f-demo-state').textContent, /project files stay unchanged/);
+  assert.match($('f-workspace').value, /sample folder/i);
+  await run(() => panel.runForm.set('demo', false));
+  assert.equal($('f-workspace').value, '/work/core');
   assert.equal($('run-form').el.dataset.engine, 'team');
   assert.match(document.body.textContent, /Team.*milestones/);
   await run(() => $('f-engine-team').input.click());

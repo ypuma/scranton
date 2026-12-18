@@ -129,7 +129,7 @@ test('Dashboard mode keeps today\'s page: every Chat rule waits for Chat mode or
   }
   assert.match(css, /body\[data-view="chat"\] \.main \{ position: relative; height: auto; min-height: 0; overflow-y: auto;/, 'the transcript, not the page, takes the rest of the window');
   assert.match(css, /\.md pre \{[^}]*overflow-x: auto;/, 'a code block scrolls inside itself');
-  assert.match(css, /--read: none;/, 'the conversation uses the whole main column');
+  assert.match(css, /--read: 45rem;/, 'the composer and transcript share a readable measure');
   // The narrow HUD reflow is deliberately Dashboard-only; the transcript keeps its own docked layout.
   const rest = css.replace(section, '').replace(/body\[data-view="dashboard"\][^{]+\{[^}]*\}/g, '');
   assert.doesNotMatch(rest, /chat-view|chatview|data-view/);
@@ -431,7 +431,7 @@ test('the Messages composer and the Chat composer are one implementation: the sa
 
   const by = Object.fromEntries(chat.trace);
   assert.deepEqual(by.start.options, [['dwight-m1', 'Developer · m1 (working)']]);
-  assert.deepEqual([by.start.off, by.start.block], ['false', 'Ctrl+Enter sends']);
+  assert.deepEqual([by.start.off, by.start.block], ['false', /^Mac/.test(globalThis.navigator?.platform) ? 'Cmd+Enter sends' : 'Ctrl+Enter sends']);
   // the first running instance is picked, as the select always offered it: an empty message is what is missing
   assert.deepEqual(by.empty.status, ['Write the message first.', 'error']);
   assert.deepEqual(by.empty.invalid, [null, 'true']);
@@ -504,7 +504,9 @@ test('the rules live in one module: the panel and the page only mount it', () =>
   assert.deepEqual([...view.matchAll(/^import .* from '(.+)';$/gm)].map((m) => m[1]), ['./chat-entries.js']);
   const island = readFileSync(new URL('../../visualizer/src/chat-view/chat-view.jsx', import.meta.url), 'utf8');
   assert.deepEqual([...island.matchAll(/^import .* from '(.+)';$/gm)].map((m) => m[1]),
-    ['react', '/js/chat-view.js', '/js/chat-entries.js', '/js/format.js', '/js/pipeline.js', '../use-store.js', '../shared/text.jsx', '../shared/plan.jsx']);
+    ['react', './position.js', '/js/chat-entries.js', '/js/format.js', '/js/pipeline.js', '../use-store.js', '../shared/text.jsx', '../shared/mark.jsx', '../shared/plan.jsx']);
+  const position = read('../src/chat-view/position.js');
+  assert.deepEqual([...position.matchAll(/^import .* from '(.+)';$/gm)].map((m) => m[1]), ['react', '/js/chat-view.js']);
   // what it adds to them knows no engine either: text in, nodes out
   for (const file of ['../src/shared/text.jsx', '../src/shared/plan.jsx']) assert.doesNotMatch(read(file), /agent_message|run_reply|hive_write|state\.js|pipeline/, file);
   assert.doesNotMatch(view, /agent_message|run_reply|hive_write|reduce\(/);

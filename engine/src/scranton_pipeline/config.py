@@ -11,6 +11,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .errors import EngineError, FailureClass
 from .models import StrictModel
+from .tools.environment import private_environment_name
 
 DEFAULT_PROTECTED = (".pipeline/**", ".git/**", ".env", ".env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx",
                      "**/id_rsa*", "**/id_ed25519*", ".ssh/**", ".npmrc", ".pypirc",
@@ -123,11 +124,11 @@ class SandboxConfig(StrictModel):
     @model_validator(mode="after")
     def native_environment(self) -> Self:
         # Match the runner's payload policy; do not change Host or Docker.
-        denied = r"^(?:SCRANTON_|PI_CODING_AGENT_DIR$)|API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION|(?:^|_)AUTH(?:_|$)"
         if self.mode == "scranton":
             for name in self.env_passthrough:
                 upper = name.upper()
-                if (not re.fullmatch(r"[^=\x00-\x1f]+", name) or re.search(denied, upper)
+                if (not re.fullmatch(r"[^=\x00-\x1f]+", name) or upper.startswith("SCRANTON_")
+                        or upper == "PI_CODING_AGENT_DIR" or private_environment_name(upper)
                         or (upper.startswith("NODE_") and upper != "NODE_ENV")):
                     raise InvalidNativePassthrough(f"env_passthrough: {name[:128]!r} is not allowed in Scranton sandbox mode")
         return self

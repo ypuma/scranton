@@ -12,8 +12,8 @@ function CountUp({ n, format, id, className }) {
   const from = useRef(n);
   useEffect(() => {
     const start = from.current;
-    from.current = n;
     if (!Number.isFinite(start) || !Number.isFinite(n) || start === n || !motionOK()) {
+      from.current = n;
       setShown(n);
       return undefined;
     }
@@ -21,7 +21,8 @@ function CountUp({ n, format, id, className }) {
     let frame = 0;
     const step = (now) => {
       const k = Math.min(1, (now - t0) / 600);
-      setShown(k < 1 ? start + (n - start) * (1 - (1 - k) ** 3) : n);
+      from.current = k < 1 ? start + (n - start) * (1 - (1 - k) ** 3) : n;
+      setShown(from.current);
       if (k < 1) frame = requestAnimationFrame(step);
     };
     frame = requestAnimationFrame(step);
@@ -64,8 +65,8 @@ export function RunLine({ store, format }) {
               <span className="fig-sub" id="kpi-breaker-sub">{f.breaker.sub}</span> <span className="fig-sub fig-reason" id="kpi-breaker-reason" title={f.breaker.reason} hidden={!f.breaker.reason}>{f.breaker.reason}</span>
             </dd>
           </div>
-          <div className="fig"><dt>Tokens</dt><dd><CountUp className="fig-value" id="kpi-tokens" n={f.tokens.n} format={format.tokens} /></dd></div>
-          <div className="fig"><dt>Cost</dt><dd><CountUp className="fig-value" id="kpi-cost" n={f.cost.n} format={format.cost} /></dd></div>
+          <div className="fig"><dt>{f.simulated ? 'Demo tokens' : 'Tokens'}</dt><dd><CountUp className="fig-value" id="kpi-tokens" key={s.runId} n={f.tokens.n} format={format.tokens} /></dd></div>
+          <div className="fig"><dt>Cost</dt><dd><CountUp className="fig-value" id="kpi-cost" key={f.simulated ? null : s.runId} n={f.cost.n} format={f.simulated ? () => f.cost.text : format.cost} /></dd></div>
         </dl>
         <button type="button" className="icon-btn more-toggle" id="run-more-toggle" aria-expanded={s.more} aria-controls="run-more" title="More figures" onClick={() => store.toggleMore()}>
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" /></svg>
@@ -96,8 +97,8 @@ export function Alert({ store }) {
   );
 }
 
-export function Inboxes({ store }) {
-  const s = useStore(store);
+export function Inboxes({ store, active = true }) {
+  const s = useStore(store, active);
   const boxes = s?.mail ?? [];
   if (!boxes.length) return null;
   return (

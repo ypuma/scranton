@@ -247,3 +247,75 @@ test('Windows native custom-gate defaults use PowerShell, while explicit bash ge
   const explicit = load({platform: 'win32', hasBash: true, flags, fileConfig: {agents: {seclint: {tools: ['read', 'powershell']}}}});
   assert.deepEqual(explicit.agents.seclint.tools, ['read', 'powershell']);
 });
+
+test('configured gate tools stay pinned and the starter lists the effective tools, including platform fallback', (t) => {
+  const { config, load } = fixture(t);
+  saveAgent(config, 'seclint', definition, { create: true });
+  const pinned = load({ fileConfig: { agents: { seclint: { tools: ['read', 'ls'] } } } });
+  const role = agentCatalog(pinned).roles.find((r) => r.id === 'seclint');
+  assert.equal(role.toolsPinned, true);
+  assert.match(role.prompt.text, /Allowed tools: read, ls\./);
+  assert.throws(() => saveAgent(pinned, 'seclint', { tools: ['read', 'bash'] }), { status: 409 });
+  saveAgent(pinned, 'seclint', { title: 'Revised' });
+  assert.equal(loadAgentsConfig(config.settingsDir).agents.seclint.title, 'Revised');
+  const win = load({ platform: 'win32', hasBash: false });
+  assert.match(resolvePrompt(win, 'seclint').text, /Allowed tools: read, grep, find, ls, powershell\./);
+  assert.throws(() => saveAgent(load(), 'seclint', { tools: null }), { status: 400 });
+});
+
+test('agent changes never replace unreadable settings or discard skipped entries', (t) => {
+  const { config, load } = fixture(t);
+  const file = path.join(config.settingsDir, 'agents.json');
+  fs.mkdirSync(config.settingsDir, { recursive: true });
+  for (const raw of ['{', '{"v":2,"agents":{}}']) {
+    fs.writeFileSync(file, raw);
+    const current = load();
+    assert.throws(() => saveAgent(current, 'oscar', { thinking: 'low' }), { status: 409, message: /agents.json/ });
+    assert.throws(() => saveAgent(current, 'other', definition, { create: true }), { status: 409 });
+    assert.throws(() => deleteAgent(current, 'seclint'), { status: 409 });
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+  }
+  const pending = { ...definition, tools: ['write'] };
+  const duplicate = { ...definition, passKeyword: 'SECLINT_PASSED' };
+  fs.writeFileSync(file, JSON.stringify({ v: 1, agents: { seclint: definition, pending, duplicate } }));
+  saveAgent(load(), 'oscar', { thinking: 'low' });
+  assert.equal(load().agents.oscar.thinking, 'low');
+  const current = fs.readFileSync(file, 'utf8');
+  assert.deepEqual(JSON.parse(current).agents.pending, pending);
+  assert.throws(() => deleteAgent(load(), 'seclint'), { status: 409 });
+  assert.throws(() => saveAgent(load(), 'seclint', { passKeyword: 'AVAILABLE' }), { status: 409 });
+  assert.equal(fs.readFileSync(file, 'utf8'), current);
+  saveAgent(load(), 'duplicate', definition, { create: true });
+  deleteAgent(load(), 'seclint');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).agents.pending, pending);
+  assert.equal(load().agents.duplicate.tools.includes('write'), false);
+});
+
+test('skipped built-in settings cannot be overwritten by unrelated edits', (t) => {
+  const { config, load } = fixture(t);
+  const file = path.join(config.settingsDir, 'agents.json');
+  fs.mkdirSync(config.settingsDir, { recursive: true });
+  const raw = JSON.stringify({ v: 1, agents: { oscar: { instruction: 'Check migrations', model: { provider: 'example' } } } });
+  fs.writeFileSync(file, raw);
+  assert.throws(() => saveAgent(load(), 'oscar', { thinking: 'low' }), { status: 409, message: /oscar/ });
+  assert.equal(fs.readFileSync(file, 'utf8'), raw);
+});
+
+test('failed settings commits restore a detached prompt when deleting or recreating a gate', (t) => {
+  const { config, load } = fixture(t);
+  saveAgent(config, 'seclint', definition, { create: true });
+  fs.mkdirSync(config.promptsDir, { recursive: true });
+  const prompt = path.join(config.promptsDir, 'seclint.md');
+  fs.writeFileSync(prompt, 'Saved prompt');
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', function (from, to) {
+    if (path.basename(to) === 'agents.json') throw Object.assign(Error('rename denied'), { code: 'EIO' });
+    rename(from, to);
+  });
+  assert.throws(() => deleteAgent(load(), 'seclint'), /rename denied/);
+  assert.equal(resolvePrompt(load(), 'seclint').text, 'Saved prompt');
+  fs.writeFileSync(path.join(config.settingsDir, 'agents.json'), '{"v":1,"agents":{}}');
+  assert.throws(() => saveAgent(load(), 'seclint', definition, { create: true }), /rename denied/);
+  assert.deepEqual(fs.readdirSync(config.promptsDir), ['seclint.md']);
+  assert.equal(fs.readFileSync(prompt, 'utf8'), 'Saved prompt');
+});

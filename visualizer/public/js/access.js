@@ -40,7 +40,14 @@ function requestOf(a, state) {
   const list = Array.isArray(state?.access) ? state.access : [];
   const args = obj(a?.args) ?? {};
   const mine = list.filter((r) => r.status === 'pending' && r.instanceId && r.instanceId === a?.instanceId);
-  return mine.findLast((r) => r.path === clean(args.path)) ?? mine.findLast((r) => r.mode === args.mode) ?? mine.at(-1) ?? null;
+  const path = clean(args.path);
+  const exact = mine.findLast(r => r.path === path && r.mode === args.mode);
+  // Only legacy ~/ paths need expansion from an event. A modern checkpoint
+  // already holds the resolved path, even if the activity feed is behind.
+  if (exact || !/^~(?:[\\/]|$)/.test(path)) return exact ?? null;
+  const tail = path.slice(1).replaceAll('\\', '/');
+  const possible = mine.filter(r => r.mode === args.mode && r.path.replaceAll('\\', '/').endsWith(tail));
+  return possible.length === 1 ? possible[0] : null;
 }
 
 // What a request_access card shows and offers. a: an approvals item (approvals.js parseApprovals). state: the

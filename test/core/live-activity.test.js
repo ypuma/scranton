@@ -223,3 +223,16 @@ test('thoughts: finished blocks are saved with the run, bounded and redacted, an
   assert.equal(readThoughts(dir, 'r1').thoughts.length, 4, 'an earlier run is read from its archive');
   assert.equal(readThoughts(dir, 'r2'), null);
 });
+
+test('provider wait is visible between attempts and clears when the next one starts', t => {
+  const dir = temp(t); t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const live = createLiveActivity(dir, 'r'); t.after(() => { live.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ status: 'running', runId: 'r' }));
+  const retry = { reason: 'rate_limit', attempt: 2, until: new Date(5000).toISOString() };
+  live.update('a', 'dwight', { type: 'retry_wait', retry });
+  t.mock.timers.tick(400);
+  assert.deepEqual(readLive(dir).instances.a.retry, retry);
+  live.update('a', 'dwight', { type: 'message_start', message: { role: 'assistant' } });
+  t.mock.timers.tick(400);
+  assert.equal(readLive(dir).instances.a.retry, undefined);
+});

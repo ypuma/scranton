@@ -12,7 +12,7 @@ export function truncate(text, { maxLines, maxBytes }, tail = false) {
   const lines = text ? text.split('\n') : [];
   if (text.endsWith('\n')) lines.pop();
   const totalLines = lines.length;
-  let content = text, lastLinePartial = false;
+  let content = text, lastLinePartial = false, outputLines = totalLines;
   if (totalLines > maxLines || totalBytes > maxBytes) {
     const selected = [];
     let bytes = 0;
@@ -31,15 +31,35 @@ export function truncate(text, { maxLines, maxBytes }, tail = false) {
       }
       selected.push(line); bytes += size;
     }
+    outputLines = selected.length;
     content = (tail ? selected.reverse() : selected).join('\n');
   }
-  const outputLines = content ? content.split('\n').length - (content.endsWith('\n') ? 1 : 0) : 0;
   return { content, truncated: content !== text, totalLines, totalBytes, outputLines, outputBytes: Buffer.byteLength(content), lastLinePartial, maxLines, maxBytes };
+}
+
+// The reader supplies the requested range's totals and only its first maxBytes + 1 bytes.
+export function readHead(prefix, totalBytes, totalLines, { maxBytes, maxLines }) {
+  const truncated = totalBytes > maxBytes || totalLines > maxLines;
+  let outputLines = totalLines, outputBytes = totalBytes;
+  if (truncated) {
+    outputBytes = 0;
+    outputLines = 0;
+    let at = 0;
+    while (outputLines < maxLines) {
+      const end = prefix.indexOf(10, at);
+      if (end < 0 || end > maxBytes) break;
+      outputLines++;
+      outputBytes = end;
+      at = end + 1;
+    }
+  }
+  const content = prefix.toString('utf8', 0, outputBytes);
+  return { content, truncated, totalLines, totalBytes, outputLines, outputBytes, lastLinePartial: false, maxLines, maxBytes };
 }
 
 export function listOutput(lines, ctx, { limit, noun, empty, notices = [] }) {
   const truncation = truncate(lines.slice(0, limit).join('\n'), limitsFor(ctx));
   if (lines.length > limit) notices.push(`${limit} ${noun} limit reached. Use limit=${limit * 2} for more, or refine pattern`);
-  if (truncation.truncated) notices.push(`${truncation.maxLines} lines / ${formatSize(truncation.maxBytes)} limit reached. Use a narrower pattern or path, or higher ctx.limits`);
-  return { content: (truncation.content || (lines.length ? '' : empty)) + (notices.length ? `\n\n[${notices.join('. ')}]` : ''), details: { truncation } };
+  if (truncation.truncated) notices.push(`${truncation.maxLines} lines / ${formatSize(truncation.maxBytes)} limit reached. Use a narrower pattern or path`);
+  return { content: (truncation.content || (lines.length ? '' : empty)) + (notices.length ? `\n\n[${notices.join('. ')}]` : ''), details: { truncation, truncated: notices.length > 0 } };
 }

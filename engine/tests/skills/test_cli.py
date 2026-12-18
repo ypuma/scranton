@@ -108,3 +108,32 @@ def test_learn_on_a_switched_off_library_records_nothing(tmp_path, capsys):
     assert result["promoted"] == result["retired"] == result["gaps"] == []
     assert not (library / "experience.jsonl").exists() and store.load(library).revision == revision
     assert cli(capsys, "status", "--library", library)[1]["experience"] == 0
+
+def test_library_reads_do_not_initialize_the_graph_or_model_client(tmp_path):
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from scranton_pipeline.cli import main
+for command in [['skills', 'status'], ['skills', 'journal'], ['skills', 'configure', '--mode', 'off']]:
+    assert main([*command, '--library', sys.argv[1]]) == 0
+for name in ['scranton_pipeline.runner', 'scranton_pipeline.graph', 'scranton_pipeline.agents.gateway',
+             'scranton_pipeline.skills.learn', 'langgraph.graph', 'langchain_openai']:
+    assert name not in sys.modules, name
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path / "lib")], check=True, timeout=30)
+
+
+def test_version_still_validates_the_execution_runtime_in_a_fresh_interpreter():
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from scranton_pipeline.cli import main
+assert main(['version']) == 0
+assert 'scranton_pipeline.runner' in sys.modules
+assert 'scranton_pipeline.graph' in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)

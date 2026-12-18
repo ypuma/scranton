@@ -15,7 +15,7 @@ import { clip } from './control.js';
 export const WORKSPACE_HINT = 'Absolute path where the agents work. Created if missing.';
 const SANDBOX_TEXT = { scranton: 'Scranton sandbox', docker: 'Docker sandbox', host: 'no sandbox' };
 const PERMISSIONS_TEXT = { auto: 'auto-approves access', bypass: 'bypasses permissions' };
-const DEMO_NOTE = 'A demo runs a scripted model on this computer. It is simulated: no model, no approvals, and no sandbox boundary is created or claimed.';
+const DEMO_NOTE = 'The demo simulates model responses and shell commands. File changes are real. No approvals or sandbox are active.';
 
 // the input each error field names, as the drawer's ids say it
 export const FIELD_IDS = {
@@ -132,7 +132,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null, 
     const n = Number(f.parallel.trim() || String(defaults.maxParallel));
     const ask = [f.approveShell && 'commands', f.approveFiles && 'file changes'].filter(Boolean).join(' and ');
     return [
-      gatesText, SANDBOX_TEXT[f.sandbox], f.sandbox !== 'host' && f.network && 'no network', PERMISSIONS_TEXT[f.permissions], ask && `asks before ${ask}`,
+      gatesText, SANDBOX_TEXT[f.sandbox], f.sandbox !== 'host' && f.network && 'no network', PERMISSIONS_TEXT[f.permissions], f.permissions === 'ask' && ask && `asks before ${ask}`,
       n > 1 ? `up to ${n} milestones at once` : 'one milestone at a time', f.noPlan && 'no planning', f.lead && 'orchestrator leads',
     ].filter(Boolean).join(' · ');
   }
@@ -142,6 +142,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null, 
     const demo = f.demo;
     const host = f.sandbox === 'host';
     const none = !scenarios.length;
+    const approvalsDisabled = demo || f.permissions !== 'ask';
     return {
       open: shown,
       title,
@@ -152,7 +153,7 @@ export function createRunFormStore({ getControl, models = null, onClose = null, 
       fields: f,
       requestCount: `${f.request.length} / ${REQUEST_MAX}`,
       requestOptional: demo,
-      workspace: { readOnly: fixedWorkspace, hint: fixedWorkspace ? 'The project folder. Every chat of a project works here.' : WORKSPACE_HINT },
+      workspace: { readOnly: fixedWorkspace, hint: fixedWorkspace ? demo ? 'The sample belongs to this chat.' : 'The project folder shared by chats.' : WORKSPACE_HINT },
       options, advanced,
       optionsSummary: optionsSummary(w),
       workflow: w,
@@ -162,8 +163,8 @@ export function createRunFormStore({ getControl, models = null, onClose = null, 
       imageDisabled: demo || f.sandbox !== 'docker', imagePlaceholder: defaults.image,
       // the trusted host has no boundary that could hold the network back
       networkDisabled: demo || host,
-      permissionsDisabled: demo, approvalsDisabled: demo,
-      timeoutDisabled: demo || !(f.approveShell || f.approveFiles),
+      permissionsDisabled: demo, approvalsDisabled,
+      timeoutDisabled: approvalsDisabled || !(f.approveShell || f.approveFiles),
       execNote: demo ? DEMO_NOTE : null,
       demoOffered: !none, scenarios,
       scenarioDisabled: !demo,

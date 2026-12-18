@@ -1,5 +1,5 @@
 import { resolveModel, chatgptModels, isChatGPT } from './catalogue.js';
-import { Blocks, createResultStream } from './stream.js';
+import { createResultStream } from './stream.js';
 import { jsonEvents } from './sse.js';
 import { protocolError, httpError } from './errors.js';
 import { reasoningLevel } from './reasoning.js';
@@ -37,7 +37,7 @@ export function createLLM({ resolveAuth = () => undefined, fetcher = (...args) =
   const stream = (ref, context, options = {}) => {
     let model;
     try { model = resolveModel(ref); } catch { model = { ...ref, api: 'unknown' }; }
-    return createResultStream(model, options, async function* (output, signal) {
+    return createResultStream(model, options, async function* (output, signal, blocks) {
       const client = clients[model.api];
       if (!client) throw protocolError('Unsupported provider API');
       const auth = options.auth ?? await resolveWithSignal(resolveAuth, model.provider, signal);
@@ -57,7 +57,9 @@ export function createLLM({ resolveAuth = () => undefined, fetcher = (...args) =
         headers: { ...model.headers, 'Content-Type': 'application/json', Accept: 'text/event-stream', ...headers }, body: JSON.stringify(body) });
       if (!response.ok) throw await httpError(response);
       try {
-        yield* map(jsonEvents(response.body, { signal }), new Blocks(output), output, context, { ...process.env, PROVIDER_TOKEN: token });
+        yield* map(jsonEvents(response.body, { signal, allowDoneAtEOF: model.api === 'openai-completions' }), blocks, output, context, { ...process.env, PROVIDER_TOKEN: token });
+        if (output.stopReason === 'toolUse' && !blocks.ids.size) throw protocolError('Missing tool calls');
+        if (output.stopReason === 'stop' && blocks.ids.size) output.stopReason = 'toolUse';
       } finally { if (response.body && !response.body.locked) await response.body.cancel().catch(() => {}); }
     });
   };

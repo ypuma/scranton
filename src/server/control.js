@@ -1,24 +1,24 @@
 import { saveAgent, deleteAgent, validateAgentId } from '../core/agents-config.js';
 import { AGENT_IDS, ASSISTANT_ID } from '../core/state.js';
 import { normalizeWorkflow } from '../core/workflow.js';
-import { agentCatalog, resolvePrompt, editablePromptText } from '../core/prompts.js';
+import { agentCatalog, catalogRole, resolvePrompt, editablePromptText } from '../core/prompts.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { acquireRunLease, readRunLease, releaseRunLease, runOwnerStatus } from '../core/run-lease.js';
+import { acquireRunLease, readRunLease, releaseRunLease, runOwnerStatus, localRun, ownerRevision, stopForLease, withRunLease } from '../core/run-lease.js';
 import { orphanSnapshot, recoverOrphan } from '../core/run-recovery.js';
 import { spawn } from 'node:child_process';
-import { stripVTControlCharacters } from 'node:util';
+import { superviseTeam } from './team-process.js';
 import { ConfigError, loadConfig, PACKAGE_ROOT, THINKING_LEVELS } from '../core/config.js';
-import { killTree } from '../core/process-tree.js';
-import { validDecision } from '../core/file-control.js';
+import { createTeamJournal } from '../core/team-journal.js';
+import { responseSubmitted, validDecision } from '../core/file-control.js';
 import { withFsRetry, writeFileAtomicSync } from '../core/util.js';
 
 import { createModelWindows } from '../core/model-windows.js';
 import { listRuns, formatThreadContext } from '../core/thread.js';
 import { getAuthService } from '../core/auth.js';
 import { isLoopbackAddress } from '../core/network.js';
-import { teamDreamingContext } from '../core/dreaming-sources.js';
+import { interruptReflection, teamDreamingContext } from '../core/dreaming-sources.js';
 
 const TASK_FIELDS = ['request', 'models', 'permissions', 'sandbox', 'trustedHost', 'sandboxImage', 'sandboxNetwork', 'approvals'];
 const SCENARIOS = ['happy', 'flaky', 'breaker', 'blocked', 'changes_once', 'security_issues', 'question', 'progress', 'access'];
@@ -55,56 +55,133 @@ export async function readBody(req) {
   } catch { throw error(400, 'Expected a JSON object'); }
 }
 
-export function createControl({ hive, workspace, task = false, runner = spawn, auth = getAuthService(), closeAuth = true, acquire = acquireRunLease, prepareThread = false, fixedWorkspace = false, promptsDir, gates, recoveryDocker, onStarting = () => {}, dreaming, threadContext, modelWindows = prepareThread && threadContext ? createModelWindows() : undefined }) {
+function agentBody(req) {
+  if (req.method === 'DELETE' && !req.headers['transfer-encoding'] && !(Number(req.headers['content-length']) > 0)) return null;
+  return readBody(req);
+}
+
+export function createControl({ hive, workspace, task = false, runner = spawn, auth = getAuthService(), closeAuth = true, acquire = acquireRunLease, prepareThread = false, fixedWorkspace = false, demoWorkspace, promptsDir, gates, recoveryDocker, onStarting = () => {}, onActivity = () => {}, dreaming, threadContext, modelWindows = prepareThread && threadContext ? createModelWindows() : undefined }) {
   workspace = path.resolve(workspace ?? 'workspace');
-  let active = null;
+  let active = null, launching = null;
   let lastExit = null;
   let closing = false;
   let recoveryError = null;
   let dreamingWarning = null;
   let recovery = null;
   let recoveryToken = null;
-  let attemptedToken = null;
-  function recoverGone() {
-    const lease = active ? null : readRunLease(hive);
-    const identity = lease ? `${lease.runId}:${lease.token}` : null;
+  let tryRecoveryAfter = 0, cleanupDelay = 5000;
+  function syncOwner(lease) {
+    const identity = lease ? JSON.stringify([lease.runId, lease.token, lease.host]) : null;
     if (identity !== recoveryToken) {
-      recoveryToken = identity; recoveryError = null; attemptedToken = null;
+      recoveryToken = identity;
+      recoveryError = null;
+      tryRecoveryAfter = 0;
+      cleanupDelay = 5000;
     }
-    if (!lease || runOwnerStatus(hive, lease) !== 'gone' || attemptedToken === lease.token) return recovery ?? Promise.resolve();
-    attemptedToken = lease.token;
-    return recovery ??= recoverOrphan(hive, lease.runId, "Interrupted: the run's process ended without finishing", recoveryDocker, { automatic: true })
-      .then(() => { recoveryError = null; }, (err) => { if (err.status !== 409 && recoveryToken === identity) recoveryError = err.message; })
+    return identity;
+  }
+  function recoverGone() {
+    if (launching) return Promise.resolve();
+    const lease = active ? null : readRunLease(hive);
+    const identity = syncOwner(lease);
+    if (recovery) return recovery;
+    if (!lease || closing || !localRun(lease) || Date.now() < tryRecoveryAfter || runOwnerStatus(hive, lease) !== 'gone') return Promise.resolve();
+    tryRecoveryAfter = Infinity;
+    recovery = recoverOrphan(hive, lease.runId, "Interrupted: the run's process ended without finishing", recoveryDocker, { automatic: true })
+      .then(() => { if (recoveryToken === identity) recoveryError = null; }, (err) => {
+        if (recoveryToken !== identity) return;
+        // A competing recovery can release its lock without completing.
+        if (err.status === 409) tryRecoveryAfter = Date.now() + 1000;
+        else {
+          recoveryError = err.message;
+          if (err.retryableCleanup || ['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) {
+            tryRecoveryAfter = Date.now() + cleanupDelay;
+            cleanupDelay = Math.min(60000, cleanupDelay * 2);
+          }
+        }
+      })
       .finally(() => { recovery = null; });
+    return recovery;
   }
   void recoverGone();
   const write = (file, value) => writeFileAtomicSync(path.join(hive, file), `${JSON.stringify({ v: 1, ...value, ts: new Date().toISOString() })}\n`);
 
-  const configuration = (extra = {}) => {
-    const config = loadConfig({ cwd: PACKAGE_ROOT, validateWorkflow: false, env: { ...process.env, SCRANTON_DATA: '', SCRANTON_SETTINGS_DIR: promptsDir ? path.dirname(promptsDir) : hive }, flags: { workspace, hive, gates, ...extra } });
+  const configuration = (extra = {}, agentDocument) => {
+    const config = loadConfig({ cwd: PACKAGE_ROOT, validateWorkflow: false, agentDocument, env: { ...process.env, SCRANTON_DATA: '', SCRANTON_SETTINGS_DIR: promptsDir ? path.dirname(promptsDir) : hive }, flags: { workspace, hive, gates, ...extra } });
     if (promptsDir) config.promptsDir = promptsDir;
     return config;
   };
-  function snapshot() {
-    let pendingHuman = null;
-    if (active) {
-      try {
-        const lines = fs.readFileSync(path.join(hive, 'events.jsonl'), 'utf8').split('\n');
-        for (const line of lines.slice(0, -1)) {
-          let e;
-          try { e = JSON.parse(line); } catch { continue; }
-          if (!active.info.runId || e.runId !== active.info.runId) continue;
-          if (e.type === 'hitl_request') pendingHuman = { runId: e.runId, requestSeq: e.seq, milestoneId: e.milestoneId, reason: e.reason, options: e.options };
-          if (e.type === 'hitl_response' || e.type === 'run_finished') pendingHuman = null;
-        }
-      } catch { /* no current events yet */ }
+  // Validate against the same effective role the editor saw. No await between
+  // this check and the synchronous file update, even for slow request bodies.
+  function agentConfiguration(req, id) {
+    const config = configuration();
+    const expected = req.headers['if-match'];
+    if (expected !== undefined) {
+      const role = config.roles.find((r) => r.id === id);
+      if (!role || expected !== '"' + catalogRole(config, role).revision + '"') {
+        throw error(412, 'This agent changed or was removed. Reload the latest settings before editing again.');
+      }
     }
-    let state = null;
-    try { state = JSON.parse(fs.readFileSync(path.join(hive, 'state.json'), 'utf8')); } catch { /* not yet published */ }
+    return config;
+  }
+  // A dormant config override may only become active when this id is
+  // created. Resolve that exact candidate, including its prompt, before
+  // publishing. Another role's files are not part of this mutation.
+  function writeAgent(config, id, patch, create = false) {
+    let result;
+    saveAgent(config, id, patch, { create, preview: (document) => {
+      try {
+        const next = configuration({}, document);
+        result = catalogRole(next, next.roles.find(r => r.id === id));
+      } catch (err) {
+        if (err instanceof ConfigError) throw error(409, err.message);
+        throw err;
+      }
+      if (create && result.toolsPinned && patch.tools) {
+        const allowed = new Set(patch.tools);
+        if (allowed.size !== result.tools.length || result.tools.some(t => !allowed.has(t))) {
+          throw error(409, `Tools for ${id} are pinned by scranton.config.json. Check the configuration before creating this gate.`);
+        }
+      }
+    } });
+    return result;
+  }
+
+  const journal = createTeamJournal();
+  function currentQuestion(strict = false) {
+    const id = active?.info.runId;
+    if (!id || active.exited) return null;
+    try {
+      const current = journal(path.join(hive, 'events.jsonl'), id)?.pendingHuman ?? null;
+      active.lastQuestion = current;
+      return current;
+    } catch {
+      if (strict) throw error(503, 'Could not verify the current question. Refresh and try again.');
+      return active.lastQuestion ?? null;
+    }
+  }
+
+  function savedState(strict = false) {
+    try {
+      const read = () => fs.readFileSync(path.join(hive, 'state.json'), 'utf8');
+      return JSON.parse(strict ? withFsRetry(read) : read());
+    } catch (cause) {
+      if (strict && cause.code !== 'ENOENT') throw error(503, 'Could not verify the recipient. Try again in a moment.');
+      return null;
+    }
+  }
+
+  function recordedExit(state) {
     // The control poll can outrun the journal stream. Report the saved position, never infer a result from the exit code.
-    const exit = lastExit && state?.v === 1 && state.runId === lastExit.runId &&
+    return lastExit && state?.v === 1 && state.runId === lastExit.runId &&
       ['finished', 'aborted', 'failed'].includes(state.status) && Number.isSafeInteger(state.lastSeq) && state.lastSeq > 0
       ? { ...lastExit, finishedSeq: state.lastSeq } : lastExit;
+  }
+
+  function snapshot() {
+    const pendingHuman = currentQuestion();
+    let state = savedState();
+    const exit = recordedExit(state);
     if (!active || state?.runId !== active.info.runId) state = null;
     const instances = state?.instances ?? {};
     let execution = null;
@@ -125,39 +202,33 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
     catch (err) { configurationError = err.message; }
     void recoverGone();
     const orphan = active ? null : orphanSnapshot(hive, recoveryError);
-    return { v: 1, enabled: true, dreamingWarning, workspace, scenarios: SCENARIOS, run: active?.info ?? null, lastExit: exit, pendingHuman, defaults: { permissions, execution, workflow, models, agents, thinkingLevels: THINKING_LEVELS, configurationError }, instances, sessions: state?.sessions ?? {}, chatAck: state?.chatAck ?? null, recoveryRequired: Boolean(orphan), orphan };
+    const starting = launching && orphan?.runId === launching.runId ? { ...launching, starting: true } : null;
+    return { v: 1, enabled: true, dreamingWarning, workspace, scenarios: SCENARIOS, run: active?.info ?? starting, lastExit: exit, pendingHuman, defaults: { permissions, execution, workflow, models, agents, thinkingLevels: THINKING_LEVELS, configurationError }, instances, sessions: state?.sessions ?? {}, chatAck: state?.chatAck ?? null, recoveryRequired: Boolean(orphan && !starting), orphan: starting ? null : orphan };
   }
 
-  function stop(delay = 15000) {
+  function stop(delay = 15000, expected, revision) {
+    function verify(id, current) {
+      if (expected !== undefined && expected !== id) throw error(409, 'The run changed. Check again before stopping it.');
+      if (revision !== undefined && revision !== current) throw error(412, 'Run ownership changed. Check again before stopping it.');
+    }
     if (!active) {
-      const orphan = readRunLease(hive);
-      if (!orphan?.runId) throw error(409, orphan ? 'Run ownership requires manual recovery' : 'No run is alive');
-      write('control/stop.json', { runId: orphan.runId });
+      stopForLease(hive, orphan => {
+        if (!orphan?.runId) throw error(409, orphan ? 'Run ownership requires manual recovery' : 'No run is alive');
+        const owner = localRun(orphan) ? runOwnerStatus(hive, orphan) : 'unknown';
+        verify(orphan.runId, ownerRevision(orphan, owner));
+        if (orphan.mode === 'undo') throw error(409, 'Undo is in progress. Wait for it to finish.');
+        if (orphan.mode === 'pipeline') throw error(409, 'Cancel this run in the Pipeline panel.');
+        if (owner === 'gone') throw error(409, 'The process has ended. Check recovery instead.');
+      });
       return Promise.resolve();
     }
-    const run = active;
-    if (run.exited) return run.done;
-    const send = () => {
-      if (run.exited) return;
-      if (run.info.runId) {
-        try { write('control/stop.json', { runId: run.info.runId }); } catch (err) { run.tail = (run.tail + err.message).slice(-8192); }
-      }
-    };
-    send();
-    // The child may not have published run_started yet.
-    run.stopPoll ??= setInterval(send, 250);
-    const deadline = Date.now() + delay;
-    if (!run.deadline || deadline < run.deadline) {
-      clearTimeout(run.timer);
-      run.deadline = deadline;
-      run.timer = setTimeout(() => { void killTree(run.child); }, delay);
-    }
-    return run.done;
+    verify(active.info.runId, active.info.revision);
+    return active.stop(delay, closing);
   }
 
   async function start(body) {
     await recoverGone();
-    if (active || closing || recovery) throw error(409, 'A run is already alive or the server is closing');
+    if (active || launching || closing || recovery) throw error(409, 'A run is already alive or the server is closing');
     if (readRunLease(hive)?.mode === 'undo') throw error(409, 'An undo is running in this chat; wait for it to finish or recover it before starting a run.');
     // A task chat runs the Assistant alone: no plan, milestones, gates or demo scenarios.
     const extra = task ? Object.keys(body).filter((key) => !TASK_FIELDS.includes(key)) : [];
@@ -201,10 +272,12 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
       }
     }
     // Catalog lookup can yield; recheck before acquiring ownership or spawning.
-    if (active || closing) throw error(409, 'A run is already alive or the server is closing');
+    if (active || launching || closing) throw error(409, 'A run is already alive or the server is closing');
     if (fixedWorkspace && body.workspace !== undefined && path.resolve(body.workspace) !== workspace) throw error(400, 'Workspace belongs to the project');
-    const ws = body.workspace ?? workspace;
-    fs.mkdirSync(ws, { recursive: true });
+    const runId = randomUUID();
+    const sample = Boolean(demo && demoWorkspace);
+    const ws = sample ? demoWorkspace(runId) : body.workspace ?? workspace;
+    if (!sample) fs.mkdirSync(ws, { recursive: true });
     const mode = demo ? 'demo' : 'run';
     const args = [path.join(PACKAGE_ROOT, 'bin', 'scranton.js'), ...(task ? ['agent', ASSISTANT_ID] : [mode])];
     if (demo) args.push('--scenario', demo.scenario, '--delay', String(demo.delayMs ?? 600));
@@ -257,24 +330,40 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
     if (!demo && dreaming) {
       try {
         const dream = dreaming();
-        try { Promise.resolve(dream?.cancelReflection?.()).catch(() => {}); } catch {}
+        interruptReflection(() => dream);
         const context = dream?.context() ?? '';
         // Progress checks, not learned fixed cycle caps, bound Team retries.
         memory = context;
       } catch { dreamingWarning = 'Optional Dreaming unavailable; using configured retry ceiling without project memory'; }
     }
     args.splice(2, 0, ...options);
-    const info = { mode, request: body.request ?? (demo?.scenario === 'question' ? 'How does the Team orchestrator handle a request?' : 'Build a tiny todo CLI'), workspace: ws, startedAt: new Date().toISOString(), runId: randomUUID(), exitCode: null };
-    if (active || closing) throw error(409, 'A run is already alive or the server is closing');
+    const info = { mode, request: body.request ?? (demo?.scenario === 'question' ? 'How does the Team orchestrator handle a request?' : 'Build a tiny todo CLI'), workspace: ws, startedAt: new Date().toISOString(), runId, exitCode: null };
+    if (active || launching || closing) throw error(409, 'A run is already alive or the server is closing');
     let lease;
-    try { lease = acquire(hive, info); }
-    catch (err) { if (err.code === 'EEXIST') throw error(409, readRunLease(hive)?.mode === 'undo' ? 'An undo is running in this chat; wait for it to finish or recover it before starting a run.' : 'Hive is owned by another run; stop it or recover ownership first'); throw err; }
-    let child;
-    const requestFile = path.join(hive, 'control', 'request.json');
-    const removeRequest = () => withFsRetry(() => fs.rmSync(requestFile, { force: true }));
+    launching = info;
     try {
-      try { Promise.resolve(dreaming?.()?.cancelReflection?.()).catch(() => {}); } catch {}
+      lease = acquire(hive, info);
+      if (lease?.then) lease = await lease;
+    }
+    catch (err) { if (err.code === 'EEXIST') throw error(409, readRunLease(hive)?.mode === 'undo' ? 'An undo is running in this chat; wait for it to finish or recover it before starting a run.' : 'Hive is owned by another run; stop it or recover ownership first'); throw err; }
+    finally { launching = null; }
+    let child, env;
+    const requestFile = path.join(hive, 'control', 'request.json');
+    const removeRequest = () => {
+      if (!fs.existsSync(requestFile)) return;
+      withRunLease(hive, current => {
+        if (!current || current.token === lease.token) withFsRetry(() => fs.rmSync(requestFile, { force: true }));
+      });
+    };
+    try {
+      interruptReflection(dreaming);
       onStarting(info);
+      if (active || closing) throw error(409, 'A run is already alive or the server is closing');
+      // Only after admission. Never reuse sample files or redirect to the project.
+      if (sample) {
+        if (demoWorkspace(runId) !== ws) throw error(409, 'Demo location changed');
+        fs.mkdirSync(ws, { mode: 0o700 });
+      }
       try { removeRequest(); } catch (err) { if (!demo && body.request.length > 4000) throw err; }
       if (!demo && body.request.length > 4000) {
         try { writeFileAtomicSync(requestFile, JSON.stringify({ v: 1, request: body.request })); }
@@ -290,78 +379,34 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
         writeFileAtomicSync(file, JSON.stringify(pack ? { v: 3, text: pack.text, developer: pack.developer } : { v: 1, text: teamDreamingContext(formatThreadContext(listRuns(hive), { maxChars: 8000 }), memory) }));
         args.splice(2, 0, '--thread-context', file);
       }
-      child = runner(process.execPath, args, { cwd: PACKAGE_ROOT, env: { ...process.env, ...modelEnv, ...(demo ? { SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: demo.scenario, SCRANTON_FAKE_DELAY_MS: String(demo.delayMs ?? 600) } : {}), SCRANTON_PROMPTS_DIR: baseConfig.promptsDir, SCRANTON_SETTINGS_DIR: baseConfig.settingsDir, SCRANTON_DATA: '', SCRANTON_RUN_ID: info.runId, SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_LEASE: lease.token }, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+      env = { ...process.env, ...modelEnv, ...(demo ? { SCRANTON_FAKE_MODE: '1', SCRANTON_FAKE_SCENARIO: demo.scenario, SCRANTON_FAKE_DELAY_MS: String(demo.delayMs ?? 600) } : {}), SCRANTON_PROMPTS_DIR: baseConfig.promptsDir, SCRANTON_SETTINGS_DIR: baseConfig.settingsDir, SCRANTON_DATA: '', SCRANTON_RUN_ID: info.runId, SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_LEASE: lease.token };
+      child = runner(process.execPath, args, { cwd: PACKAGE_ROOT, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
     } catch (err) {
       // Cleanup must not replace the launch error.
       try { removeRequest(); } catch {}
       try { releaseRunLease(hive, lease.token); } catch {}
       throw err;
     }
-    const run = { child, tail: '', info: { ...info, pid: child.pid } };
-    active = run;
-    let startupRefused = false;
-    let workStarted = false;
-    child.on('message', (message) => {
-      if (message?.token !== lease.token) return;
-      if (message.type === 'scranton-startup-refused') startupRefused = true;
-      if (['scranton-startup-begun', 'scranton-guard-registered'].includes(message.type)) workStarted = true;
-    });
-    const heartbeat = () => { if (!child.stdin?.destroyed && child.stdin?.writable) child.stdin.write('heartbeat\n'); };
-    child.stdin?.on('error', () => { /* guardian fails closed when heartbeats stop */ });
-    run.heartbeat = setInterval(heartbeat, 1000);
-    heartbeat();
-    run.done = new Promise((resolve) => {
-      let finished = false;
-      const stopSending = () => {
-        run.exited = true;
-        clearTimeout(run.timer);
-        clearInterval(run.stopPoll);
-        clearInterval(run.heartbeat);
-        try { removeRequest(); }
-        catch (err) { run.tail = (run.tail + `Cannot clean request file: ${err.message}`).slice(-8192); }
-        const file = path.join(hive, 'control', 'stop.json');
-        try {
-          if (run.info.runId && JSON.parse(withFsRetry(() => fs.readFileSync(file, 'utf8'))).runId === run.info.runId) {
-            withFsRetry(() => fs.rmSync(file, { force: true }));
-          }
-        } catch (err) {
-          if (err.code !== 'ENOENT') run.tail = (run.tail + `Cannot clean stop request: ${err.message}`).slice(-8192);
+    active = superviseTeam({ hive, lease, child, info, env, removeRequest, onExit(exit, warning) {
+      lastExit = exit;
+      active = null;
+      if (warning) {
+        const current = readRunLease(hive);
+        if (current?.token === lease.token) {
+          syncOwner(current);
+          recoveryError = warning;
         }
-      };
-      const finish = (code, closed = false) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(run.drainTimer);
-        stopSending();
-        if (closed && startupRefused && !workStarted) releaseRunLease(hive, lease.token);
-        lastExit = { runId: run.info.runId, startedAt: run.info.startedAt, mode, request: run.info.request, exitCode: code ?? 1, finishedAt: new Date().toISOString(), outputTail: stripVTControlCharacters(run.tail).slice(-4096) };
-        if (active === run) active = null;
-        resolve();
-      };
-      child.stdout?.on('data', (d) => { run.tail = (run.tail + d).slice(-8192); });
-      child.stderr?.on('data', (d) => { run.tail = (run.tail + d).slice(-8192); });
-      child.once('error', (err) => {
-        run.tail += err.message;
-        if (!child.pid) { releaseRunLease(hive, lease.token); finish(null); }
-      });
-      child.once('exit', (code) => {
-        stopSending();
-        // Descendants can keep inherited output pipes open after the run process exits.
-        run.drainTimer = setTimeout(() => {
-          run.tail = (run.tail + '\nRun process exited but its output pipes did not close; descendant cleanup is unverified.').slice(-8192);
-          finish(code);
-          child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
-          if (child.connected) child.disconnect();
-          child.unref?.();
-        }, 1000);
-      });
-      child.once('close', (code) => finish(code, true));
-    });
+      }
+      onActivity();
+    } });
     return child.pid;
   }
 
   return {
     snapshot,
+    get activeRun() { return active?.info ?? null; },
+    get pendingHuman() { return currentQuestion(); },
+    get lastExit() { return lastExit ? recordedExit(savedState()) : null; },
     recoverGone,
     async handle(req, res, pathname) {
       try {
@@ -381,36 +426,41 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
         if (pathname === '/api/agents' && req.method === 'GET') return json(res, 200, agentCatalog(configuration()));
         if (pathname === '/api/agents' && req.method === 'POST') {
           const body = await readBody(req), config = configuration();
-          saveAgent(config, body.id, body, { create: true });
-          return json(res, 201, { ok: true, agent: agentCatalog(configuration()).roles.find((r) => r.id === body.id) });
+          return json(res, 201, { ok: true, agent: writeAgent(config, body.id, body, true) });
         }
         const agentRoute = /^\/api\/agents\/([^/]+)$/.exec(pathname);
         if (agentRoute && ['PATCH', 'DELETE'].includes(req.method)) {
-          const id = validateAgentId(agentRoute[1]), config = configuration();
+          const id = validateAgentId(agentRoute[1]);
+          const body = await agentBody(req);
+          const config = agentConfiguration(req, id);
           if (req.method === 'DELETE') {
-            if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) await readBody(req);
+            // A missing gate elsewhere in the workflow must not disable
+            // deletion protection for every remaining stage.
+            const stages = config.workflow?.gates;
             let workflow;
-            try { workflow = normalizeWorkflow(config.workflow, config.roles.filter((r) => r.kind === 'gate').map((r) => r.id)); }
-            catch { /* Invalid workflows must not prevent settings recovery. */ }
-            if (!AGENT_IDS.includes(id) && workflow?.gates.some((stage) => stage.includes(id))) throw error(409, `Configured workflow still names gate: ${id}`);
+            if (Array.isArray(stages)) {
+              try { workflow = normalizeWorkflow(config.workflow, stages.flat().filter(name => typeof name === 'string')); }
+              catch { /* Malformed stage shapes must still allow settings recovery. */ }
+            }
+            if (!AGENT_IDS.includes(id) && workflow?.gates.some(stage => stage.includes(id))) {
+              throw error(409, `Configured workflow still names gate: ${id}`);
+            }
             deleteAgent(config, id);
+            return json(res, 200, { ok: true });
           }
-          else saveAgent(config, id, await readBody(req));
-          return json(res, 200, { ok: true, ...(req.method === 'PATCH' ? { agent: agentCatalog(configuration()).roles.find((r) => r.id === id) } : {}) });
+          return json(res, 200, { ok: true, agent: writeAgent(config, id, body) });
         }
         const promptRoute = /^\/api\/agents\/([^/]+)\/prompt$/.exec(pathname);
         if (promptRoute && ['PUT', 'DELETE'].includes(req.method)) {
-          const id = promptRoute[1], config = configuration();
-          validateAgentId(id);
+          const id = validateAgentId(promptRoute[1]);
+          const body = await agentBody(req);
+          const config = agentConfiguration(req, id);
           if (!Object.hasOwn(config.agents, id)) throw error(404, 'Unknown agent');
           if (!resolvePrompt(config, id).editable) throw error(409, 'Prompt is pinned by configuration');
           const file = path.join(config.promptsDir, `${id}.md`);
           if (req.method === 'DELETE') {
-            if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) await readBody(req);
             fs.rmSync(file, { force: true });
-          }
-          else {
-            const body = await readBody(req);
+          } else {
             if (Object.keys(body).some((k) => k !== 'text') || typeof body.text !== 'string' || !body.text.trim()) throw error(400, 'Expected non-empty prompt text');
             if (Buffer.byteLength(body.text) > 32768) throw error(413, 'Prompt exceeds 32 KiB');
             const text = editablePromptText(id, body.text.trim());
@@ -436,38 +486,58 @@ export function createControl({ hive, workspace, task = false, runner = spawn, a
         if (pathname === '/api/auth/login/cancel') { await auth.cancel(body.id); return json(res, 202, { ok: true }); }
         if (pathname === '/api/auth/logout') { await auth.logout(body.provider); return json(res, 202, { ok: true }); }
         if (pathname === '/api/runs') return json(res, 202, { ok: true, pid: await start(body) });
-        if (pathname === '/api/runs/stop') { stop(); return json(res, 202, { ok: true }); }
+        const revision = req.headers['if-match'];
+        const match = revision === undefined ? undefined : /^"([a-f0-9]{64})"$/.exec(revision)?.[1] ?? '';
+        if (pathname === '/api/runs/stop') {
+          if (Object.keys(body).some(key => key !== 'runId')) throw error(400, 'Only the run ID is accepted');
+          stop(15000, body.runId, match);
+          return json(res, 202, { ok: true });
+        }
         if (pathname === '/api/runs/release') {
           if (recovery) throw error(409, 'Recovery is already in progress. Try again in a moment.');
-          if (active || closing || !body.runId || Object.keys(body).some((key) => key !== 'runId')) throw error(409, 'No matching orphan exists');
+          if (active || launching || closing || !body.runId || Object.keys(body).some((key) => key !== 'runId')) throw error(409, 'No matching orphan exists');
           const lease = readRunLease(hive);
-          recoveryToken = lease ? `${lease.runId}:${lease.token}` : null;
+          syncOwner(lease);
           try {
-            const warnings = await recoverOrphan(hive, body.runId, 'Released by the user', recoveryDocker);
+            const warnings = await recoverOrphan(hive, body.runId, 'Released by the user', recoveryDocker, { revision: match });
             recoveryError = null;
+            onActivity();
             return json(res, 200, { ok: true, warnings });
-          } catch (err) { if (err.status !== 409) recoveryError = err.message; throw err; }
+          } catch (err) { if (![409, 412].includes(err.status)) recoveryError = err.message; throw err; }
         }
-        if (pathname === '/api/chat') {
-          if (!active || active.exited || body.runId !== active.info.runId) throw error(409, 'Run is not active');
-          if (typeof body.to !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(body.to)) throw error(400, 'Invalid recipient');
-          if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 16000) throw error(400, 'Chat text must contain 1 to 16000 characters');
-          const instances = snapshot().instances;
-          const instance = Object.hasOwn(instances, body.to) ? instances[body.to] : null;
-          if (!instance || !CHAT_RECIPIENT_STATES.has(instance.status)) throw error(409, 'Recipient is unknown or terminal');
-          const dir = path.join(hive, 'control', 'chat');
-          fs.mkdirSync(dir, { recursive: true });
-          if (fs.readdirSync(dir).length >= 1000) throw error(429, 'Chat queue is full');
-          const id = randomUUID();
-          write(`control/chat/${id}.json`, { id, runId: active.info.runId, from: 'human', to: body.to, text: body.text });
-          return json(res, 202, { ok: true, id, delivery: 'queued' });
-        }
-        const pending = snapshot().pendingHuman;
-        if (!pending) throw error(409, 'No human answer is pending');
-        if (!validDecision(body, pending.options)) throw error(400, 'Invalid decision or feedback');
-        write('human/response.json', { runId: pending.runId, requestSeq: pending.requestSeq, decision: body.decision, ...(body.feedback !== undefined ? { feedback: body.feedback } : {}) });
-        json(res, 202, { ok: true });
+        if (!active || active.exited) throw error(409, 'Run is not active');
+        return withRunLease(hive, lease => {
+          active.verify(lease);
+          if (match !== undefined && match !== active.info.revision) throw error(412, 'The run changed. Review it before sending again.');
+          if (pathname === '/api/chat') {
+            if (body.runId !== active.info.runId) throw error(409, 'Run is not active');
+            if (typeof body.to !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(body.to)) throw error(400, 'Invalid recipient');
+            if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 16000) throw error(400, 'Chat text must contain 1 to 16000 characters');
+            const state = savedState(true);
+            const instances = state?.runId === active.info.runId ? state?.instances ?? {} : {};
+            const instance = Object.hasOwn(instances, body.to) ? instances[body.to] : null;
+            if (!instance || !CHAT_RECIPIENT_STATES.has(instance.status)) throw error(409, 'Recipient is unknown or terminal');
+            const dir = path.join(hive, 'control', 'chat');
+            fs.mkdirSync(dir, { recursive: true });
+            if (fs.readdirSync(dir).length >= 1000) throw error(429, 'Chat queue is full');
+            const id = randomUUID();
+            write(`control/chat/${id}.json`, { id, runId: active.info.runId, from: 'human', to: body.to, text: body.text });
+            return json(res, 202, { ok: true, id, delivery: 'queued' });
+          }
+          const pending = currentQuestion(true);
+          if (!pending) throw error(409, 'No human answer is pending');
+          if (body.runId !== undefined || body.requestSeq !== undefined) {
+            if (body.runId !== pending.runId || body.requestSeq !== pending.requestSeq)
+              throw error(409, 'The question changed. Review it before answering.');
+          }
+          if (responseSubmitted(hive, pending.runId, pending.requestSeq))
+            throw error(409, 'An answer was already submitted.');
+          if (!Array.isArray(pending.options) || !validDecision(body, pending.options)) throw error(400, 'Invalid decision or feedback');
+          write('human/response.json', { runId: pending.runId, requestSeq: pending.requestSeq, decision: body.decision, ...(body.feedback !== undefined ? { feedback: body.feedback } : {}) });
+          json(res, 202, { ok: true });
+        });
       } catch (err) {
+        if (!err.status && err.code === 'EBUSY') return json(res, 503, { error: 'Control is busy. Check again in a moment.' });
         const status = err.status ?? (pathname === '/api/runs' && err instanceof ConfigError ? 400 : 500);
         json(res, status, { error: status === 500 && !err.status ? 'Control operation failed' : err.message });
       }

@@ -89,7 +89,9 @@ test('download returns 202, status reports progress, and DELETE cancels with 204
   assert.equal(await accepted.text(), '');
   const status = async () => (await (await send('/status')).json()).models[0];
   await until(async () => (await status()).download?.received === 4);
-  assert.deepEqual((await status()).download, { received: 4, total: pin.bytes });
+  const progress = (await status()).download;
+  assert.match(progress.revision, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(progress, { received: 4, total: pin.bytes, revision: progress.revision });
   assert.equal((await send(route, { method: 'DELETE' })).status, 204);
   assert.equal((await status()).download, undefined);
   assert.deepEqual(await fs.readdir(modelDir), []);
@@ -122,4 +124,35 @@ test('transcribe returns 503 when engine unavailable and 429 when a request is a
   await close();
   await pending;
   assert.deepEqual(await fs.readdir(tmp), []);
+});
+
+test('a late cancellation must never delete a model that finished downloading', async t => {
+  const { send, install, modelFile } = await fixture(t);
+  await install();
+  const response = await send('/models/' + pin.id + '/download', { method: 'DELETE', headers: { ...client, 'If-Match': '"old-transfer"' } });
+  assert.equal(response.status, 412);
+  assert.deepEqual(await fs.readFile(modelFile), modelBytes);
+});
+
+test('a cancellation belongs to the displayed download, including across restart', async t => {
+  const { send, modelDir } = await fixture(t, { fetchModel: async () => new Response(new ReadableStream({
+    start(stream) { stream.enqueue(modelBytes.subarray(0, 4)); },
+  })) });
+  const route = '/models/' + pin.id + '/download';
+  const download = async () => (await (await send('/status')).json()).models[0].download;
+  const start = async () => {
+    assert.equal((await send(route, { method: 'POST' })).status, 202);
+    await until(async () => (await download())?.received === 4);
+    return (await download()).revision;
+  };
+  const cancel = async revision => (await send(route, { method: 'DELETE', headers: { ...client, 'If-Match': '"' + revision + '"' } })).status;
+  const a = await start();
+  assert.match(a, /^[a-f0-9-]{36}$/);
+  assert.equal(await cancel(a), 204);
+  const b = await start();
+  assert.notEqual(a, b);
+  assert.equal(await cancel(a), 412);
+  assert.equal((await download()).revision, b);
+  assert.equal(await cancel(b), 204);
+  assert.deepEqual(await fs.readdir(modelDir), []);
 });

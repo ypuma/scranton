@@ -79,7 +79,7 @@ export function createTerminalLog({ stream = process.stdout, env = process.env, 
         print(e, c.yellow(`Human needed: ${e.reason.split('\n')[0]}`));
         break;
       case 'hitl_response':
-        print(e, c.yellow(`${e.by === 'policy' ? 'Decided automatically' : 'Human decided'}: ${e.decision}${e.feedback ? ` - "${e.feedback}"` : ''}`));
+        print(e, c.yellow(`${e.by === 'policy' || e.by === 'unattended' ? 'Decided automatically' : 'Human decided'}: ${e.decision}${e.feedback ? ` - "${e.feedback}"` : ''}`));
         break;
       case 'milestone_finished':
         print(e, c.bold(`${e.milestoneId} ${e.status}`) + (e.reason ? ` - ${e.reason}` : ''));

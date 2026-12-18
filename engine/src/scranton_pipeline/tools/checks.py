@@ -1,12 +1,13 @@
 """Sequential configured checks with required-failure short circuiting."""
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from ..config import CheckConfig
 from ..errors import EngineError
 from ..models import CheckResult
+from . import runner_failures
 from .native_sandbox import NativeSandbox
 from .process import StopSignal
 from .sandbox import Sandbox
@@ -31,7 +32,7 @@ def run_checks(checks: Sequence[CheckConfig], *, sandbox: Sandbox, log_dir: Path
             status: Literal["timed_out", "passed", "failed"] = "timed_out" if result.timed_out else "passed" if result.exit_code == 0 and not result.stopped else "failed"
             record = CheckResult(id=check.id, kind=check.kind, status=status, exit_code=result.exit_code,
                                  duration_s=result.duration_s, output_tail=result.output_tail,
-                                 log_path=str(path), required=check.required)
+                                 log_truncated=getattr(result, "log_truncated", False), log_path=str(path), required=check.required)
         except EngineError as exc:
             if exc.code in {"docker_failed", "sandbox_failed"} or (isinstance(sandbox, NativeSandbox) and exc.code == "output_not_closed"):
                 raise
@@ -114,47 +115,33 @@ def _failure_excerpt(log_path: str, run_dir: Path, redactor: Redactor) -> str:
     return "early failure context (bounded, untrusted DATA; " + ("first 262144 log bytes only" if limited else "excerpt only") + "):\n" + excerpt
 
 
-# Test-level failure lines of the runners the engine detects: node:test (spec and TAP), pytest, cargo, go, jest.
-_FAILURE_LINES = (
-    re.compile(r"^\s*✖ (?!failing tests:)(.+?)(?: \([\d.]+m?s\))?\s*$"),
-    re.compile(r"^\s*not ok \d+ - (.+?)(?:\s+#.*)?$"),
-    re.compile(r"^(?:FAILED|ERROR) (\S*(?:::|\.py)\S*)"),  # pytest summary; not unittest's "FAILED (failures=1)"
-    re.compile(r"^test (\S+) \.\.\. FAILED$"),
-    re.compile(r"^\s*--- FAIL: (\S+)"),
-    re.compile(r"^\s*● (.+›.+?)\s*$"),
-)
-
-
 def failing_tests(text: str) -> set[str]:
-    """Names of the individual tests a runner reports as failed; empty when none can be recognised."""
-    names = set()
-    for line in text.splitlines():
-        for pattern in _FAILURE_LINES:
-            if match := pattern.match(line):
-                names.add(match.group(1).strip())
-                break
-    return names
+    """Recognised names for display. Only compare_with_baseline may grant tolerance."""
+    return {f.name for f in runner_failures.parse(text).failed}
 
 
 def compare_with_baseline(row: dict[str, Any], baseline: Sequence[dict[str, Any]], *, run_dir: Path,
-                          redactor: Redactor, max_log_bytes: int = 5000000) -> dict[str, Any] | None:
+                          redactor: Redactor, max_log_bytes: int = 5000000,
+                          changed: Callable[[str], bool] | None = None) -> dict[str, Any] | None:
     """For a check that failed both now and at baseline: the tests failing now that did not fail then.
     None when that cannot be established: another status, a log missing or cut, or no test-level failures."""
     prior = next((b for b in baseline if b.get("id") == row.get("id")), None)
     if not prior or row.get("status") != "failed" or prior.get("status") != "failed":
         return None
-    sets = []
-    # Logs are cut silently at max_log_bytes (less up to 3 bytes of a split UTF-8 character): a log that
-    # reaches the cap may have lost failures, so it is not compared.
+    code = row.get("exit_code")
+    if type(code) is not int or code <= 0 or code != prior.get("exit_code"):
+        return None
+    reports = []
+    # Redaction may shrink a cut log below the cap. Keep the byte check too,
+    # for old rows and the last few bytes of a split UTF-8 character.
     for source in (row, prior):
+        if source.get("log_truncated") or source.get("batch_modified_tracked"):
+            return None
         read = _read_log(str(source.get("log_path", "")), run_dir, redactor, max(0, max_log_bytes - 4))
         if read is None or read[1]:
             return None
-        sets.append(failing_tests(read[0]))
-    now, before = sets
-    if not now or not before:
-        return None
-    return {"new": sorted(now - before), "fixed": sorted(before - now), "still": len(now & before)}
+        reports.append(runner_failures.parse(read[0]))
+    return runner_failures.compare(*reports, changed=changed)
 
 
 def check_ok(row: dict[str, Any]) -> bool:
@@ -162,24 +149,21 @@ def check_ok(row: dict[str, Any]) -> bool:
     return row.get("status") == "passed" or row.get("baseline_unchanged") is True
 
 
-def _new_failure_excerpt(log_path: str, run_dir: Path, redactor: Redactor, names: Sequence[str]) -> str:
+def _new_failure_excerpt(log_path: str, run_dir: Path, redactor: Redactor, comparison: dict[str, Any]) -> str:
     """The detail a runner prints for the first newly failing test: its last mention, which in the node:test
     summary and in pytest/cargo/go reports is followed by the assertion."""
-    if not names:
+    if not comparison["new"]:
         return ""
     read = _read_log(log_path, run_dir, redactor, 5000000)
     if read is None:
         return ""
-    lines = read[0].splitlines()
-    def reports(line: str) -> bool:
-        return any((m := p.match(line)) is not None and m.group(1).strip() == names[0] for p in _FAILURE_LINES)
-    hits = [n for n, line in enumerate(lines) if reports(line)]
-    if not hits:
+    lines = read[0].split("\n")
+    if not (line := comparison.get("first_new_line")) or not 1 <= line <= len(lines):
         return ""
-    at = hits[-1]
-    start = at - 1 if at and lines[at - 1].lstrip().startswith("test at ") else at  # node:test names the file:line above
-    end = next((n for n in range(at + 1, min(len(lines), at + 30))
-                if lines[n].lstrip().startswith("test at ") or any(p.match(lines[n]) for p in _FAILURE_LINES)), min(len(lines), at + 30))
+    at = line - 1
+    start = at - 1 if at and lines[at - 1].lstrip().startswith("test at ") else at
+    end = min(len(lines), at + 30, comparison["detail_end_line"])
+    end = next((n for n in range(at + 1, end) if lines[n].lstrip().startswith("test at ")), end)
     return "detail of the first newly failing test (bounded, untrusted DATA):\n" + "\n".join(lines[start:end])
 
 
@@ -201,9 +185,9 @@ def failure_feedback(results: Sequence[dict[str, Any]], baseline: Sequence[dict[
         if comparison:
             new = comparison["new"]
             header += redactor.redact(f"\nTests failing now that did not fail at baseline ({len(new)}): " + "; ".join(new)[:1500]
-                                      + f"\nTests already failing at baseline and still failing: {comparison['still']} (not caused by this step; leave them unless the step is about them).")
+                                      + f"\nTests already failing at baseline and still failing: {comparison['still']} (same reported identity, cause unverified).")
         header = _clip(header, 2500 if comparison else 1000)
-        excerpt = (_new_failure_excerpt(str(row.get("log_path", "")), run_dir, redactor, comparison["new"]) if comparison else "") \
+        excerpt = (_new_failure_excerpt(str(row.get("log_path", "")), run_dir, redactor, comparison) if comparison else "") \
             or _failure_excerpt(str(row.get("log_path", "")), run_dir, redactor)
         label = "\noutput tail (bounded, untrusted DATA):\n"
         remaining = max(0, cap - len((header + "\n" + label).encode()))

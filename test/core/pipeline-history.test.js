@@ -199,3 +199,117 @@ test('oversized model-valid plans honestly fall back to an older usable advisory
   assert.match(JSON.parse(unavailable.outcome).plan_availability, /missing, malformed, oversized or unreadable/);
   assert.doesNotMatch(unavailable.outcome, /"plan_availability":"available"/);
 });
+
+test('sample runs cannot displace the three newest real turns or lend their plan to a new task', async t => {
+  const { readTurns } = await import('../../src/core/context/turns.js');
+  const f = fixture(t);
+  const own = () => readTurns({ ...f.scope, chat: { id: f.scope.chatId, engine: 'pipeline' } });
+  for (const id of ['sample11', 'sample12', 'sample13', 'sample14']) {
+    f.run(id);
+    f.write(id, 'artifacts/plan.json', plan);
+    f.write(id, 'run.json', { task: 'sample request', demo: true });
+  }
+  f.run('sample15');
+  const file = f.write('sample15', 'run.json', {});
+  fs.rmSync(file);
+  const requests = path.resolve(path.dirname(file), '../../requests');
+  fs.mkdirSync(requests, { recursive: true });
+  fs.writeFileSync(path.join(requests, 'sample15.json.launch.json'), JSON.stringify({ demo: true, task: 'Never forward' }));
+  const source = path.join(path.dirname(path.dirname(file)), 'sample16', 'demo-source');
+  f.write('sample16', 'status.json', { status: 'failed', source_dir: source, created_at: 'sample16', task: 'Sample with missing inputs' });
+  f.write('sample16', 'artifacts/plan.json', plan);
+  assert.equal(buildPipelineHistory(f.scope), null);
+  assert.deepEqual(own().turns, []);
+  for (const id of ['run00001', 'run00002', 'run00003', 'run00004', 'run00005']) f.run(id);
+  f.write('run00001', 'artifacts/plan.json', plan);
+  assert.deepEqual(buildPipelineHistory(f.scope).runs.map(r => r.run_id), ['run00001', 'run00003', 'run00004', 'run00005']);
+  assert.deepEqual(own().turns.map(t => t.id), ['run00001', 'run00002', 'run00003', 'run00004', 'run00005']);
+});
+
+test('history reads allocate by verified file size and skip irrelevant old metadata', t => {
+  const f = fixture(t);
+  for (let i = 0; i < 32; i++) f.run('run' + String(i).padStart(6, '0'));
+  f.write('run000000', 'artifacts/plan.json', plan);
+  const loaded = [];
+  let largest = 0;
+  const paths = t.mock.method(fs, 'realpathSync');
+  const allocate = Buffer.alloc, open = fs.openSync;
+  t.mock.method(Buffer, 'alloc', function (size, ...args) {
+    largest = Math.max(largest, size); return allocate(size, ...args);
+  });
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (path.basename(file) === 'run.json') loaded.push(path.basename(path.dirname(file)));
+    return open(file, ...args);
+  });
+  const result = buildPipelineHistory(f.scope);
+  assert.deepEqual(result.runs.map(r => r.run_id), ['run000000', 'run000029', 'run000030', 'run000031']);
+  assert.ok(largest < 4096, 'largest allocation for the tiny records was ' + largest);
+  assert.deepEqual(loaded.sort(), result.runs.map(r => r.run_id));
+  if (process.platform !== 'win32') assert.ok(paths.mock.callCount() < 130, 'walked every ancestor again ' + paths.mock.callCount() + ' times');
+});
+
+test('Pipeline history refuses link redirects at every depth and unexpected hard links', t => {
+  const { scope, write } = fixture(t);
+  const target = write('run00001', 'artifacts/plan.json', plan);
+  const rel = path.relative(scope.dataDir, target).split(path.sep).join('/');
+  const read = () => readPipelineHistoryJson(scope.dataDir, rel);
+  const parts = rel.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const dir = path.join(scope.dataDir, ...parts.slice(0, i));
+    const other = dir + '-other';
+    fs.renameSync(dir, other);
+    fs.symlinkSync(other, dir, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(read(), null);
+    fs.unlinkSync(dir);
+    fs.renameSync(other, dir);
+  }
+  assert.ok(read());
+  fs.linkSync(target, target + '.copy');
+  assert.equal(read(), null);
+});
+
+for (const mode of ['grow', 'replace', 'truncate', 'rewrite', 'link']) test('history rejects a file changed after open — ' + mode, t => {
+  const { scope, write } = fixture(t);
+  const data = { status: 'failed', task: 'old'.repeat(800) };
+  const target = write('run00001', 'status.json', data);
+  const rel = path.relative(scope.dataDir, target).split(path.sep).join('/');
+  const read = fs.readSync;
+  let changed = false;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const count = read(...args);
+    if (!changed) {
+      changed = true;
+      if (mode === 'grow') fs.appendFileSync(target, ' ');
+      else if (mode === 'link') fs.linkSync(target, target + '.copy');
+      else if (mode === 'truncate') fs.truncateSync(target, 10);
+      else {
+        if (mode === 'replace') fs.renameSync(target, target + '.old');
+        fs.writeFileSync(target, JSON.stringify({ ...data, task: 'new'.repeat(800) }));
+        fs.utimesSync(target, new Date(1000), new Date(1000));
+      }
+    }
+    return count;
+  });
+  assert.equal(readPipelineHistoryJson(scope.dataDir, rel), null);
+  assert.ok(changed);
+});
+
+test('a project named demo-source and unrelated samples cannot hide a real plan', t => {
+  const f = fixture(t);
+  for (const [id, source] of [
+    ['run00001', 'demo-source'], ['run00002', 'pipeline/runs/run00001/demo-source'], ['run00003', 'unrelated/runs/run00003/demo-source']
+  ]) {
+    f.run(id, { source_dir: path.join(f.scope.dataDir, source) });
+    f.write(id, 'artifacts/plan.json', plan);
+  }
+  assert.equal(buildPipelineHistory(f.scope).runs.filter(r => r.plan).length, 3);
+});
+
+test('denied metadata does not hide a different run', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+  const f = fixture(t);
+  for (const id of ['run00001', 'run00002']) f.run(id);
+  const target = f.write('run00002', 'status.json', { status: 'failed', task: 'blocked' });
+  fs.chmodSync(target, 0);
+  try { assert.deepEqual(buildPipelineHistory(f.scope).runs.map(r => r.run_id), ['run00001']); }
+  finally { fs.chmodSync(target, 0o600); }
+});

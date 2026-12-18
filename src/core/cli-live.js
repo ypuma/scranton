@@ -1,46 +1,62 @@
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { approveToolCall } from './agent/index.js';
+import { ApprovalConflict, approvalExpired, approvalReader, submitApproval } from './agent-control.js';
+import { parseAgentIdentity } from './agent/identity.js';
+import { validApprovalStep } from './agent/approval.js';
 import { quotePathArgument } from './run-summary.js';
-
-const terminal = new Set(['SUCCESS', 'ERROR', 'CANCELLED']);
+import { terminal } from './durable/shared.js';
 export const safeTerminal = value => stripVTControlCharacters(String(value)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufe0e\ufe0f\u2028\u2029]/g, '');
 
-export async function pendingApproval(client, workflowId, callId) {
+const superseded = Symbol('approval superseded');
+class InactiveApproval extends Error {}
+
+export async function pendingApproval(client, workflowId, callId, step, hiveDir) {
   const status = await client.retrieveWorkflow(workflowId).getStatus();
-  if (!status) throw Error('Unknown workflow');
+  if (!status) throw new InactiveApproval('Unknown workflow');
   const state = await client.getEvent(workflowId, 'agent_state', { timeoutSeconds: 0 });
-  if (state?.phase !== 'waiting_approval' || state.detail?.callId !== callId) throw Error('Tool call is not pending approval');
+  if (state?.phase !== 'waiting_approval' || state.detail?.callId !== callId) throw new InactiveApproval('Tool call is not pending approval');
   const detail = state.detail;
-  if (!Number.isFinite(Date.parse(detail.deadline)) || Date.parse(detail.deadline) <= Date.now()) throw Error('Approval expired; denied by timeout');
-  if (terminal.has(status.status)) throw Error('Tool call is not pending approval (workflow ended)');
+  if (detail.workflowId !== workflowId || !validApprovalStep(detail.step) || step !== undefined && detail.step !== step) throw new InactiveApproval('Tool call is not pending at that step');
+  if (detail.repeated && step === undefined) throw new InactiveApproval(`Reused call ID. Review the current approval prompt and include --step ${detail.step}.`);
+  if (approvalExpired(detail.deadline)) throw new InactiveApproval(detail.limitedBy === 'agent_timeout' ? 'Agent time limit reached' : 'Approval expired; denied by timeout');
+  if (terminal(status.status)) throw new InactiveApproval('Tool call is not pending approval (workflow ended)');
+  if (hiveDir) {
+    const id = parseAgentIdentity({ workflowId, name: 'scranton.agent.v1' });
+    if (!id || !approvalReader(hiveDir)(id.runId, detail)) throw new InactiveApproval('Tool call is not pending approval for this run');
+  }
   return detail;
 }
 
+const argumentsText = args => JSON.stringify(args ?? {}).replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f\ufe00-\ufe0f]/gu,
+  c => '\\u{' + c.codePointAt(0).toString(16) + '}');
+
 const accessCanWrite = detail => detail.tool === 'request_access' && detail.args.mode === 'write' && detail.protected !== 'scranton-state';
-function showAccess(detail, stderr) {
+function showApprovalContext(detail, stderr) {
+  if (detail.tool === 'write' && detail.args?.replaceUnread === true) stderr.write('This write can replace unread content.\n');
+  if (detail.limitedBy === 'agent_timeout') stderr.write('The agent time limit shortens this approval window.\n');
   if (detail.tool === 'request_access') stderr.write(safeTerminal(`Access: ${detail.args.mode} ${detail.args.path}; reason: ${detail.args.reason}${detail.protected ? '; protected: ' + detail.protected : ''}${detail.warning ? '; ' + detail.warning : ''}\n`));
 }
 
 export async function promptApproval(detail, { agent, stdin, stderr, signal }) {
-  showAccess(detail, stderr);
-  stderr.write(safeTerminal(`Approval required: ${agent}; tool: ${detail.tool}\nArguments: ${JSON.stringify(detail.args)}\nDeadline: ${detail.deadline} (${detail.timeoutSeconds}s) ${accessCanWrite(detail) ? '[y=write/r=read/N=deny]' : '[y/N]'} `));
+  showApprovalContext(detail, stderr);
+  stderr.write(safeTerminal(`Approval required: ${agent}; tool: ${detail.tool}\nArguments: ${argumentsText(detail.args)}\nDeadline: ${detail.deadline ?? 'unknown'} (${detail.timeoutSeconds ?? 600}s) ${accessCanWrite(detail) ? '[y=write/r=read/N=deny]' : '[y/N]'} `));
   const rl = createInterface({ input: stdin, terminal: false });
   return new Promise(resolve => {
     let settled = false;
     const finish = (approved, reason) => {
       if (settled) return;
       settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); rl.close(); stdin.pause?.();
-      stderr.write(`${reason}\n`); resolve(approved);
+      if (reason) stderr.write(`${reason}\n`);
+      resolve(approved);
     };
-    const abort = () => finish(false, 'Denied (run ended)');
-    const remaining = Date.parse(detail.deadline) - Date.now();
-    const timer = setTimeout(() => finish(false, 'Denied (approval timed out)'), Number.isFinite(remaining) ? Math.max(0, Math.min(remaining, 86400 * 1000)) : 0);
+    const abort = () => finish(null, signal.reason === superseded ? 'Request no longer pending' : 'Run ended');
+    const remaining = detail.deadline == null ? 600_000 : Date.parse(detail.deadline) - Date.now();
+    const timer = setTimeout(() => finish(false, detail.limitedBy === 'agent_timeout' ? 'Agent time limit reached' : 'Denied (approval timed out)'), Number.isFinite(remaining) ? Math.max(0, Math.min(remaining, 86400 * 1000)) : 0);
     rl.once('line', line => {
       const read = accessCanWrite(detail) && /^r(?:ead)?$/i.test(line.trim());
       const yes = /^y(?:es)?$/i.test(line.trim());
-      finish(read ? 'read' : yes, read ? 'Approved read only' : yes ? 'Approved' : 'Denied');
+      finish(read ? 'read' : yes);
     });
     rl.once('close', () => finish(false, 'Denied (input closed)'));
     signal?.addEventListener('abort', abort, { once: true });
@@ -48,8 +64,28 @@ export async function promptApproval(detail, { agent, stdin, stderr, signal }) {
   });
 }
 
+// Preserve the print buffer across reconnects. Only retry reads, never
+// replay text that was already handed to the renderer.
+async function* output(client, workflowId, signal) {
+  let offset = 0, failures = 0;
+  for (;;) {
+    try {
+      const options = { fromOffset: offset, pageSize: 128, ...(signal && { onIdle: () => !signal.aborted }) };
+      for await (const row of client.readStream(workflowId, 'output', options)) {
+        offset = (row.offset ?? offset) + 1;
+        failures = 0;
+        yield row.value;
+      }
+      return;
+    } catch (error) {
+      if (++failures > 3 || client.closed || signal?.aborted) throw error;
+      await sleep(50 * failures, undefined, { signal });
+    }
+  }
+}
+
 // Batch replay bursts before displaying them: a marker replaces even the same attempt number.
-export async function streamAnswer(client, workflowId, { stdout, agent = workflowId, quiet = false }) {
+export async function streamAnswer(client, workflowId, { stdout, agent = workflowId, quiet = false, signal }) {
   const steps = new Map();
   let timer, quietTimer;
   const flush = (remainder = false) => {
@@ -65,11 +101,19 @@ export async function streamAnswer(client, workflowId, { stdout, agent = workflo
     }
   };
   try {
-    for await (const { value } of client.readStream(workflowId, 'output', { fromOffset: 0, pageSize: 128 })) {
+    for await (const value of output(client, workflowId, signal)) {
       if (value.type === 'attempt_start') {
         if (!quiet && steps.get(value.step)?.shown) stdout.write(`[${safeTerminal(agent)}] [previous ${safeTerminal(value.step)} attempt superseded]\n`);
         if (!steps.has(value.step)) flush(true);
         steps.set(value.step, { attempt: value.attempt, pending: '', shown: false });
+      } else if (value.type === 'retry_wait') {
+        const state = steps.get(value.step);
+        if (state && state.attempt === value.attempt) state.pending = '';
+        const ms = Date.parse(value.retry?.until) - Date.now();
+        if (!quiet && ms > 500) {
+          const label = value.retry.reason === 'rate_limit' ? 'Rate limited' : 'Provider temporarily unavailable';
+          stdout.write(`[${safeTerminal(agent)}] ${label}. Retrying in ${Math.ceil(ms / 1000)}s.\n`);
+        }
       } else if (value.kind === 'text' && !String(value.step).startsWith('compact:')) {
         const state = steps.get(value.step);
         if (state && state.attempt === value.attempt) {
@@ -84,49 +128,100 @@ export async function streamAnswer(client, workflowId, { stdout, agent = workflo
   } finally { clearTimeout(timer); clearTimeout(quietTimer); flush(true); }
 }
 
-export function startCliLive({ openClient, workflows, stdout, stderr, stdin, scope, quiet = false, pollMs = 100 }) {
+export function startCliLive({ openClient, workflows, stdout, stderr, stdin, scope, hiveDir, quiet = false, pollMs = 100 }) {
   const controller = new AbortController(), jobs = new Map(), seen = new Set();
-  let client, stopping = false, prompting = Promise.resolve();
+  let client, active, stopping = false, prompting = Promise.resolve();
+  const keyOf = (id, detail) => JSON.stringify([id, detail.step, detail.callId]);
+  const retryApproval = async (operation, retries = 2) => {
+    for (let attempt = 0; ; attempt++) {
+      if (stopping) return;
+      try { return await operation(); }
+      catch (error) {
+        if (error instanceof InactiveApproval || error instanceof ApprovalConflict || attempt >= retries) throw error;
+        await sleep(50 * (attempt + 1), undefined, { signal: controller.signal });
+      }
+    }
+  };
+  const command = (id, d, approved) => [
+    'scranton approve', quotePathArgument(id), quotePathArgument(d.callId),
+    '--step', d.step, approved === 'read' ? '--yes --grant read' : approved ? '--yes' : '--no', scope,
+  ].map(v => safeTerminal(v ?? '').replace(/[\r\n\t]/g, '')).join(' ').trimEnd();
   const approval = (workflowId, agent, detail) => {
-    const key = JSON.stringify([workflowId, detail.step, detail.callId]);
+    const key = keyOf(workflowId, detail);
     if (seen.has(key)) return;
     seen.add(key);
     prompting = prompting.then(async () => {
       if (stopping) return;
+      let presented = false, answer;
+      const check = () => pendingApproval(client, workflowId, detail.callId, detail.step, hiveDir);
       try {
-        const current = await pendingApproval(client, workflowId, detail.callId);
-        if (current.step !== detail.step) return;
+        const current = await retryApproval(check);
+        if (stopping) return;
         if (!stdin?.isTTY || !stderr.isTTY) {
-          showAccess(current, stderr);
-          stderr.write(safeTerminal(`Approval required: ${agent}; ${current.tool}; arguments: ${JSON.stringify(current.args)}; deadline: ${current.deadline}\n`));
-          stderr.write(`scranton approve ${safeTerminal(quotePathArgument(workflowId))} ${safeTerminal(quotePathArgument(current.callId))} --yes ${safeTerminal(scope).replace(/[\r\n\t]/g, '')}\n`);
+          showApprovalContext(current, stderr);
+          stderr.write(safeTerminal(`Approval required: ${agent}; ${current.tool}; arguments: ${argumentsText(current.args)}; deadline: ${current.deadline ?? 'unknown'}\n`));
+          stderr.write(command(workflowId, current, true) + '\n');
           return;
         }
-        const approved = await promptApproval(detail, { agent, stdin, stderr, signal: controller.signal });
+        const prompt = new AbortController();
+        active = { key, workflowId, prompt };
+        presented = true;
+        const signal = AbortSignal.any([controller.signal, prompt.signal]);
+        const approved = await promptApproval(current, { agent, stdin, stderr, signal });
+        active = null;
+        if (stopping || signal.aborted) return;
+        // A transport failure can mean a lost ACK. Recheck the exact step
+        // before resending. The first accepted answer owns the durable key.
+        answer = approved;
+        const confirmed = await retryApproval(async () => {
+          const pending = await check();
+          if (!stopping) return submitApproval(client, workflowId, { ...pending, ...(approved === 'read' ? { grant: 'read' } : {}) }, Boolean(approved), 'human-cli');
+        }, 5);
+        if (!stopping && !confirmed) stderr.write('Answer submitted. The recorded decision is unconfirmed. Check the tool result.\n');
+        else if (!stopping) stderr.write(approved === 'read' ? 'Read approval sent\n' : approved ? 'Approval sent\n' : 'Denial sent\n');
+      } catch (error) {
+        active = null;
+        if (!presented && !(error instanceof InactiveApproval)) seen.delete(key);
         if (stopping) return;
-        await pendingApproval(client, workflowId, detail.callId);
-        await approveToolCall(client, workflowId, { ...detail, ...(approved === 'read' ? { grant: 'read' } : {}) }, Boolean(approved), 'human-cli');
-      } catch (error) { if (!stopping) stderr.write(`Approval: ${safeTerminal(error.message)}\n`); }
+        stderr.write(`Approval: ${safeTerminal(error.message)}\n`);
+        if (answer !== undefined && !(error instanceof InactiveApproval || error instanceof ApprovalConflict) && !approvalExpired(detail.deadline)) {
+          stderr.write('Could not confirm your answer. To retry this decision while pending, run\n' + command(workflowId, detail, answer) + '\n');
+        }
+      }
     });
   };
   const scan = async () => {
-    for (const row of await workflows(client)) {
+    client ??= await openClient();
+    const rows = await workflows(client);
+    if (active && !rows.some(row => row.workflowId === active.workflowId)) active.prompt.abort(superseded);
+    let issue;
+    for (const row of rows) {
       const id = row.workflowId, agent = row.agent ?? id;
-      if (!jobs.has(id)) jobs.set(id, streamAnswer(client, id, { stdout, agent, quiet }).catch(error => {
+      if (!jobs.has(id)) jobs.set(id, streamAnswer(client, id, { stdout, agent, quiet, signal: controller.signal }).catch(error => {
         if (!stopping) stderr.write(`Live output: ${safeTerminal(error.message)}\n`);
       }));
-      if (!terminal.has(row.status)) {
-        const state = await client.getEvent(id, 'agent_state', { timeoutSeconds: 0 });
-        if (state?.phase === 'waiting_approval') approval(id, agent, state.detail);
-      }
+      if (stopping) continue;
+      const current = active;
+      try {
+        const state = terminal(row.status) ? null : await client.getEvent(id, 'agent_state', { timeoutSeconds: 0 });
+        const detail = state?.phase === 'waiting_approval' ? state.detail : null;
+        if (current?.workflowId === id && (!detail || keyOf(id, detail) !== current.key)) current.prompt.abort(superseded);
+        if (detail) approval(id, agent, detail);
+      } catch (error) { issue ??= error; }
     }
+    if (issue) throw issue;
   };
   const done = (async () => {
-    try {
-      client = await openClient();
-      while (!stopping) { await scan(); await sleep(pollMs, undefined, { signal: controller.signal }).catch(() => {}); }
-      await scan();
-    } catch (error) { if (!stopping) stderr.write(`Live output: ${safeTerminal(error.message)}\n`); }
+    let failures = 0;
+    while (!stopping) {
+      try { await scan(); failures = 0; }
+      catch (error) {
+        if (!stopping && !failures++) stderr.write(`Live output: ${safeTerminal(error.message)}. Retrying.\n`);
+      }
+      const delay = failures ? Math.min(2000, pollMs * 2 ** Math.min(failures, 6)) : pollMs;
+      await sleep(delay, undefined, { signal: controller.signal }).catch(() => {});
+    }
+    if (client) await scan().catch(() => {});
   })();
   return { async stop() {
     stopping = true; controller.abort(); await done; await prompting;

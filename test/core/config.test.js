@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ConfigError, defaultTools, loadConfig, loadDotEnv, parseCommandSpec } from '../../src/core/config.js';
+import { ConfigError, defaultTools, loadConfig, loadDotEnv, parseCommandSpec, windowsBashAvailable } from '../../src/core/config.js';
 import { tempDir } from './helpers.js';
 
 const base = { cwd: path.resolve('some', 'project'), platform: 'linux', hasBash: true };
@@ -263,4 +263,28 @@ test('adaptive cycle keys validate and follow flags > env > file > defaults', ()
     for (const value of values) assert.throws(() => load({ fileConfig: { [key]: value } }), new RegExp(key));
   }
   assert.equal(load({ flags: { maxCycles: '50', maxStalled: '10', milestoneTokens: '20000000' } }).milestoneTokenBudget, 20000000);
+});
+
+test('Windows shell discovery agrees with execution and skips the system launchers', (t) => {
+  const root = tempDir(t);
+  const paths = ['System32', 'WindowsApps', 'Sysnative', 'My Git'];
+  for (const dir of paths) {
+    fs.mkdirSync(path.join(root, dir));
+    fs.writeFileSync(path.join(root, dir, 'bash.exe'), '');
+  }
+  for (const dir of paths.slice(0, 3)) assert.equal(windowsBashAvailable({ Path: path.join(root, dir) }), false);
+  assert.equal(windowsBashAvailable({ PaTh: '"' + path.join(root, 'My Git') + '"' }), true);
+});
+
+test('Windows automatic shell fallback keeps an existing bash approval on the effective shell', () => {
+  const win = { ...base, platform: 'win32', env: {}, fileConfig: { approvals: { tools: ['bash'] } } };
+  const names = (opts = {}) => loadConfig({ ...win, ...opts }).approvals.tools;
+  assert.deepEqual(names(), ['bash', 'powershell']);
+  assert.deepEqual(names({ flags: { approve: 'bash,read,bash' } }), ['bash', 'read', 'powershell']);
+  assert.deepEqual(names({ flags: { approve: 'bash,powershell' } }), ['bash', 'powershell']);
+  assert.deepEqual(names({ flags: { approve: '' } }), []);
+  assert.deepEqual(names({ flags: { trustedHost: true }, hasBash: false }), ['bash', 'powershell']);
+  assert.deepEqual(names({ flags: { trustedHost: true } }), ['bash']);
+  assert.deepEqual(names({ flags: { sandbox: 'docker' }, hasBash: false }), ['bash']);
+  assert.deepEqual(names({ platform: 'darwin' }), ['bash']);
 });

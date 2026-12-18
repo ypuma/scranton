@@ -198,3 +198,91 @@ test('final review: malformed workflow shapes never break agents CRUD or control
     assert.equal((await call('/api/agents/seclint', 'DELETE')).status, 409, 'well-formed configured workflow blocks deletion');
   }
 });
+
+test('agent revisions prevent a stale window from changing settings, prompts and deletions', async (t) => {
+  for (const registry of [false, true]) {
+    const { call } = await fixture(t, registry);
+    const path = '/api/agents/seclint';
+    const prompt = path + '/prompt';
+    const current = async () => (await call('/api/agents')).body.roles.find((r) => r.id === 'seclint');
+    const match = (role) => ({ 'If-Match': '"' + role.revision + '"' });
+    const first = (await call('/api/agents', 'POST', definition)).body.agent;
+    assert.match(first.revision, /^[a-f0-9]{64}$/);
+    await call('/api/agents/hank', 'PATCH', { thinking: 'low' });
+    assert.equal((await current()).revision, first.revision);
+    const change = await call(path, 'PATCH', { tools: ['read'] }, match(first));
+    assert.equal(change.status, 200);
+    const second = change.body.agent;
+    assert.equal(second.revision, (await current()).revision);
+    assert.notEqual(first.revision, second.revision);
+    for (const [url, method, data] of [[path, 'PATCH', { tools: ['read', 'bash'] }], [prompt, 'PUT', { text: 'Old draft' }], [prompt, 'DELETE'], [path, 'DELETE']]) {
+      const stale = await call(url, method, data, match(first));
+      assert.equal(stale.status, 412);
+      assert.match(stale.body.error, /changed/i);
+      assert.deepEqual(await current(), second);
+    }
+    assert.equal((await call(prompt, 'PUT', { text: 'New prompt' }, match(second))).status, 200);
+    const third = await current();
+    assert.equal(third.prompt.text, 'New prompt');
+    assert.notEqual(second.revision, third.revision);
+    assert.equal((await call(prompt, 'DELETE', undefined, match(second))).status, 412);
+    assert.equal((await call(prompt, 'DELETE', undefined, match(third))).status, 200);
+    assert.equal((await call(path, 'DELETE', undefined, match(await current()))).status, 200);
+    assert.equal((await call(path, 'PATCH', { tools: ['read'] }, match(third))).status, 412);
+  }
+});
+
+test('new roles validate dormant config overrides and return only the changed role before committing', async (t) => {
+  const { call, settings } = await fixture(t);
+  const original = fs.readFileSync;
+  let override;
+  t.mock.method(fs, 'readFileSync', function(file, ...args) {
+    if (typeof file === 'string' && path.resolve(file) === path.join(PACKAGE_ROOT, 'scranton.config.json')) {
+      return JSON.stringify({ agents: { seclint: override } });
+    }
+    return original.call(this, file, ...args);
+  });
+  assert.equal((await call('/api/agents/oscar', 'PATCH', { thinking: 'low' })).status, 200);
+  const document = path.join(settings, 'agents.json');
+  const before = fs.readFileSync(document, 'utf8');
+  for (override of [{ tools: ['write'] }, { tools: ['read', 'bash'] }, { thinking: 'invalid' }, { skill: 'does-not-exist.md' }]) {
+    const rejected = await call('/api/agents', 'POST', { ...definition, tools: ['read'] });
+    assert.equal(rejected.status, 409);
+    assert.equal(fs.readFileSync(document, 'utf8'), before);
+    assert.equal((await call('/api/agents')).status, 200);
+  }
+  override = { tools: ['read'] };
+  const prompts = path.join(settings, 'prompts');
+  fs.mkdirSync(path.join(prompts, 'oscar.md'), { recursive: true });
+  const result = await call('/api/agents', 'POST', { ...definition, tools: ['read'] });
+  assert.equal(result.status, 201);
+  assert.equal(result.body.agent.toolsPinned, true);
+  assert.deepEqual(result.body.agent.tools, ['read']);
+  assert.equal((await call('/api/agents/seclint', 'PATCH', { tools: ['read', 'grep'] })).status, 409);
+  assert.equal((await call('/api/agents/seclint', 'PATCH', { title: 'Updated' })).status, 200);
+});
+
+test('missing workflow entries do not allow deletion of a different configured gate', async (t) => {
+  const { call } = await fixture(t, false, { gates: 'seclint+missing' });
+  assert.equal((await call('/api/agents', 'POST', definition)).status, 201);
+  assert.equal((await call('/api/agents', 'POST', { ...definition, id: 'other' })).status, 201);
+  assert.equal((await call('/api/agents/seclint', 'DELETE')).status, 409);
+  assert.equal((await call('/api/agents/other', 'DELETE')).status, 200);
+});
+
+test('recreating a skipped gate starts with the new definition and detaches the old saved prompt', async (t) => {
+  const { call, settings } = await fixture(t);
+  await call('/api/agents', 'POST', definition);
+  await call('/api/agents/seclint/prompt', 'PUT', { text: 'Old reviewer prompt' });
+  const file = path.join(settings, 'agents.json');
+  fs.writeFileSync(file, JSON.stringify({ v: 1, agents: { seclint: { ...definition, tools: ['edit'] } } }));
+  const again = await call('/api/agents', 'POST', { ...definition, passKeyword: 'CHECK_OK' });
+  assert.equal(again.status, 201);
+  assert.equal(again.body.agent.prompt.source, 'builtin');
+  assert.match(again.body.agent.prompt.text, /CHECK_OK/);
+  const dir = path.join(settings, 'prompts');
+  const names = fs.readdirSync(dir);
+  assert.equal(names.length, 1);
+  assert.match(names[0], /^seclint.*\.bak$/);
+  assert.equal(fs.readFileSync(path.join(dir, names[0]), 'utf8'), 'Old reviewer prompt\n');
+});

@@ -102,9 +102,9 @@ test('the message composer and run form keep their bounds and labels', () => {
   assert.match(form, /parallel: '', sandbox: 'scranton', trusted: false,/, 'the Scranton sandbox is the default');
   assert.match(pipe, /const pick = sandboxPick \?\? 'scranton';/, 'pf-scranton: the Scranton sandbox is the default');
   assert.match(form, /approvalTimeout: '600'/);
-  assert.match(view, /<TextInput id="f-approve-timeout" label="Wait up to"[\s\S]*?htmlMaxLength=\{5\}/);
-  // the approval cards are an island that draws nothing while no call waits
-  assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'approvals', 'approvals.jsx'), 'utf8'), /if \(!s\.cards\.length\) return null;/, 'the approval cards start hidden');
+  assert.match(view, /<TextInput id="f-approve-timeout" label="Wait up to"[\s\S]*?maxLength=\{5\}/);
+  // the approval island draws nothing without a call or a pending decision warning
+  assert.match(readFileSync(path.join(PUBLIC, '..', 'src', 'approvals', 'approvals.jsx'), 'utf8'), /if \(!s\.cards\.length && !s\.notices\?\.length\) return null;/, 'the approval cards start hidden');
   // the acknowledgement of the host is shown with the host, and never given by the page: a chat that already ran on
   // the host has it ticked by the drawer (trust.js), a new one does not
   assert.match(view, /\{s\.trust && \(\n\s+<CheckboxInput id="f-trusted"/);

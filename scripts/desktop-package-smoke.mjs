@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { artifactPlan, readDesktopVersion } from './desktop-artifact-receipt.mjs';
+import { validateId } from '../src/core/registry-paths.js';
 import { nodeTestResults } from '../src/core/agent/suite-results.js';
 
 export function readyUrl(line, pid) {
@@ -171,7 +172,7 @@ async function probeDashboard(url) {
   assert.match(await response.text(), /<title>Scranton\b/i, 'Expected the packaged Scranton dashboard');
 }
 
-export async function probeProject(url, node, env, previous) {
+export async function probeProject(url, node, env, previous, { legacyProjectDemo = false } = {}) {
   const workspace = path.join(env.HOME, 'desktop-project');
   const api = async (endpoint, body) => {
     const response = await fetch(new URL(endpoint, url), {
@@ -211,17 +212,27 @@ export async function probeProject(url, node, env, previous) {
   assert.ok(state.runId && state.runId === runs[0].runId);
   assert.equal(runs[0].status, 'success', runs[0].summary);
   assert.deepEqual(state.milestones.map(m => m.status), ['passed', 'passed', 'passed']);
+  // Only the old side of an upgrade may establish a project-root receipt.
+  const sample = path.join(env.XDG_DATA_HOME, 'projects', validateId(project.id), 'chats', validateId(chat.id), 'demo-' + validateId(state.runId));
+  const delivery = previous?.delivery ?? (legacyProjectDemo ? 'project' : 'sample');
+  assert.ok(delivery === 'sample' || delivery === 'project');
+  const cwd = delivery === 'sample' ? sample : workspace;
+  if (delivery === 'sample') {
+    assert.equal(runs[0].simulated, true);
+    assert.deepEqual(fs.readdirSync(workspace), [], 'A demo changed the registered project');
+    assert.equal(fs.realpathSync(sample), path.resolve(fs.realpathSync(env.XDG_DATA_HOME), path.relative(env.XDG_DATA_HOME, sample)));
+  } else assert.equal(fs.existsSync(sample), false, 'Unexpected sample in a project-root demo');
   const files = ['README.md', 'cli.js', 'todo.js', 'test/todo.test.js'];
-  const hashes = files.map(file => createHash('sha256').update(fs.readFileSync(confinedFile(workspace, path.join(workspace, file)))).digest('hex'));
-  const receipt = { project: project.id, chat: chat.id, run: state.runId, hashes };
+  const hashes = files.map(file => createHash('sha256').update(fs.readFileSync(confinedFile(cwd, path.join(cwd, file)))).digest('hex'));
+  const receipt = { project: project.id, chat: chat.id, run: state.runId, delivery, hashes };
   if (previous) assert.deepEqual(receipt, previous, 'Run history or project files changed on restart');
   // The demo simulates shell results. Execute its delivered tests with the package's own Node.
-  const output = run(node, ['--test', 'test/todo.test.js'], { cwd: workspace, env, timeout: 30000 });
-  assert.equal(nodeTestResults(output)?.tests.passed, 2, output);
+  const output = run(node, ['--test', 'test/todo.test.js'], { cwd, env, timeout: 30000 });
+  assert.deepEqual(nodeTestResults(output)?.tests, { total: 2, passed: 2, failed: 0, cancelled: 0, skipped: 0, todo: 0 }, output);
   return receipt;
 }
 
-async function runSidecar({ app, node, helper }, { env, dirs }, previous) {
+async function runSidecar({ app, node, helper }, { env, dirs }, previous, options) {
   const envFile = path.join(dirs.data, '.env');
   const proc = launch(node, [`--env-file-if-exists=${envFile}`, path.join(app, 'bin/scranton.js'),
     'app-server', '--data', dirs.data, '--legacy-workspace', path.join(dirs.home, 'legacy-workspace')], {
@@ -245,7 +256,7 @@ async function runSidecar({ app, node, helper }, { env, dirs }, previous) {
       });
     });
     await probeDashboard(url);
-    const receipt = await probeProject(url, node, env, previous);
+    const receipt = await probeProject(url, node, env, previous, options);
     ready = true;
     return receipt;
   } catch (error) {
@@ -354,7 +365,7 @@ export function checkUpgrade(from, to) {
   assert.ok(changed >= 0 && parts[1][changed] > parts[0][changed], 'Expected a newer second package');
 }
 
-async function checkPackages(before, after) {
+async function checkPackages(before, after, options) {
   const mac = process.platform === 'darwin';
   assert.ok(mac || process.platform === 'linux', 'Only macOS and Linux packages are supported');
   const [first, second] = [before, after].map(dir => {
@@ -370,16 +381,19 @@ async function checkPackages(before, after) {
   const work = fs.mkdtempSync(path.join(base, 'check-'));
   try {
     const profile = isolatedEnv(work, false);
-    const receipt = await runSidecar(first, profile);
+    const receipt = await runSidecar(first, profile, undefined, options);
     await runSidecar(second, profile, receipt);
-    console.log(`Packaged server ${first.version} to ${second.version} preserved the project, chat, run and four files. Both test runs passed.`);
+    console.log(`Packaged server ${first.version} to ${second.version} preserved the project registration, chat, run and four ${receipt.delivery} files. Both test runs passed.`);
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 
 async function main([target, dir, mode, ...extra]) {
   if (target === '--upgrade') {
-    if (!dir || !mode || extra.length) throw Error('Usage: node scripts/desktop-package-smoke.mjs --upgrade <old-package-root> <new-package-root>');
-    return checkPackages(dir, mode);
+    const legacyProjectDemo = extra[0] === '--legacy-project-demo';
+    if (!dir || !mode || extra.length !== Number(legacyProjectDemo)) {
+      throw Error('Usage: node scripts/desktop-package-smoke.mjs --upgrade <old-package-root> <new-package-root> [--legacy-project-demo]');
+    }
+    return checkPackages(dir, mode, { legacyProjectDemo });
   }
   if (!target || !dir || (mode !== undefined && mode !== '--gui') || extra.length) throw Error('Usage: node scripts/desktop-package-smoke.mjs <target> <artifact-directory> [--gui]');
   const version = await readDesktopVersion();

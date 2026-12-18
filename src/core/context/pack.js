@@ -10,9 +10,16 @@ export function safeText(value, redact = defaultRedact) {
 }
 const one = (s, redact) => safeText(s, redact).replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
 const cut = cutUnits;
+
+function integratedLine(total, shown) {
+  if (!total) return 'No net paths integrated';
+  const rest = total > shown.length ? ' (' + (total - shown.length) + ' more)' : '';
+  return total + ' integrated ' + (total === 1 ? 'path' : 'paths') + rest + (shown.length ? ' · ' + shown.join(', ') : '');
+}
 export function condensedTurn(turn, { maxChars = L.condensed, redact = defaultRedact } = {}) {
   const files = (turn.files ?? []).map(relativeFile).filter(Boolean), shown = files.slice(0, L.condensedFiles);
-  const suffix = shown.length ? `; files: ${shown.map((f) => one(f, redact)).join(', ')}${files.length > shown.length ? ` (+${files.length - shown.length} more)` : ''}` : '';
+  const suffix = Number.isSafeInteger(turn.integratedCount) ? ' · ' + integratedLine(turn.integratedCount, shown.map(f => one(f, redact)))
+    : shown.length ? `; files: ${shown.map((f) => one(f, redact)).join(', ')}${files.length > shown.length ? ` (+${files.length - shown.length} more)` : ''}` : '';
   const outcome = cut(one(turn.outcome, redact), L.condensedOutcome);
   return cut(`#${turn.index} [${one(turn.status, redact)}] ${cut(one(turn.request, redact), L.condensedRequest)}${outcome ? ` -> ${outcome}` : ''}${suffix}`.trim(), maxChars).trimEnd();
 }
@@ -21,8 +28,10 @@ export function detailedTurn(turn, { latest = false, maxChars = L.team, redact =
   const heading = `### #${turn.index} [${cut(one(turn.status, redact), 80)}] ${one(turn.startedAt, redact) || 'date unknown'}`;
   const outcome = cut(one(turn.outcome, redact), caps.outcome);
   const plan = (turn.plan ?? []).slice(0, caps.planLines).map((p) => `- ${cut(one(p.title, redact), caps.planLine)} [${cut(one(p.status, redact), 80)}]`).join('\n');
-  const files = (turn.files ?? []).slice(0, caps.files).map(relativeFile).filter(Boolean).map((p) => one(p, redact)).join(', ');
-  const parts = [files ? cut('Files touched (not delivery proof): ' + files, latest ? caps.latestFiles : caps.olderFiles) : '',
+  const files = (turn.files ?? []).slice(0, caps.files).map(relativeFile).filter(Boolean).map((p) => one(p, redact));
+  const fileLine = Number.isSafeInteger(turn.integratedCount) ? integratedLine(turn.integratedCount, files)
+    : files.length ? 'Files touched (not delivery proof): ' + files.join(', ') : '';
+  const parts = [cut(fileLine, latest ? caps.latestFiles : caps.olderFiles),
     plan ? cut('Plan (historical):\n' + plan, latest ? caps.latestPlan : caps.olderPlan) : '',
     turn.reply?.text ? `Reply (${one(turn.reply.kind, redact)}):\n${cut(safeText(turn.reply.text, redact), latest ? caps.latestReply : caps.olderReply)}` : ''];
   const render = () => [heading, `Request: ${request}`, `Outcome: ${outcome}`, parts[1], parts[0], parts[2]].filter(Boolean).join('\n').trimEnd();

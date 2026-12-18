@@ -3,6 +3,7 @@
 // usage, and the board. A column beside the transcript, or the same content in a drawer when the window is narrow;
 // the live line above the composer opens it. Rendered from run-rail.js and undo-panel.js. The <aside> keeps the older
 // page's .rail class for its place in the shell.
+import { PanelDivider } from '../shared/panel-divider.jsx';
 import { useEffect, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Drawer, DrawerHeader } from '@astryxdesign/core/Drawer';
@@ -12,6 +13,7 @@ import { railAgents } from '/js/run-rail.js';
 import { STATUS_GLYPH } from '/js/pipeline.js';
 import { useStore } from '../use-store.js';
 import { CopyButton, LiveBlock, PathText } from '../shared/text.jsx';
+import { BudgetSummary } from '../shared/budget-summary.jsx';
 import { UsageChart } from '../shared/usage-chart.jsx';
 
 const Chevron = () => <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>;
@@ -158,6 +160,7 @@ function Usage({ s }) {
   const open = v.live || (chart.run === v.runId && chart.open);
   return (
     <Section id="rail-usage" title="Cost and usage">
+      <BudgetSummary usage={v.usage} compact />
       <div id="rail-usage" data-chart={open ? 'open' : 'closed'}>
         <UsageChart usage={v.usage} live={v.live} height={132} id="rail-usage" />
       </div>
@@ -200,6 +203,7 @@ export function Rail({ rail, undo }) {
   const status = <span className="rail-status" id="rail-status" role="status" aria-live="polite" title={s.status}>{s.status}</span>;
   return (
     <>
+      {s.mode === 'open' && <PanelDivider panel="run" />}
       <aside className="rail" id="run-rail" aria-labelledby="rail-title" hidden={s.mode !== 'open'}>
         <header className="rail-head">
           <h2 id="rail-title">Run</h2>
@@ -223,7 +227,7 @@ export function LiveLine({ rail }) {
   const s = useStore(rail);
   if (!s.liveLine) return null;
   return (
-    <button type="button" className="live-line" id="run-live-line" aria-haspopup="dialog" title="Open the run panel" onClick={() => rail.openFromLine()}>
+    <button type="button" className="live-line" id="run-live-line" data-notice={s.board?.notice === s.liveLine || undefined} aria-haspopup="dialog" title="Open the run panel" onClick={() => rail.openFromLine()}>
       <span className="live-line-glyph" aria-hidden="true">◐</span>
       <span className="live-line-text" id="run-live-text">{s.liveLine}</span>
       <span className="sr-only">Open the run panel</span>

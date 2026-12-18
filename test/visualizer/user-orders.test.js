@@ -142,7 +142,7 @@ test('accessCard: read, write with the undo warning, protected paths; the resolv
 test('verdict bodies: the grant of request_access, narrowed to read unless write was asked; other tools send none', () => {
   const read = item();
   const write = item({ args: { path: 'D:\\out', mode: 'write', reason: 'save' } });
-  const base = { workflowId: read.workflowId, callId: 'call_a' };
+  const base = { workflowId: read.workflowId, step: read.step, callId: 'call_a' };
   assert.deepEqual(buildVerdict(read, true, 'read').body, { ...base, approved: true, grant: 'read' });
   assert.deepEqual(buildVerdict(read, true, 'write').body, { ...base, approved: true, grant: 'read' }, 'write is never more than was asked');
   assert.deepEqual(buildVerdict(write, true, 'write').body, { ...base, approved: true, grant: 'write' });
@@ -150,7 +150,7 @@ test('verdict bodies: the grant of request_access, narrowed to read unless write
   assert.deepEqual(buildVerdict(write, false, 'write').body, { ...base, approved: false });
   assert.deepEqual(buildVerdict(item({ tool: 'bash', args: { command: 'ls' } }), true, 'write').body, { ...base, approved: true });
   assert.deepEqual([verdictText('read'), verdictText('write'), verdictText(true), verdictText(false)], [
-    'Read access allowed - the agent goes on', 'Write access allowed - the agent goes on', 'Approved - the agent goes on', 'Denied - the agent is told so',
+    'Read approval sent', 'Write approval sent', 'Approval sent', 'Denial sent',
   ]);
   assert.deepEqual(callView(write), { title: 'Change files outside the project', label: 'Path', text: 'D:\\out' });
   assert.equal(askedText(read), 'Approval needed: the Developer (m1) wants to read files outside the project: ~/Documents');
@@ -233,12 +233,12 @@ test('decision bodies from the card: Allow write, Allow read on a write request,
   await flush();
   const base = { workflowId: item().workflowId };
   assert.deepEqual(h.posts, [
-    { ...base, callId: 'w1', approved: true, grant: 'write' },
-    { ...base, callId: 'w2', approved: true, grant: 'read' },
-    { ...base, callId: 'w3', approved: false },
+    { ...base, step: write('w1').step, callId: 'w1', approved: true, grant: 'write' },
+    { ...base, step: write('w2').step, callId: 'w2', approved: true, grant: 'read' },
+    { ...base, step: write('w3').step, callId: 'w3', approved: false },
   ]);
   assert.deepEqual([a, b, c].map((x) => h.find(x, 'approval-status').textContent), [
-    'Write access allowed - the agent goes on', 'Read access allowed - the agent goes on', 'Denied - the agent is told so',
+    'Write approval sent', 'Read approval sent', 'Denial sent',
   ]);
 });
 
@@ -390,7 +390,9 @@ test('page: the permission radios beside the sandbox with the contract hints, th
   const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8');
   // the approval cards (an island) set the warnings off by a hairline, without a hue
   const cards = readFileSync(new URL('../../visualizer/src/approvals/approvals.jsx', import.meta.url), 'utf8');
-  assert.match(cards, /aria-label="Warnings" style=\{\{ listStyle: 'none', margin: 0, paddingLeft: 'var\(--spacing-3\)', borderLeft: '2px solid var\(--color-text-primary\)' \}\}/);
+  assert.match(cards, /aria-label="Warnings" className="approval-warnings"/);
+  const theme = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
+  assert.match(theme, /\.approval-warnings \{[^}]*border-left: [\d.]+rem solid var\(--text\)/);
   assert.doesNotMatch(cards, /--color-(text|border|background)-(success|error|warning|info)|#[0-9a-f]{3,6}\b|rgba?\(/i);
   const rail = css.slice(css.indexOf('/* access outside the project'), css.indexOf('#rail-usage[data-chart'));
   assert.ok(rail.length > 100);

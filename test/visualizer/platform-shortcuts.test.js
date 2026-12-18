@@ -61,6 +61,7 @@ function steerBlock() {
 
 test('shortcut names Cmd on a Mac only, and falls back to Ctrl when the page cannot tell', () => {
   for (const [name, [platform, mod]] of Object.entries(PLATFORMS)) {
+    pin(platform);
     const nav = platform === null ? undefined : { platform };
     assert.equal(isMac(nav), mod === 'Cmd', name);
     assert.equal(shortcut('Enter', nav), `${mod}+Enter`, name);

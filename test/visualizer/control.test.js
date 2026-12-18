@@ -161,7 +161,7 @@ test('exit output shows only for a non-zero exit without its own run_finished', 
   assert.equal(exitToShow(c(), blank, null, now)?.exitCode, 1, 'exited before any event');
   assert.equal(exitToShow(c({ run: RUN }), blank, null, now), null, 'a run is alive again');
   assert.equal(exitToShow(c({ lastExit: { ...le, exitCode: 0 } }), blank, null, now), null);
-  assert.equal(exitToShow(c({ lastExit: { ...le, outputTail: ' \n' } }), blank, null, now), null);
+  assert.equal(exitToShow(c({ lastExit: { ...le, outputTail: ' \n' } }), blank, null, now)?.exitCode, 1, 'a silent failure still needs an explanation');
   assert.equal(exitToShow(c(), blank, exitKey(parseControl(doc({ lastExit: le })).lastExit), now), null, 'dismissed');
   const inRun = { ...blank, runId: 'r1', status: 'paused', result: null };
   assert.ok(exitToShow(c(), inRun, null, now), 'died mid-run');
@@ -209,8 +209,9 @@ test('the run process is gone: derived from /api/control, not from the exit pane
   const s = { ...createState(), runId: 'r1', status: 'paused', hitl: { reason: 'Breaker' }, result: null, startedAt: '2026-07-12T12:00:00.000Z' };
   const le = { mode: 'demo', request: '', exitCode: 1, finishedAt: '2026-07-12T12:05:00.000Z', outputTail: '' };
   const c = (fields) => parseControl(doc(fields));
-  assert.equal(runGone(c({ lastExit: le }), s), true, 'empty output tail, nothing to show, still gone');
-  assert.equal(exitToShow(c({ lastExit: le }), s), null);
+  assert.equal(runGone(c({ lastExit: le }), s), true, 'empty output still means the run ended');
+  assert.equal(exitToShow(c({ lastExit: le }), s)?.exitCode, 1);
+  assert.equal(exitToShow(c({ lastExit: le }), s, exitKey(c({ lastExit: le }).lastExit)), null);
   assert.equal(runGone(c({ lastExit: { ...le, outputTail: 'x' } }), s), true, 'also while the exit settles or is dismissed');
   assert.equal(runGone(c({ lastExit: le, run: RUN }), s), false, 'its process is alive');
   assert.equal(runGone(c({ lastExit: le, run: { ...RUN, runId: null } }), s), true, 'a new process, the old run still on screen');
@@ -293,14 +294,14 @@ test('a fresh exit waits for the event stream before it is shown', () => {
 test('notifications: live, not replayed, recent, and only for the human and the finish', () => {
   const now = Date.parse('2026-07-12T12:00:10.000Z');
   const hitl = { v: 1, seq: 5, ts: '2026-07-12T12:00:09.000Z', runId: 'r1', type: 'hitl_request', reason: 'Breaker tripped\nmore', options: [] };
-  assert.deepEqual(notificationFor(hitl, { live: true, instant: false, now }), { title: 'Human needed', body: 'Breaker tripped', tag: 'r1:5' });
+  assert.deepEqual(notificationFor(hitl, { live: true, instant: false, now }), { title: 'Human needed', body: 'Open Scranton to review the request.', tag: 'r1:5' });
   assert.equal(notificationFor(hitl, { live: false, instant: false, now }), null, 'demo mode');
   assert.equal(notificationFor(hitl, { live: true, instant: true, now }), null, 'replay after connect');
   assert.equal(notificationFor(hitl, { live: true, instant: false, now: now + NOTIFY_MAX_AGE_MS + 1000 }), null, 'old event');
   const fin = { ...hitl, seq: 9, type: 'run_finished', status: 'success', summary: 'All 3 milestones passed' };
-  assert.deepEqual(notificationFor(fin, { live: true, instant: false, now }), { title: 'Run finished - success', body: 'All 3 milestones passed', tag: 'r1:9' });
+  assert.deepEqual(notificationFor(fin, { live: true, instant: false, now }), { title: 'Run finished - success', body: 'Open Scranton to see the result.', tag: 'r1:9' });
   assert.equal(notificationFor({ ...hitl, type: 'agent_status' }, { live: true, instant: false, now }), null);
-  assert.equal(notificationFor({ ...hitl, reason: '' }, { live: true, instant: false, now }).body, 'The orchestrator is waiting for a decision.');
+  assert.equal(notificationFor({ ...hitl, reason: '' }, { live: true, instant: false, now }).body, 'Open Scranton to review the request.');
 });
 
 test('document title flags a pending human only with control enabled', () => {
@@ -316,4 +317,16 @@ test('the alert sends the human to the panel, the terminal, or says the process 
   assert.equal(humanWhere({ enabled: true, alive: true, gone: false }), 'here');
   assert.equal(humanWhere({ enabled: true, alive: false, gone: true }), 'exited');
   assert.equal(humanWhere({ enabled: true, alive: false, gone: false }), 'terminal');
+});
+
+test('event notifications require fresh timestamps and stable identities, and exclude model content', () => {
+  const now = Date.now();
+  const fin = { type: 'run_finished', status: 'private status', summary: 'private summary', ts: new Date(now).toISOString(), runId: 'r2', seq: 3 };
+  const ctx = { live: true, instant: false, now };
+  for (const over of [{ seq: null }, { seq: -1 }, { seq: 1.5 }, { seq: Number.MAX_SAFE_INTEGER + 1 },
+    { runId: '' }, { runId: undefined }, { ts: 'invalid' }, { ts: new Date(now + 60001).toISOString() }]) {
+    assert.equal(notificationFor({ ...fin, ...over }, ctx), null);
+  }
+  assert.equal(notificationFor(fin, ctx).title, 'Run finished');
+  assert.doesNotMatch(JSON.stringify(notificationFor(fin, ctx)), /private/);
 });

@@ -70,7 +70,7 @@ async function runtimeFixture(t, f) {
   const runtime = await createDurableRuntime({ hiveDir: f.hiveDir, env: {}, executorId: 'run:test' });
   f.cleanups.push(() => runtime.shutdown());
   runtime.registerWorkflow('scranton.agent.v1', async (wf, input) => {
-    await wf.setEvent('agent_state', { phase: 'waiting_approval', detail: { workflowId: wf.workflowId, step: 'tool:0:0', callId: 'call', tool: 'write', args: { path: 'hello' }, timeoutSeconds: 2, deadline: input.deadline } });
+    await wf.setEvent('agent_state', { phase: 'waiting_approval', detail: { workflowId: wf.workflowId, step: input.step ?? 'tool:0:0', repeated: input.repeated, callId: 'call', tool: 'write', args: { path: 'hello' }, timeoutSeconds: 2, deadline: input.deadline } });
     const verdict = await wf.recv('tool_approval', { timeoutSeconds: 2 });
     await wf.writeStream('output', { type: 'attempt_start', step: 'llm:0', attempt: 1 });
     await wf.writeStream('output', { v: 1, step: 'llm:0', attempt: 1, kind: 'text', delta: verdict?.approved ? 'accepted' : 'denied' });
@@ -97,13 +97,29 @@ test('approve/watch use opaque workflow IDs, current step/call and clear unknown
   await runtime.cancelWorkflow(expired); await exp.getResult().catch(() => {});
 });
 
+test('CLI review requires the displayed step on repeated IDs and refuses late answers', async t => {
+  const f = fixture(t), runtime = await runtimeFixture(t, f), id = agentWorkflowId({ hiveDir: f.hiveDir, runId: 'test' });
+  const handle = await runtime.startWorkflow('scranton.agent.v1', { workflowId: id }, {
+    step: 'tool:1:2', repeated: true, deadline: new Date(Date.now() + 2000).toISOString(),
+  });
+  await runtime.getEvent(id, 'agent_state');
+  const send = (...extra) => f.invoke(['approve', id, 'call', '--yes', ...extra]);
+  assert.equal(await send(), 1);
+  assert.match(f.err(), /--step tool:1:2/);
+  assert.equal(await send('--step', 'faulty'), 2);
+  assert.equal(await send('--step', 'tool:0:0'), 1);
+  assert.match(f.err(), /not pending/);
+  assert.equal(await send('--step', 'tool:1:2'), 0);
+  assert.equal((await handle.getResult()).step, 'tool:1:2');
+});
+
 test('live noninteractive approval prints an executable scoped command once', async t => {
   const f = fixture(t), runtime = await runtimeFixture(t, f), id = agentWorkflowId({ hiveDir: f.hiveDir, runId: 'test' });
   const handle = await runtime.startWorkflow('scranton.agent.v1', { workflowId: id }, { deadline: new Date(Date.now() + 2000).toISOString() });
   await runtime.getEvent(id, 'agent_state');
   const live = startCliLive({ openClient: async () => ({ ...runtime, listWorkflows: (...args) => runtime.listWorkflows(...args), getEvent: (...args) => runtime.getEvent(...args), retrieveWorkflow: (...args) => runtime.retrieveWorkflow(...args), readStream: (...args) => runtime.readStream(...args), shutdown: async () => {} }), workflows: () => runtime.listWorkflows(), stdout: f.stdout, stderr: f.stderr, stdin: { isTTY: false }, scope: '--data "registry dir" --project p --chat c', pollMs: 5 });
   await sleep(40); await runtime.cancelWorkflow(id); await handle.getResult().catch(() => {}); await live.stop();
-  assert.match(f.err(), /scranton approve .* --yes --data "registry dir" --project p --chat c/);
+  assert.match(f.err(), /scranton approve .* --step tool:0:0 --yes --data "registry dir" --project p --chat c/);
   assert.equal((f.err().match(/scranton approve/g) ?? []).length, 1);
 });
 
@@ -121,7 +137,7 @@ test('inline TTY approvals are serialized and submit verdicts for each workflow'
   const live = startCliLive({ openClient: async () => client, workflows: () => runtime.listWorkflows(), stdout: f.stdout, stderr, stdin, scope: '--hive fixture', pollMs: 5 });
   const verdicts = await Promise.all(handles.map(h => h.getResult())); await live.stop(); stdin.destroy();
   assert.equal(prompts, 2, text); assert.deepEqual(verdicts.map(v => v?.approved), [true, false]);
-  assert.match(text, /Approved\nApproval required:/); assert.match(text, /Denied/);
+  assert.match(text, /Approval sent\nApproval required:/); assert.match(text, /Denial sent/);
 });
 
 test('complete answer lines stream before workflow completion without cursor controls', async () => {
@@ -216,4 +232,49 @@ test('live partial-line buffering is capped and flushes on the next turn', async
     assert.ok(out.endsWith('[a] end of turn\n'));
   } };
   await streamAnswer(client, 'id', { agent: 'a', stdout: { write(s) { out += s; } } });
+});
+
+test('an inline prompt superseded by another terminal cannot answer or report success for a repeated call', async () => {
+  const stdin = new PassThrough(); stdin.isTTY = true;
+  const detail = { workflowId: 'w', callId: 'same', tool: 'write', step: 'tool:0:0', args: { path: 'example', content: 'a\u202eb' },
+    timeoutSeconds: 30, deadline: new Date(Date.now() + 30000).toISOString() };
+  const writes = [];
+  let output = '', step = detail.step;
+  const retired = Promise.withResolvers();
+  const client = {
+    retrieveWorkflow: () => ({ getStatus: async () => ({ status: 'PENDING' }) }),
+    getEvent: async () => ({ phase: 'waiting_approval', detail: { ...detail, step } }),
+    async *readStream() {},
+    send: async (...args) => { writes.push(args); },
+    shutdown: async () => {},
+  };
+  const stderr = { isTTY: true, write(s) {
+    output += s;
+    if (s.includes('[y/N]')) {
+      step = 'tool:1:0';
+      queueMicrotask(() => stdin.write('yes\n'));
+    }
+    if (s.includes('not pending')) retired.resolve();
+  } };
+  const live = startCliLive({ openClient: async () => client, workflows: () => [{ workflowId: 'w', status: 'PENDING' }],
+    stdout: { write() {} }, stderr, stdin, scope: '', pollMs: 2000 });
+  try {
+    await Promise.race([retired.promise, sleep(500, undefined, { ref: false })]);
+    assert.deepEqual(writes, []);
+    assert.match(output, /a\\u\{202e\}b/);
+    assert.match(output, /not pending/);
+    assert.doesNotMatch(output, /Approved|Approval sent/);
+  } finally { await live.stop(); stdin.destroy(); }
+});
+
+test('unread replacement and a shortened deadline are visible before any large payload', async () => {
+  const stdin = new PassThrough();
+  let text = '';
+  const detail = { tool: 'write', args: { path: 'example', content: 'a'.repeat(5000), replaceUnread: true },
+    timeoutSeconds: 1, deadline: new Date(Date.now() + 1000).toISOString(), limitedBy: 'agent_timeout' };
+  const yes = promptApproval(detail, { agent: 'dwight', stdin, stderr: { write(s) { text += s; } } });
+  stdin.write('y\n');
+  assert.equal(await yes, true);
+  assert.match(text.split('Arguments:')[0], /replace unread content.*\n.*agent time limit/);
+  stdin.destroy();
 });

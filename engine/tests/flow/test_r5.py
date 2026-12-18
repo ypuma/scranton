@@ -19,8 +19,8 @@ def test_crash_mid_merge_then_resume_without_duplicate_commits(case):
 from scranton_pipeline.nodes import parallel
 from scranton_pipeline.cli import main
 original=parallel.write_bytes_atomic
-def crash(path,data):
-    original(path,data)
+def crash(path,data,**kwargs):
+    original(path,data,**kwargs)
     if path.name == 'other.py': os._exit(91)
 parallel.write_bytes_atomic=crash
 raise SystemExit(main(sys.argv[1:]))

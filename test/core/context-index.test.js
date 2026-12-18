@@ -177,3 +177,39 @@ test('Pipeline note delimiter normalization does not count as a budget cut', asy
   assert.equal(c.forPipeline(f.p.id, f.pipe.id).context.notes, 'Before [earlier-runs] after');
   assert.equal((await c.inspect(f.p.id, f.pipe.id)).notes.cut, false);
 });
+
+test('each mutation response carries its own committed field even when a second writer arrives during the scan', async (t) => {
+  const { p, context: c } = fixture(t);
+  const a = c.setNotes(p.id, 'first');
+  const b = c.setNotes(p.id, 'second');
+  assert.equal((await a).notes.text, 'first');
+  assert.equal((await b).notes.text, 'second');
+  const first = c.configure(p.id, { crossChat: false });
+  const second = c.configure(p.id, { crossChat: true });
+  assert.equal((await first).settings.crossChat, false);
+  assert.equal((await second).settings.crossChat, true);
+});
+
+test('unreadable sharing settings cannot reopen sibling history, even while a save is racing', async (t) => {
+  const f = fixture(t), c = f.context;
+  f.teamRun(f.team, 'private', 'SIBLING-ONLY');
+  await c.configure(f.p.id, { crossChat: false });
+  const file = path.join(f.dataDir, 'projects', f.p.id, 'context', 'settings.json');
+  f.write(file, '{broken');
+  const doc = await c.inspect(f.p.id, f.empty.id);
+  assert.equal(doc.degraded, true);
+  assert.equal(doc.settings.crossChat, false);
+  assert.equal(doc.otherChats.chats, 0);
+  assert.doesNotMatch(c.forTeam(f.p.id, f.empty.id).text, /SIBLING-ONLY/);
+  assert.doesNotMatch(JSON.stringify(c.forPipeline(f.p.id, f.pipe.id)), /SIBLING-ONLY/);
+});
+
+test('a failed instruction or chat scan after commit cannot turn a landed save into an apparent failure', async (t) => {
+  const f = fixture(t);
+  const registry = { ...f.registry, listChats() { throw Error('unavailable'); }, getScope() { throw Error('unavailable'); } };
+  const ctx = createContext({ dataDir: f.dataDir, registry });
+  const doc = await ctx.setNotes(f.p.id, 'saved');
+  assert.equal(doc.degraded, true);
+  assert.equal(doc.notes.text, 'saved');
+  assert.equal((await f.context.status(f.p.id)).notes.text, 'saved');
+});

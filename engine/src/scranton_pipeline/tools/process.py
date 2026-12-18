@@ -2,6 +2,7 @@
 import ctypes
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import EngineError, FailureClass
+from .environment import private_environment_name
 from .fs import write_bytes_atomic
 from .secrets import Redactor
 
@@ -45,6 +47,9 @@ class ProcResult:
     output_tail: str
     output_bytes: int
     log_path: Path | None
+    stderr_tail: str = ""
+    invalid_utf8: bool = False
+    log_truncated: bool = False
 
 
 class _Job:
@@ -113,10 +118,35 @@ def windows_shim(argv: Sequence[str], executable: str) -> tuple[str, str] | None
     return None
 
 
+def _close_group(proc: subprocess.Popen[bytes]) -> None:
+    for attempt in range(5):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # A dying group may contain only unreaped children. Retry briefly,
+            # without turning a persistent loss of ownership into success.
+            proc.poll()
+            if attempt < 4:
+                time.sleep(0.005)
+    raise EngineError(FailureClass.INFRASTRUCTURE, "process_cleanup_failed", "Could not stop the command process group")
+
+
+def _append_tail(buffer: bytearray, chunk: bytes, limit: int) -> None:
+    if len(chunk) >= limit:
+        buffer[:] = chunk[-limit:] if limit else b""
+    else:
+        buffer.extend(chunk)
+        if len(buffer) > limit:
+            del buffer[:-limit]
+
+
 def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout_s: float,
                 log_path: Path | None = None, tail_bytes: int = 8192, max_log_bytes: int = 5000000,
                 stop: StopSignal | None = None, redact_output: bool = True,
-                control_stdin: bool = False) -> ProcResult:
+                control_stdin: bool = False, separate_stderr: bool = False) -> ProcResult:
     if not argv or timeout_s <= 0 or tail_bytes < 0 or max_log_bytes < 0:
         raise EngineError(FailureClass.INVALID_INPUT, "invalid_process", "Invalid process bounds")
     name = argv[0].rstrip(" .") if os.name == "nt" else argv[0]
@@ -128,15 +158,22 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
     started = time.monotonic()
     job = _Job() if sys.platform == "win32" else None
     proc: subprocess.Popen[bytes] | None = None
+    margin = Redactor.output_margin() if log_path or redact_output or separate_stderr else 0
+    log_limit = max_log_bytes + margin if log_path and max_log_bytes else 0
+    tail_limit = tail_bytes + margin if redact_output and tail_bytes else tail_bytes
     tail = bytearray()
     log = bytearray()
+    errors = bytearray()
+    error_count = 0
+    readable: selectors.BaseSelector | None = None
     count = 0
     timed_out = stopped = False
     try:
         try:
             proc = subprocess.Popen(command, cwd=cwd, env=dict(env), shell=False,
                                     stdin=subprocess.PIPE if control_stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
+                                    stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
+                                    start_new_session=os.name != "nt",
                                     creationflags=0x4 if os.name == "nt" else 0)
             if job:
                 job.assign_resume(proc)
@@ -145,24 +182,63 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
         except OSError as exc:
             raise EngineError(FailureClass.INFRASTRUCTURE, "process_start_failed", f"Cannot start owned process: {argv[0]} ({exc})") from exc
         assert proc.stdout is not None
-        output = proc.stdout
-        # A retained writer must not leave a reader holding the buffered stream's close lock.
-        os.set_blocking(output.fileno(), False)
+        # A retained writer must not hold the buffered stream's close lock.
+        stdout = proc.stdout.fileno()
+        pipes = [stdout]
+        if separate_stderr:
+            assert proc.stderr is not None
+            pipes.append(proc.stderr.fileno())
+        if os.name == "posix":
+            readable = selectors.DefaultSelector()
+        for fd in pipes:
+            os.set_blocking(fd, False)
+            if readable is not None:
+                readable.register(fd, selectors.EVENT_READ)
 
         def drain() -> bool | None:
-            nonlocal count
-            try:
-                chunk = os.read(output.fileno(), 4096)
-            except BlockingIOError:
-                return None
-            if not chunk:
+            nonlocal count, error_count
+            # One bounded read per open pipe before checking the deadline.
+            # Forget EOF immediately, including when its peer is still busy.
+            progress = False
+            for fd in tuple(pipes):
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    pipes.remove(fd)
+                    if readable is not None:
+                        readable.unregister(fd)
+                    continue
+                progress = True
+                if fd == stdout:
+                    count += len(chunk)
+                    if len(log) < log_limit:
+                        log.extend(chunk[:log_limit - len(log)])
+                    _append_tail(tail, chunk, tail_limit)
+                else:
+                    error_count += len(chunk)
+                    _append_tail(errors, chunk, 8192 + margin)
+            if not pipes:
                 return False
-            count += len(chunk)
-            log.extend(chunk[:max(0, max_log_bytes - len(log))])
-            tail.extend(chunk)
-            if len(tail) > tail_bytes:
-                del tail[:len(tail) - tail_bytes]
-            return True
+            return True if progress else None
+
+        def wait_for_output(drained: bool | None, deadline: float) -> None:
+            # Wake on data or EOF. Keep a bound for cancellation and for children
+            # that close stdout early or retain the pipe after the parent exits.
+            if drained:
+                return
+            delay = min(0.05, max(0.0, deadline - time.monotonic()))
+            if readable is None:
+                time.sleep(delay)
+            elif drained is None:
+                readable.select(delay)
+            else:
+                try:
+                    assert proc is not None
+                    proc.wait(timeout=delay)
+                except subprocess.TimeoutExpired:
+                    pass
 
         while proc.poll() is None:
             stopped = stop is not None and stop.should_stop()
@@ -172,19 +248,14 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
                     proc.stdin.close()
                     grace_deadline = time.monotonic() + 2
                     while proc.poll() is None and time.monotonic() < grace_deadline:
-                        if not drain():
-                            time.sleep(0.05)
+                        wait_for_output(drain(), grace_deadline)
                 break
-            if not drain():
-                time.sleep(0.05)
+            wait_for_output(drain(), started + timeout_s)
         # Close ownership even on normal parent exit: a daemon grandchild is not allowed to escape.
         if job:
             job.close()
         elif sys.platform != "win32":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _close_group(proc)
         proc.wait(timeout=10)
         drain_deadline = time.monotonic() + 10
         while True:
@@ -193,19 +264,32 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
                 break
             if time.monotonic() >= drain_deadline:
                 raise EngineError(FailureClass.INFRASTRUCTURE, "output_not_closed", "Process output did not close")
-            if drained is None:
-                time.sleep(0.05)
+            wait_for_output(drained, drain_deadline)
         redactor = Redactor()
-        text = tail.decode("utf-8", errors="replace")
+        invalid = False
+        try:
+            text = tail.decode("utf-8")
+        except UnicodeDecodeError:
+            invalid = True
+            text = tail.decode("utf-8", errors="replace")
         if redact_output:
-            text = redactor.redact(text)
-        text = text.encode("utf-8")[-tail_bytes:].decode("utf-8", errors="ignore") if tail_bytes else ""
+            text = redactor.redact(text, edge="start" if count > len(tail) else None)
+        if redact_output or invalid:
+            text = text.encode("utf-8")[-tail_bytes:].decode("utf-8", errors="ignore") if tail_bytes else ""
+        stderr = ""
+        if errors:
+            stderr = redactor.redact(errors.decode("utf-8", errors="replace"), edge="start" if error_count > len(errors) else None)
+            stderr = stderr.encode("utf-8")[-8192:].decode("utf-8", errors="ignore")
+        log_truncated = False
         if log_path:
-            safe = redactor.redact(log.decode("utf-8", errors="replace")).encode("utf-8")
+            safe = redactor.redact(log.decode("utf-8", errors="replace"), edge="end" if count > len(log) else None).encode("utf-8")
+            log_truncated = count > len(log) or len(safe) > max_log_bytes
             write_bytes_atomic(log_path, safe[:max_log_bytes].decode("utf-8", errors="ignore").encode("utf-8"))
         return ProcResult(proc.returncode, timed_out, stopped, time.monotonic() - started,
-                          text, count, log_path)
+                          text, count, log_path, stderr, invalid, log_truncated)
     finally:
+        if readable is not None:
+            readable.close()
         if job:
             job.close()
         if proc is not None:
@@ -216,6 +300,8 @@ def run_process(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
                 proc.stdin.close()
             if proc.stdout:
                 proc.stdout.close()
+            if separate_stderr and proc.stderr:
+                proc.stderr.close()
 
 
 # A .pyc counts as fresh when the source's mtime (whole seconds) and size match, so a same-size edit in the
@@ -227,8 +313,6 @@ def scrubbed_env(base: Mapping[str, str], passthrough: Sequence[str], extra: Map
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
                "HOME", "USERPROFILE", "LANG", "LC_ALL", "LOCALAPPDATA", "APPDATA", "PYTHONPYCACHEPREFIX"}
     allowed.update(name.upper() for name in passthrough)
-    # AUTH is a credential segment, not the prefix of AUTHOR (Git's fixed identity).
-    forbidden = re.compile(r"API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION|(?:^|_)AUTH(?:_|$)", re.IGNORECASE)
     values = {**base, **(extra or {})}
     return {key: value for key, value in values.items()
-            if (key.upper() in allowed or key in (extra or {})) and not forbidden.search(key)}
+            if (key.upper() in allowed or key in (extra or {})) and not private_environment_name(key)}

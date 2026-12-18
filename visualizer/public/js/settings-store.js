@@ -1,5 +1,6 @@
 // What the Settings drawer keeps on this computer, without the DOM: appearance (applied to the root element as it
 // changes), what the New run form starts with, the remembered workflow and what the phone relay needs to show.
+import { layoutStore } from './layout-store.js';
 import { store } from './control-panel.js';
 import { WORKFLOW_KEY, parseStoredWorkflow } from './control.js';
 import { PREFS_KEY, RUN_DEFAULTS_KEY, parsePrefs, applyPrefs, parseParallel, parseRunDefaults } from './prefs.js';
@@ -10,7 +11,7 @@ export const PARALLEL_BAD = 'Enter a whole number from 1 to 32, or leave it empt
 
 // before the first paint of anything that reads them
 export function loadPrefs(root = document.documentElement) {
-  const prefs = parsePrefs(store.get(PREFS_KEY));
+  const prefs = parsePrefs(layoutStore.get(PREFS_KEY));
   applyPrefs(root, prefs);
   return prefs;
 }
@@ -58,12 +59,13 @@ export function createSettingsStore({ root = document.documentElement, loc = loc
     prefs: () => prefs,
     // the drawer opens: what other tabs or the run form changed is read again, the field keeps nothing typed
     reload() {
+      prefs = loadPrefs(root);
       parallel = null;
       changed();
     },
     savePrefs(change) {
-      prefs = { ...prefs, ...change };
-      store.set(PREFS_KEY, JSON.stringify(prefs));
+      prefs = { ...parsePrefs(layoutStore.get(PREFS_KEY)), ...change };
+      layoutStore.set(PREFS_KEY, JSON.stringify(prefs));
       applyPrefs(root, prefs);
       changed();
     },

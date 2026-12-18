@@ -127,6 +127,22 @@ test('parallel failures aggregate in listed order independent of finish order, r
     const gateDecisions = es.filter((e) => e.type === 'gate_result').map(({ milestoneId, cycle, stage, agent, result, keyword }) => ({ milestoneId, cycle, stage, agent, result, keyword })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     if (referenceGates) assert.deepEqual(gateDecisions, referenceGates); else referenceGates = gateDecisions;
     const state = stableState(JSON.parse(fs.readFileSync(path.join(config.hiveDir, 'state.json'))));
+    // Public tool references include runId. Check their links before comparing
+    // the same work across runs, preserving call position and result details.
+    const calls = es.filter(e => e.type === 'agent_tool');
+    assert.ok(calls.length);
+    assert.equal(new Set(calls.map(e => e.toolCallId)).size, calls.length);
+    for (const [id, inst] of Object.entries(state.instances)) {
+      if (!inst.lastTool) continue;
+      const call = calls.findLast(e => e.instanceId === id);
+      assert.match(call.toolCallId, /^[0-9a-f]{24}$/);
+      assert.equal(inst.lastTool.toolCallId, call.toolCallId);
+      assert.equal(inst.lastTool.tool, call.tool);
+      const results = es.filter(e => e.type === 'agent_status' && e.instanceId === id && e.toolResult?.toolCallId === call.toolCallId);
+      assert.equal(results.length, 1);
+      assert.equal(results[0].toolResult.outcome, inst.lastTool.result.outcome);
+      inst.lastTool.toolCallId = calls.filter(e => e.instanceId === id).length;
+    }
     // Cumulative samples follow actual completion order; final totals do not.
     state.usage.series = [];
     if (referenceState) assert.deepEqual(state, referenceState); else referenceState = state;

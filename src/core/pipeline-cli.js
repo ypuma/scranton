@@ -6,7 +6,8 @@ import { createProjectRegistry } from './projects.js';
 import { createContext } from './context/index.js';
 import { createAuthService } from './auth.js';
 import { selectModel } from './agent/model.js';
-import { formatCost, quotePathArgument } from './run-summary.js';
+import { modelFailure } from '../../visualizer/public/js/format.js';
+import { formatCost, quotePathArgument, visiblePath } from './run-summary.js';
 
 export class PipelineUsageError extends Error {}
 
@@ -55,12 +56,21 @@ function lineReader({ stdin, stdout }) {
     rl.on('close', () => { closed = true; for (const next of waiting.splice(0)) next(''); });
   };
   return {
-    ask(question) {
-      stdout.write(question);
+    ask(question, interval) {
+      if (question) stdout.write(question);
       open();
       if (queue.length) return Promise.resolve(queue.shift());
       if (closed) return Promise.resolve('');
-      return new Promise((resolve) => waiting.push(resolve));
+      // Wake on input or on the next status poll. Another window may
+      // resolve a gate while this terminal waits for an answer.
+      return new Promise(resolve => {
+        const answer = line => { clearTimeout(timer); resolve(line); };
+        const timer = setTimeout(() => {
+          waiting.splice(waiting.indexOf(answer), 1);
+          resolve(null);
+        }, interval);
+        waiting.push(answer);
+      });
     },
     close() { rl?.close(); }
   };
@@ -69,7 +79,7 @@ function lineReader({ stdin, stdout }) {
 function eventLine(e) {
   const d = e.data ?? {};
   switch (e.type) {
-    case 'llm_call': return `${(d.role ?? 'model').padEnd(11)} ${d.ok === false ? 'call failed' : 'call'} ${d.model ?? ''} ${d.input_tokens ?? 0}+${d.output_tokens ?? 0} tokens ${seconds(d.duration_s)}`;
+    case 'llm_call': return `${(d.role ?? 'model').padEnd(11)} ${d.ok === false ? 'call ' + modelFailure(d) : 'call'} ${d.model ?? ''} ${d.input_tokens ?? 0}+${d.output_tokens ?? 0} tokens ${seconds(d.duration_s)}`;
     case 'check_finished': return `check       ${d.id} ${d.status} ${seconds(d.duration_s)}`;
     case 'edits_applied': return `edit        ${(d.files ?? []).map(clean).join(', ') || 'no files'}`;
     case 'replanned': return 'plan        revised';
@@ -98,24 +108,44 @@ function planText(plan) {
   if (!plan) return 'The plan is not readable; inspect it in the desktop app.';
   const lines = [`Plan: ${oneLine(plan.summary, 300)}`];
   for (const [i, step] of (plan.steps ?? []).entries()) {
-    lines.push(`  ${i + 1}. ${oneLine(step.title, 120)}${step.files?.length ? ` (${step.files.map((f) => `${f.action} ${clean(f.path)}`).join(', ')})` : ''}`);
+    lines.push(`  ${i + 1}. ${oneLine(step.title, 120)}${step.files?.length ? ` (${step.files.map((f) => `${oneLine(f.action)} ${visiblePath(f.path)}`).join(', ')})` : ''}`);
   }
   for (const c of plan.acceptance_criteria ?? []) lines.push(`  - ${oneLine(c.text, 200)}${c.checks?.length ? ` [${c.checks.map(clean).join(', ')}]` : ''}`);
   for (const r of plan.risks ?? []) lines.push(`  risk: ${oneLine(typeof r === 'string' ? r : r.text ?? JSON.stringify(r), 200)}`);
   return lines.join('\n');
 }
 
-function diffStat(diff) {
+function diffStat(diff, inventory) {
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (Array.isArray(inventory) && inventory.length && inventory.every(
+    row => typeof row?.path === 'string' && row.path && count(row.added) && count(row.removed)
+  )) {
+    return inventory.map(({ path, added, removed }) => `  ${visiblePath(path)} +${added} -${removed}`);
+  }
+  // Old runs may only have a preview. Never count patch metadata as an edit
+  // or turn a masked/truncated header into a claim of no changes.
   const files = new Map();
-  let current = null;
+  let current = null, hunk = false;
   for (const line of String(diff).split('\n')) {
     const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (header) { current = header[2]; files.set(current, [0, 0]); continue; }
-    if (!current || line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('diff --git ')) {
+      if (!header) return ['  File summary unavailable. Review the full patch.'];
+      current = header[2]; hunk = false; files.set(current, [0, 0]); continue;
+    }
+    if (line.startsWith('@@ ')) hunk = true;
+    if (!current || !hunk && (line.startsWith('+++') || line.startsWith('---'))) continue;
     if (line.startsWith('+')) files.get(current)[0]++;
     else if (line.startsWith('-')) files.get(current)[1]++;
   }
-  return [...files].map(([name, [add, del]]) => `  ${clean(name)} +${add} -${del}`);
+  if (!files.size && diff) return ['  File summary unavailable. Review the full patch.'];
+  return [...files].map(([name, [add, del]]) => `  ${visiblePath(name)} +${add} -${del}`);
+}
+
+function patchExcerpt(text) {
+  if (!text) return '';
+  const shown = text.slice(0, 8192).split('\n', 60).join('\n');
+  const more = shown.length < text.length ? '\nPreview shortened. Review the full patch before applying.' : '';
+  return '\n' + shown.split('\n').map(visiblePath).join('\n').trimEnd() + more + '\n';
 }
 
 /** --check "ID=COMMAND" (or just COMMAND), repeatable; test checks the Pipeline runs after each step. */
@@ -177,7 +207,8 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
   } else chat = registry.createChat(project.id, { title: oneLine(task, 60), engine: 'pipeline' });
 
   const supervisor = supervisorFactory({ dataDir: registry.dataDir, registry, env, auth,
-    onStarting: () => registry.updateChat(project.id, chat.id, { engine: 'pipeline' }), context: createContext({ dataDir: registry.dataDir, registry }),
+    checkCapacity: () => registry.checkCapacity(config.maxConcurrentRuns),
+    onStarting: () => registry.updateChat(project.id, chat.id, { engine: 'pipeline', request: task }), context: createContext({ dataDir: registry.dataDir, registry }),
     dreaming: (projectId) => registry.dreaming(projectId) });
   let runId = null, stopping = false, finished = false, skipLearning = false;
   const reader = lineReader({ stdin, stdout });
@@ -190,10 +221,10 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
   };
   const onSigint = () => {
     if (finished) { stopLearner(); return; }
-    if (stopping || !runId) return;
+    if (stopping) return;
     stopping = true;
     stderr.write('\nCancelling the Pipeline run...\n');
-    void supervisor.action(chat, runId, 'cancel', {}).catch((err) => stderr.write(`Cancel failed: ${clean(err.message)}\n`));
+    reader.close();
   };
   process.on('SIGINT', onSigint);
   const started = Date.now();
@@ -209,7 +240,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     }
     const checkSummary = `Checks: ${checks.length ? checks.map((c) => `${clean(c.id)} (${clean(c.command)})`).join(', ') : 'none detected; the result is not verified by tests. Add one with --check "test=COMMAND"'}\n`;
     if (!inSession) {
-      stdout.write(`Pipeline in ${clean(project.workspace)}\n`);
+      stdout.write(`Pipeline in ${visiblePath(project.workspace)}\n`);
       stdout.write(`Models: ${Object.entries(models).map(([role, m]) => `${role} ${m.provider}/${m.model}${m.thinking ? ` (${m.thinking})` : ''}`).join(', ')}\n`);
       stdout.write(checkSummary);
     }
@@ -217,6 +248,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     const body = { task, models, checks, setup, conversation: inSession || continueCommand === 'auto', delivery: values.patch ? 'patch' : 'apply',
       sandbox: sandbox === 'host' ? { mode: 'host', trustHost: true } : { mode: sandbox } };
     let result;
+    if (stopping) return 1;
     try { result = await supervisor.start(project, chat, body); }
     catch (err) {
       const hint = /sandbox .*not available/i.test(err.message) ? '\nRun without isolation only if you trust the task: --sandbox host --trusted-host' : '';
@@ -227,7 +259,7 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     if (!inSession) stdout.write(`Project: ${project.id}; chat: ${chat.id}; run: ${runId}\n`);
     if (result.dreamingWarning) stderr.write(`${clean(result.dreamingWarning)}\n`);
 
-    let after = 0, view, lastDecided = null;
+    let after = 0, view, lastDecided = null, prompt = null, cancelSent = false;
     for (;;) {
       try { view = await supervisor.inspect(chat, runId, after); }
       catch (err) {
@@ -241,31 +273,82 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
         const line = eventLine(e);
         if (line) stdout.write(`${line}\n`);
       }
+      const advancing = view.lastSeq > after;
       after = view.lastSeq;
+      if (view.hasMore && advancing) continue;
       const status = view.status;
       if (status && TERMINAL.has(status.status)) finished = true;
+      if (view.cancelError) { stderr.write(`scranton: ${oneLine(view.cancelError.message, 600)}\n`); return 1; }
+      if (!finished && stopping && !cancelSent && status && !view.cancelling) {
+        try { await supervisor.action(chat, runId, 'cancel', {}); }
+        catch (err) { stderr.write(`Cancel failed: ${clean(err.message)}\n`); return 1; }
+        cancelSent = true;
+        continue;
+      }
+      if (!finished && (cancelSent || view.cancelling)) {
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+        continue;
+      }
       if (view.launchError) { stderr.write(`scranton: Pipeline could not start: ${oneLine(view.launchError.message ?? JSON.stringify(view.launchError), 400)}\n`); return 1; }
+      if (lastDecided && !view.live) {
+        if (status?.pending?.gate === lastDecided.gate && status.pending.digest === lastDecided.digest) {
+          const why = oneLine(status.failure?.message ?? status.failure?.code ?? 'The engine did not accept the decision.', 300);
+          stderr.write(`${why}\nThe ${lastDecided.gate} is still waiting for a decision. Review this run in Scranton.\n`);
+          return 1;
+        }
+        if (values.yes && (status?.pending || status?.status === 'succeeded')) {
+          stdout.write(`${lastDecided.gate === 'plan' ? 'Plan' : 'Delivery'} approved (--yes)\n`);
+        }
+        lastDecided = null;
+      }
       if (status && TERMINAL.has(status.status) && !view.live) break;
-      if (status?.status === 'awaiting_approval' && !view.live && status.pending && status.pending.digest !== lastDecided) {
+      if (!finished && prompt && (prompt.digest !== status?.pending?.digest || prompt.gate !== status?.pending?.gate)) {
+        stderr.write('The pending decision changed in another window. Continue there.\n');
+        return 1;
+      }
+      if (status?.status === 'awaiting_approval' && !view.live && status.pending) {
         const { gate, digest } = status.pending;
-        if (gate === 'plan') {
+        if (!prompt && gate === 'plan') {
+          if (!view.plan || view.planError) {
+            stderr.write('The pending plan could not be verified. No decision was sent. Review this run in Scranton.\n');
+            return 1;
+          }
+          if (view.planMasked) stdout.write('Some plan text is hidden because it matches a credential.\n');
           stdout.write(`\n${planText(view.plan)}\n`);
           if (inSession) stdout.write(checkSummary);
-        } else {
-          let diff = '';
-          try { diff = supervisor.artifact(chat, runId, 'diff').content; } catch {}
-          stdout.write(`\nDelivery${body.delivery === 'apply' ? ' (applies to the workspace)' : ' (patch only)'}:\n${diffStat(diff).join('\n') || '  no file changes'}\n`);
+        } else if (!prompt) {
+          let preview;
+          try { preview = await supervisor.artifact(chat, runId, 'diff'); } catch { /* no verified preview */ }
+          if (!preview || preview.gateDigest !== digest || typeof preview.content !== 'string') {
+            stderr.write('The pending patch could not be verified. No decision was sent. Review this run in Scranton.\n');
+            return 1;
+          }
+          if (preview.masked) stdout.write('Some patch text is hidden because it matches a credential. The original patch is unchanged.\n');
+          if (preview.truncated) stdout.write('Patch preview limited to the first MiB. The full diff is in the run folder.\n');
+          const diff = preview.content;
+          stdout.write(`\nDelivery${body.delivery === 'apply' ? ' (applies to the workspace)' : ' (patch only)'}:\n${diffStat(diff, status.pending.files).join('\n') || '  no file changes'}\n`);
+          if (body.delivery === 'apply') stdout.write(`Destination: ${visiblePath(status.source_dir ?? project.workspace)}\n`);
+          if (!values.yes) {
+            stdout.write(patchExcerpt(diff));
+            if (status.artifacts?.diff) stdout.write(`Full patch: ${quotePathArgument(status.artifacts.diff)}\n`);
+          }
           if (status.pending.risk_flags?.length) stdout.write(`  risks: ${status.pending.risk_flags.map((r) => oneLine(typeof r === 'string' ? r : JSON.stringify(r), 120)).join('; ')}\n`);
         }
         let decision = 'approve', comment;
-        if (values.yes) stdout.write(`${gate === 'plan' ? 'Plan' : 'Delivery'} approved (--yes)\n`);
-        else {
-          const answer = (await reader.ask(`Approve the ${gate}? [y]es, [n]o, or type feedback to reject with it: `)).trim();
+        if (!values.yes) {
+          const question = prompt ? '' : gate === 'delivery'
+            ? 'Approve the delivery? [y] apply, [n] keep as a patch: '
+            : 'Approve the plan? [y]es, [n]o, or type feedback to reject with it: ';
+          prompt = { gate, digest };
+          const line = await reader.ask(question, Math.max(400, pollMs));
+          if (line === null || stopping) continue;
+          prompt = null;
+          const answer = line.trim();
           if (/^y(es)?$/i.test(answer)) decision = 'approve';
           else { decision = 'reject'; if (answer && !/^no?$/i.test(answer)) comment = answer.slice(0, 4000); }
         }
         await supervisor.action(chat, runId, 'decision', { gate, decision, digest, ...(comment ? { comment } : {}) });
-        lastDecided = digest;
+        lastDecided = { gate, digest };
         continue;
       }
       if (status?.status === 'suspended' && !view.live) { stderr.write('The Pipeline run is suspended; resume it in the desktop app or with the control API.\n'); return 1; }
@@ -276,11 +359,11 @@ export async function cmdPipeline(task, values, config, { stdout, stderr, stdin 
     if (!directAnswer) stdout.write(`\nOutcome: ${status.status}${status.failure ? ` - ${oneLine(status.failure.message ?? status.failure.code ?? JSON.stringify(status.failure), 300)}` : ''}\n`);
     if (status.reply?.text) stdout.write(`${clean(status.reply.text).slice(0, 4000)}\n`);
     try {
-      const report = JSON.parse(supervisor.artifact(chat, runId, 'report-json').content);
+      const report = JSON.parse((await supervisor.artifact(chat, runId, 'report-json')).content);
       const files = report.changed_files;
-      if (Array.isArray(files) && files.length) stdout.write(`${body.delivery === 'apply' && status.status === 'succeeded' ? 'Workspace changes' : 'Changed in the candidate'}: ${files.length} file${files.length === 1 ? '' : 's'}\n${files.slice(0, 20).map((f) => `  ${clean(typeof f === 'string' ? f : f.path)}`).join('\n')}\n`);
+      if (Array.isArray(files) && files.length) stdout.write(`${body.delivery === 'apply' && status.delivery?.applied === true ? 'Workspace changes' : 'Changed in the candidate'}: ${files.length} file${files.length === 1 ? '' : 's'}\n${files.slice(0, 20).map((f) => `  ${visiblePath(typeof f === 'string' ? f : f.path)}`).join('\n')}\n`);
     } catch {}
-    if (body.delivery === 'patch' && status.artifacts?.diff) stdout.write(`Patch: ${quotePathArgument(status.artifacts.diff)}\n`);
+    if ((body.delivery === 'patch' || status.delivery?.applied === false) && status.artifacts?.diff) stdout.write(`Patch: ${quotePathArgument(status.artifacts.diff)}\n`);
     if (!directAnswer) stdout.write(`Duration: ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
     if (!directAnswer && usage?.calls) stdout.write(`Usage: ${usage.input} input + ${usage.output} output tokens in ${usage.calls} model calls; ${usage.cost === null ? 'cost not reported' : `${usage.estimated ? 'estimated ' : ''}cost: ${formatCost(usage.cost)}`}\n`);
     if (!inSession) stdout.write(`Continue: scranton ${continueCommand} "<task>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id} --chat ${chat.id}\n`);

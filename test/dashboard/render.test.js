@@ -322,3 +322,12 @@ test('adaptive current-milestone lookup tolerates malformed milestone collection
     assert.doesNotThrow(() => render({ ...f, state: { ...f.state, milestones, maxStalledCycles: 2 } }));
   }
 });
+
+test('the terminal activity names automatic decisions accurately', async () => {
+  for (const by of ['policy', 'unattended']) {
+    const f = await fixture('running');
+    const e = f.events.at(-1);
+    f.events.push({ v: 1, type: 'hitl_response', decision: 'abort', by, seq: e.seq + 1, runId: e.runId, ts: e.ts });
+    assert.match(render(f), /automatic\s+.*abort/i);
+  }
+});

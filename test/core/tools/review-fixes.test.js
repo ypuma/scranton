@@ -61,15 +61,21 @@ test('write refuses a parent swapped after temp creation', async (t) => {
   t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
   fs.mkdirSync(parent);
   fs.writeFileSync(path.join(outside, 'victim'), 'outside');
-  const writeFile = fs.writeFileSync, rename = fs.renameSync;
-  let swapped = false, commits = 0;
+  const writeFile = fs.writeFileSync, rename = fs.renameSync, open = fs.openSync;
+  let swapped = false, commits = 0, temp;
+  // The writer holds a descriptor so it can distinguish its own exclusive temp.
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    const fd = open(file, ...args);
+    if (String(file).startsWith(parent + path.sep) && String(file).endsWith('.tmp')) temp = fd;
+    return fd;
+  });
   t.mock.method(fs, 'renameSync', (from, to) => {
     if (String(from).endsWith('.tmp')) commits++;
     return rename(from, to);
   });
   t.mock.method(fs, 'writeFileSync', (file, ...args) => {
     const result = writeFile(file, ...args);
-    if (String(file).startsWith(parent + path.sep) && String(file).endsWith('.tmp')) {
+    if (file === temp || String(file).startsWith(parent + path.sep) && String(file).endsWith('.tmp')) {
       fs.renameSync(parent, saved);
       fs.symlinkSync(outside, parent, process.platform === 'win32' ? 'junction' : 'dir');
       swapped = true;

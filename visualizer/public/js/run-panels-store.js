@@ -12,7 +12,7 @@ export function createRunPanelsStore() {
     empty: { enabled: false, kind: '', title: 'No run yet', detail: null },
     focus: { to: null, seq: 0 },
   };
-  let actions = {};
+  let actions = {}, consumed = 0;
   const store = {
     snapshot: () => state,
     subscribe(fn) {
@@ -31,6 +31,11 @@ export function createRunPanelsStore() {
       if (!changed) return;
       state = next;
       for (const fn of listeners) fn();
+    },
+    consumeFocus(seq) {
+      if (seq <= consumed || seq !== state.focus.seq) return false;
+      consumed = seq;
+      return true;
     },
     want(to) {
       state = { ...state, focus: { to, seq: state.focus.seq + 1 } };

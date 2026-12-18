@@ -118,7 +118,9 @@ export function createDashboard({ hasRun = () => null } = {}) {
     const t = s ? totals(s) : { runs: 0, durationMs: 0 };
     // the usage counts every model call as it is reported; the agents' totals only move when a turn has ended
     const u = s?.usage ?? { tokens: 0, input: 0, output: 0, cost: 0, calls: 0 };
+    const simulated = s?.execution?.simulated === true;
     return {
+      simulated,
       milestones: {
         value: ms.length ? `${passed}/${ms.length}` : '-',
         sub: ms.length ? (skipped ? `passed · ${skipped} skipped` : 'passed') : (s?.runId ? 'planning' : 'no plan'),
@@ -129,7 +131,7 @@ export function createDashboard({ hasRun = () => null } = {}) {
       breaker: { label: br.label, value: br.value, critical: br.tripped, progress: br.progress, sub: br.sub, reason: br.reason,
         meter: Array.from({ length: Math.min(br.of, 10) }, (_, i) => (i < br.filled ? 'full' : 'none')) },
       tokens: { n: u.tokens, text: formatTokens(u.tokens), sub: `in ${formatTokens(u.input)} · out ${formatTokens(u.output)}` },
-      cost: { n: u.cost, text: formatCost(u.cost), sub: `${plural(t.runs, 'agent run')} · ${plural(u.calls, 'model call')}` },
+      cost: { n: simulated ? null : u.cost, text: simulated ? 'Simulated' : formatCost(u.cost), sub: `${plural(t.runs, 'agent run')} · ${plural(u.calls, 'model call')}` },
       durationSub: `agent time ${t.durationMs ? formatDuration(t.durationMs) : '-'}`,
       // the gates the engine reported for the run (an older run: the tests alone)
       workflow: s?.runId ? workflowText(workflowOf(s), stepNames(s)) : '-',

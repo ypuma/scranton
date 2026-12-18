@@ -185,3 +185,17 @@ for (const [fail, kind] of [['exit1', 'exit'], ['stoperror', 'stop_reason'], ['n
   const result = await runAgentWorkflow(wf, { messages: [], maxTurns: 1, sessionId: 'replay' }, { controller: new AbortController() });
   assert.equal(result.failure.kind, kind);
 });
+
+test('a fresh scripted repair reads the first delivery before replacing it', async t => {
+  const s = await run(t, 'flaky');
+  const file = path.join(s.dir, 'cli.js');
+  assert.match(await fs.readFile(file, 'utf8'), /revision for cycle 1/);
+  const retry = s.start({ message: inbox('bug_report', 2, 'Fix the CLI') });
+  assert.equal((await retry.done).keyword, 'TASK_COMPLETE');
+  const history = await readAgentHistory(s.runtime, retry.workflowId);
+  const seen = history.findIndex(m => m.role === 'toolResult' && m.toolName === 'read' && !m.isError);
+  const receipt = history.find(m => m.role === 'toolResult' && m.toolName === 'write');
+  assert.ok(seen !== -1 && seen < history.indexOf(receipt));
+  assert.equal(receipt.isError, false, receipt.content);
+  assert.match(await fs.readFile(file, 'utf8'), /revision for cycle 2/);
+});

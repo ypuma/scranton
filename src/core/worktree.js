@@ -1,4 +1,8 @@
+import { projectChanges } from '../../visualizer/public/js/project-changes.js';
 import { createOwnedDirectory } from './sandbox-native/index.js';
+import { marker as ownershipMarker } from './sandbox-native/roots.js';
+import { credential } from './sandbox-native/protected.js';
+export { credential };
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -6,125 +10,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { readRunLease } from './run-lease.js';
 import { prepareRestorePoint } from './restore-points.js';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
+import { withWorkspaceLock } from './workspace-lock.js';
+import { inside, safePath } from './workspace-path.js';
 
-const locks = new Map();
-const skipped = new Set(['.scranton-sandbox-owned', '.git', 'node_modules', '.scratch', '.pi', '.ssh', '.aws', '.azure', '.config', 'target', 'dist', 'build', 'out', '.next', 'coverage', '.enma', '.npmrc', '.netrc', '.git-credentials']);
+export { safePath, withWorkspaceLock };
+const skipped = new Set([ownershipMarker, '.git', 'node_modules', '.scratch', '.pi', '.ssh', '.aws', '.azure', '.config', 'target', 'dist', 'build', 'out', '.next', 'coverage', '.enma', '.npmrc', '.netrc', '.git-credentials']);
 export const excludedSnapshotName = (name) => skipped.has(name) || credential(name);
-export const credential = (name) => /^\.env(?:\.|$)/i.test(name) && name !== '.env.example' || /^(?:credentials(?:\.json)?|auth\.json|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i.test(name);
-const inside = (root, file) => { const rel = path.relative(root, file); return rel === '' || !rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel); };
-const same = (a, b) => !a && !b || Boolean(a && b && a.mode === b.mode && a.data.equals(b.data));
+const same = (a, b) => a === b || !a && !b || Boolean(a && b && a.mode === b.mode && a.data.equals(b.data));
+
+function changedPaths(before, after) {
+  const paths = [];
+  for (const [name, entry] of before) if (!same(entry, after.get(name))) paths.push(name);
+  for (const name of after.keys()) if (!before.has(name)) paths.push(name);
+  return paths.sort();
+}
 const id = (value) => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error('Invalid worktree identifier'); return value; };
-
-async function processStartedAt(pid) {
-  if (pid === process.pid) return Date.now() - process.uptime() * 1000;
-  const windows = process.platform === 'win32';
-  const command = windows ? 'powershell.exe' : 'ps';
-  const args = windows ? ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`] : ['-p', String(pid), '-o', 'lstart='];
-  try {
-    const output = await new Promise((resolve, reject) => execFile(command, args, { windowsHide: true, timeout: 3000 }, (err, stdout) => err ? reject(err) : resolve(stdout)));
-    return Date.parse(output.trim());
-  } catch { return NaN; }
-}
-
-async function lockWorkspace(root) {
-  const real = fs.realpathSync.native(root);
-  const key = createHash('sha256').update(process.platform === 'win32' ? real.toLowerCase() : real).digest('hex').slice(0, 16);
-  const file = path.join(os.tmpdir(), 'scranton-locks', `${key}.lock`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const owner = `${process.pid}-${randomUUID()}.json`;
-  const deadline = Date.now() + 30000;
-  let backoff = 20;
-  for (;;) {
-    try {
-      fs.mkdirSync(file);
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      try {
-        const stat = fs.lstatSync(file);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Invalid workspace integration lock: ${file}`);
-        const entries = fs.readdirSync(file);
-        let removed = false;
-        for (const name of entries) {
-          const match = /^(\d+)-[a-f0-9-]+\.json$/.exec(name);
-          if (!match) continue;
-          let dead = false;
-          try { process.kill(Number(match[1]), 0); } catch (error) { dead = error.code === 'ESRCH'; }
-          const ownerPath = path.join(file, name);
-          const raw = fs.readFileSync(ownerPath, 'utf8');
-          if (!dead && Date.now() - stat.mtimeMs > 30000) {
-            try {
-              const holder = JSON.parse(raw);
-              const started = await processStartedAt(Number(match[1]));
-              dead = holder.pid === Number(match[1]) && Date.parse(holder.createdAt) + 2000 < started;
-            } catch {}
-          }
-          if (dead && fs.readFileSync(ownerPath, 'utf8') === raw) {
-            try { fs.unlinkSync(ownerPath); removed = true; }
-            catch (error) { if (error.code !== 'ENOENT') throw error; }
-          }
-        }
-        // Only the reaper that removed the unique dead owner may remove its directory.
-        if (removed || entries.length === 0 && Date.now() - stat.mtimeMs > 30000) {
-          const current = fs.lstatSync(file);
-          if (current.dev === stat.dev && current.ino === stat.ino && (removed || current.mtimeMs === stat.mtimeMs)) {
-            try { fs.rmdirSync(file); } catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
-          }
-        }
-      } catch (error) { if (error.code !== 'ENOENT') throw error; }
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for workspace integration lock: ${real}`);
-      await delay(backoff);
-      backoff = Math.min(250, backoff * 2);
-      continue;
-    }
-    try {
-      fs.writeFileSync(path.join(file, owner), JSON.stringify({ pid: process.pid, token: owner, createdAt: new Date().toISOString() }), { flag: 'wx' });
-    } catch (err) {
-      try { fs.unlinkSync(path.join(file, owner)); } catch {}
-      try { fs.rmdirSync(file); } catch {}
-      throw err;
-    }
-    return () => {
-      fs.rmSync(path.join(file, owner), { force: true });
-      try { fs.rmdirSync(file); } catch (err) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err; }
-    };
-  }
-}
-
-export async function withWorkspaceLock(root, operation) {
-  const previous = locks.get(root) ?? Promise.resolve();
-  const task = previous.catch(() => {}).then(async () => {
-    const release = await lockWorkspace(root);
-    try { return await operation(); }
-    finally { release(); }
-  });
-  locks.set(root, task);
-  try { return await task; } finally { if (locks.get(root) === task) locks.delete(root); }
-}
-
-export function safePath(root, relative = '', { platform = process.platform, fs: hostFs = fs, path: hostPath = path } = {}) {
-  const fs = hostFs, path = hostPath;
-  const parts = relative ? relative.split('/') : [];
-  if (parts.some((p) => !p || p === '.' || p === '..' || /[\\:\x00]/.test(p) || /[. ]$/.test(p) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) throw new Error(`Unsafe path: ${relative}`);
-  const full = path.resolve(root, ...parts);
-  if (!inside(root, full)) throw new Error(`Path escapes workspace: ${relative}`);
-  let current = path.parse(root).root;
-  for (const component of path.relative(current, full).split(path.sep).filter(Boolean)) {
-    current = path.join(current, component);
-    let st;
-    // POSIX reports ENOTDIR below a regular file; nothing beneath it exists yet.
-    try { st = fs.lstatSync(current); } catch (err) { if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue; throw err; }
-    if (platform === 'darwin' && (current === '/var' || current === '/tmp') && st.isSymbolicLink()) {
-      const target = `/private${current}`;
-      if (path.resolve(path.dirname(current), fs.readlinkSync(current)) !== target || fs.realpathSync.native(current) !== target) throw new Error(`Link/reparse path rejected: ${current}`);
-      // Check the canonical ancestors too; only the OS alias itself is exempt.
-      current = safePath(target, '', { platform, fs, path });
-      continue;
-    }
-    if (st.isSymbolicLink() || fs.realpathSync.native(current).toLowerCase() !== path.resolve(current).toLowerCase()) throw new Error(`Link/reparse path rejected: ${current}`);
-  }
-  return full;
-}
 
 function readEntry(root, relative) {
   const file = safePath(root, relative);
@@ -185,28 +86,31 @@ function privateRoot(root) {
   safePath(root);
 }
 
-export function cleanupIsolationStorage(hiveDir) {
+export function isolationRemovalTargets(hiveDir, location = hiveDir) {
   if (readRunLease(hiveDir)) throw new Error('Isolation storage is in use or requires recovery');
-  const pointers = safePath(path.resolve(hiveDir), 'isolation');
-  if (!fs.existsSync(pointers)) return 0;
+  if (!fs.lstatSync(path.join(location, 'isolation'), { throwIfNoEntry: false })) return [];
+  const folder = safePath(path.resolve(location), 'isolation');
+  const pointers = fs.realpathSync.native(folder);
   const root = canonicalRoot(path.resolve(resolveIsolationRoot({ hiveDir })));
-  let removed = 0;
+  const targets = [];
   for (const name of fs.readdirSync(pointers)) {
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
     const file = safePath(pointers, name);
+    const entry = fs.lstatSync(file);
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error('Invalid isolation pointer');
     const pointer = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (pointer.v !== 1 || typeof pointer.runId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(pointer.runId) || typeof pointer.storage !== 'string' || !path.isAbsolute(pointer.storage)) throw new Error('Invalid isolation pointer');
     const storage = path.resolve(pointer.storage);
     try { fs.lstatSync(storage); }
     catch (err) {
       if (err.code !== 'ENOENT') throw err;
-      fs.unlinkSync(file);
+      targets.push({ source: file, directory: false });
       continue;
     }
     if (path.dirname(storage) !== root || path.basename(storage) !== name.slice(0, -5)) throw new Error(`Isolation pointer is outside the configured root: ${storage}`);
     safePath(root, path.basename(storage));
-    const hiveLocal = root === path.join(path.resolve(hiveDir), 'isolation');
-    if (typeof pointer.workspace !== 'string' || !path.isAbsolute(pointer.workspace) || inside(storage, path.resolve(hiveDir)) || inside(storage, pointer.workspace) || !hiveLocal && inside(pointer.workspace, storage)) throw new Error('Isolation pointer overlaps workspace or Hive');
+    const hiveLocal = root === pointers;
+    if (typeof pointer.workspace !== 'string' || !path.isAbsolute(pointer.workspace) || inside(storage, path.dirname(pointers)) || inside(storage, pointer.workspace) || !hiveLocal && inside(pointer.workspace, storage)) throw new Error('Isolation pointer overlaps workspace or Hive');
     if (activeStorage.has(storage)) throw new Error('Isolation storage is in use');
     if (fs.existsSync(storage)) {
       let owner;
@@ -214,17 +118,30 @@ export function cleanupIsolationStorage(hiveDir) {
       catch (err) {
         if (err.code !== 'ENOENT') throw err;
         // Older storage has only a pointer; require its run's durable Hive record.
-        const stateFile = safePath(path.resolve(hiveDir), 'state.json');
+        const stateFile = safePath(path.dirname(pointers), 'state.json');
         const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null;
-        const archived = safePath(path.resolve(hiveDir), 'runs/' + pointer.runId + '/state.json');
+        const archived = safePath(path.dirname(pointers), 'runs/' + pointer.runId + '/state.json');
         owner = state?.runId === pointer.runId ? state : fs.existsSync(archived) ? JSON.parse(fs.readFileSync(archived, 'utf8')) : null;
       }
       if (!owner || owner.runId !== pointer.runId || owner.workspace !== pointer.workspace || owner.storage && owner.storage !== storage || owner.hiveDir && owner.hiveDir !== path.resolve(hiveDir)) throw new Error('Isolation pointer run does not match storage');
       if (readRunLease(hiveDir)) throw new Error('Isolation storage is in use or requires recovery');
-      fs.rmSync(storage, { recursive: true });
-      removed++;
+      const local = hiveLocal ? pointer.workspace : undefined;
+      targets.push({ source: storage, directory: true, local });
+      targets.push({ source: file, directory: false, local: pointer.workspace, requires: storage });
     }
-    fs.unlinkSync(file);
+  }
+  return targets;
+}
+
+export function cleanupIsolationStorage(hiveDir) {
+  const targets = isolationRemovalTargets(hiveDir);
+  if (readRunLease(hiveDir)) throw new Error('Isolation storage is in use or requires recovery');
+  let removed = 0;
+  for (const { source, directory } of targets) {
+    if (directory) {
+      fs.rmSync(source, { recursive: true });
+      removed++;
+    } else fs.unlinkSync(source);
   }
   return removed;
 }
@@ -465,7 +382,7 @@ export class WorktreeManager {
     const dir = path.join(this.storage, name);
     createOwnedDirectory(dir);
     // Git accepts an empty existing directory; retain the issued marker across registration.
-    const marker = path.join(dir, '.scranton-sandbox-owned');
+    const marker = path.join(dir, ownershipMarker);
     const ownership = fs.readFileSync(marker);
     fs.unlinkSync(marker);
     try { await this.git(['worktree', 'add', '--quiet', '--no-checkout', '-b', ref.slice(11), dir, base]); }
@@ -606,8 +523,13 @@ export class WorktreeManager {
   changedFiles({ milestoneId }) {
     const snapshot = this.snapshots.get(milestoneId);
     if (!snapshot) return null;
-    return [...new Set([...snapshot.baseline.keys(), ...snapshot.entries.keys()])]
-      .filter((name) => !same(snapshot.baseline.get(name), snapshot.entries.get(name))).sort();
+    return changedPaths(snapshot.baseline, snapshot.entries);
+  }
+
+  integrationSummary() {
+    if (!this.initial || !this.integrated) return null;
+    const paths = changedPaths(this.initial, this.integrated);
+    return projectChanges({ total: paths.length, paths });
   }
 
   /** Text of the changed files at the Developer's snapshot, bounded, so gates need not re-read them first. */
@@ -668,7 +590,7 @@ export class WorktreeManager {
     const snapshot = this.snapshots.get(milestoneId);
     if (!snapshot) throw new Error('No developer snapshot to integrate');
     if (![...this.worktrees.values()].some((record) => record.qaSnapshot === snapshot)) throw new Error('Latest developer snapshot requires a matching QA checkout before integration');
-    const changes = [...new Set([...snapshot.baseline.keys(), ...snapshot.entries.keys()])].filter((name) => !same(snapshot.baseline.get(name), snapshot.entries.get(name))).sort();
+    const changes = changedPaths(snapshot.baseline, snapshot.entries);
     const before = new Map();
     for (const name of changes) {
       const entry = readEntry(root, name);

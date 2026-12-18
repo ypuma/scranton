@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { after, test } from 'node:test';
 import { runCli } from '../../src/core/cli.js';
 import { Orchestrator } from '../../src/core/orchestrator.js';
-import { acquireRunLease, readRunLease } from '../../src/core/run-lease.js';
+import { acquireRunLease, ownerRevision, readRunLease } from '../../src/core/run-lease.js';
 import { createProjectRegistry, defaultDataDir } from '../../src/core/projects.js';
 import { EventRecorder } from '../../src/core/events.js';
 import { recoverOrphan } from '../../src/core/run-recovery.js';
@@ -76,6 +76,17 @@ test('recover inspects, refuses live owners and requires explicit confirmation f
   assert.match(f.io.out, /Recovered run interrupted-run; recorded as aborted\./);
 });
 
+test('a child with an explicit mismatched run ID cannot collect the parent approvals', async t => {
+  const f = fixture(t), requests = [];
+  successful(t, requests);
+  const lease = acquireRunLease(f.hive, { runId: 'original' });
+  f.io.env = { ...f.io.env, SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_ID: 'different', SCRANTON_RUN_LEASE: lease.token };
+  assert.notEqual(await runCli(['run', 'mismatched request', ...f.args], f.io), 0);
+  assert.match(f.io.err, /ownership cannot be verified/i);
+  assert.deepEqual(requests, []);
+  assert.equal(readRunLease(f.hive)?.runId, 'original');
+});
+
 test('plain request files preserve whitespace except one trailing newline and are never deleted', async (t) => {
   const f = fixture(t), requests = []; successful(t, requests);
   for (const text of ['Build a CLI\r\n', '[1,2]\n', 'null\n', '42\n', '"a string"\n', '  hello\n\n']) {
@@ -119,11 +130,21 @@ test('run without a signed-in account refuses before work and prints login comma
   assert.equal(fs.existsSync(f.hive), false);
 });
 
+test('a progress explanation is separated from the failed check without duplicate punctuation', async (t) => {
+  const f = fixture(t); f.io.env.SCRANTON_FAKE_SCENARIO = 'breaker';
+  assert.equal(await runCli(['run', 'Build a tiny todo CLI', ...f.args], f.io), 1, f.io.err);
+  const events = fs.readFileSync(path.join(f.hive, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const reason = events.find(e => e.type === 'hitl_request').reason;
+  assert.match(reason, /underlying problem keeps returning\. QA report/);
+});
+
 test('an unattended breaker abort does not claim a human decided', async (t) => {
   const f = fixture(t); f.io.env.SCRANTON_FAKE_SCENARIO = 'breaker';
   assert.equal(await runCli(['run', 'Build a tiny todo CLI', '--max-cycles', '1', ...f.args], f.io), 1, f.io.err);
   assert.match(f.io.err, /Outcome: aborted - Aborted: a human was needed but no terminal was attached/);
-  assert.doesNotMatch(f.io.out + f.io.err, /Aborted by the human/);
+  assert.doesNotMatch(f.io.out + f.io.err, /Aborted by the human|Human decided/);
+  const events = fs.readFileSync(path.join(f.hive, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(e => e.type === 'hitl_response').by, 'unattended');
 });
 
 test('final human summary uses recorded milestones, exact integrated files and usage, on stderr', async (t) => {
@@ -248,10 +269,16 @@ test('summary lists only exact net integrated changes, caps paths and distinguis
 });
 
 test('server-guarded runs do not gain human summary output', async (t) => {
-  const f = fixture(t); successful(t);
+  const f = fixture(t);
+  let actual;
+  t.mock.method(Orchestrator.prototype, 'run', async function (request, { approvalOwner }) {
+    actual = [this.runId, approvalOwner];
+    return { status: 'success', summary: 'Done' };
+  });
   const lease = acquireRunLease(f.hive, { runId: 'parent-run' });
   f.io.env = { ...f.io.env, SCRANTON_PARENT_GUARD: '1', SCRANTON_RUN_LEASE: lease.token };
-  assert.equal(await runCli(['run', 'server request', ...f.args], f.io), 0);
+  assert.equal(await runCli(['run', 'server request', ...f.args], f.io), 0, f.io.err);
+  assert.deepEqual(actual, ['parent-run', ownerRevision(lease)]);
   assert.equal(f.io.err, '');
   assert.equal(readRunLease(f.hive), null);
 });

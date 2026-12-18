@@ -53,4 +53,9 @@ test('names, toggle, picker, banner, empty state, presses and focus', { skip: is
   await run(() => $('thread-empty-action').el.click());
   await run(() => $('thread-empty-accounts-open').el.click());
   assert.deepEqual(pressed.slice(-2), [['emptyAction'], ['accounts']]);
+  await run(() => store.set('empty', { draft: 'task' }));
+  assert.equal(document.querySelector('[data-dictate="first-request"]')?.hidden, true);
+  assert.equal($('first-request').input.maxLength, 32768);
+  await run(() => store.set('empty', { draft: null }));
+  assert.ok(!document.querySelector('[data-dictate="first-request"]'));
 });

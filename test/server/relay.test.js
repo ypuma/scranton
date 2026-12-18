@@ -422,3 +422,17 @@ test('relay fixture cleanup unwinds resources before files and continues after a
   });
   assert.deepEqual(calls, ['abort stream', 'close relay', 'close upstream', 'remove directory']);
 });
+
+test('a remote stop preserves the owner revision and no caller credentials', async t => {
+  const { relay, writes } = await disposableDashboard(t);
+  const cookie = await connect(relay);
+  const req = post({ runId: 'earlier' });
+  req.headers['If-Match'] = '"owner-1"';
+  req.headers.Authorization = 'fixture';
+  const res = await request(relay, '/api/runs/stop', { ...req, cookie });
+  assert.equal(res.status, 200);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].headers['if-match'], '"owner-1"');
+  assert.equal(writes[0].headers.authorization, undefined);
+  assert.equal(writes[0].headers.cookie, undefined);
+});

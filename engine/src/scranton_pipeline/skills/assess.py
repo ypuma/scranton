@@ -169,11 +169,13 @@ def decide(skill: Skill, records: Sequence[Record], policy: Policy = DEFAULT) ->
     return decision, reason, ev
 
 
-def apply(library_dir: Path, policy: Policy = DEFAULT) -> dict[str, Any]:
+def apply(library_dir: Path, policy: Policy = DEFAULT, *, assessment_id: str | None = None) -> dict[str, Any]:
     promoted: list[str] = []
     retired: list[str] = []
 
     def update(library: Library) -> list[store.Change]:
+        if library.settings.mode == "off":
+            return []
         rows = store.records(library_dir)
         seq = max((int(r.get("seq", 0)) for r in rows), default=0)
         decisions = {s.id: decide(s, rows, policy) for s in library.skills if s.status in {"trial", "active"}}
@@ -181,6 +183,8 @@ def apply(library_dir: Path, policy: Policy = DEFAULT) -> dict[str, Any]:
         for skill in library.skills:
             if skill.id in decisions:
                 skill.evidence = decisions[skill.id][2]
+        if library.settings.mode == "observe":
+            return []
         for skill in library.skills:
             decision, reason, _ = decisions.get(skill.id, ("keep", "", {}))
             if skill.status == "retired" or decision == "keep":
@@ -196,6 +200,9 @@ def apply(library_dir: Path, policy: Policy = DEFAULT) -> dict[str, Any]:
             else:
                 changes.append(store.set_status(skill, "retired", reason, seq))
                 retired.append(skill.id)
+        if assessment_id:
+            for change in changes:
+                change["assessment_id"] = assessment_id
         return changes
 
     library = store.mutate(library_dir, update, action="assess", by="assess")

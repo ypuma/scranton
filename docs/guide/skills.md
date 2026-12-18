@@ -61,7 +61,21 @@ node bin/scranton.js skills approve|reject|disable|lock|unlock --project ID --id
 
 ## In the browser
 
-With the project registry (the desktop app, or `scranton visualize --data DIR`), open a project's `...` row in the sidebar and choose **Skills**. The drawer shows the state (recording, on with its mode, or off), the number of recorded runs, a learning cycle in progress and the last cycle's result. It turns learning on with a mode or off, lists the skills with their situation, target signal, text and evidence in the same words as `skills status` (retired ones folded away), and offers approve and reject for proposed skills and disable, lock and unlock for trial and active ones. It also lists the open gaps, and under History the latest 20 journal rows with **Roll back** to an earlier revision. Turning learning off, disabling a skill and rolling back ask first. The drawer reads the state again after every action and after a Pipeline run of the project ends. A single-project server has no Skills drawer.
+In the desktop app or a Registry server, open the project's **…** menu in the sidebar and
+choose **Skills**. The overview shows the saved mode, recorded runs and last learning cycle.
+Review proposals first. **Approve** starts a trial and **Reject** retires the suggestion.
+Use **Learning** to compare modes and see when the planner account can be charged. An
+unapplied choice survives refreshes while the drawer stays open.
+
+Under **In use** you can lock, unlock or disable skills and compare clean runs with and without
+each instruction. Expand the gaps and retired skills for more context. **History** loads the
+last 20 journal entries on demand. **Roll back** restores skills from an earlier revision while
+keeping the current mode and recorded runs. Turning off, disabling and rolling back ask first.
+
+The drawer refreshes after each action and after a Pipeline run ends. You can also choose
+**Refresh**. If the library changed while you were deciding, review the new state and decide
+again. A failed refresh leaves old details read-only until a fresh read succeeds. A
+single-project server has no Skills drawer.
 
 The library holds skill text, revisions, a journal and per-run outcome records without prompts, task text or code. The outcome records keep a few short failure excerpts per run (a file name, a failing test name, an error line) for the learner, and skill text can describe your project; do not publish the folder.
 

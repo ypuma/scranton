@@ -28,6 +28,13 @@ This does not cancel or modify the durable workflow; recovery remains explicit.
 Each request owns one non-executing durable client. Writes wait for HTTP drain;
 keepalives skip a backpressured response. Disconnect and server close shut down
 the reader/client. SQLite reads are paged by the durable module (256 rows).
+The stream uses the durable seek operation to skip output before the cursor.
+The reader checks for interruption while idle and drains persisted values
+before the end event. A transiently unreadable run snapshot is retried before
+ending a stream. Persistent read errors between invocations produce
+`interrupted` after two seconds. A missing snapshot retains legacy behavior.
+Cursors are relative to the retained invocations. After explicit pruning,
+request a fresh stream from offset zero.
 
 ## Approvals
 
@@ -35,17 +42,36 @@ the reader/client. SQLite reads are paged by the durable module (256 rows).
 - `GET|POST /api/projects/:p/chats/:c/approvals`
 
 GET returns `{approvals:[{workflowId,runId,instanceId,agent,step,callId,tool,args,
-timeoutSeconds,deadline}]}`. Only nonterminal `waiting_approval` checkpoints with
+timeoutSeconds,deadline,repeated?,limitedBy?}]}`. Only nonterminal `waiting_approval` checkpoints with
 unexpired deadlines are shown. Legacy checkpoints without timeout metadata use
 600 seconds and `deadline:null` (no invented countdown).
+`limitedBy:"agent_timeout"` marks a shorter window caused by the agent
+deadline. Malformed deadlines are expired. Managed Team waits require a
+matching owner revision, without a matching stop or unresolved cleanup.
+The server hides ended runs and calls from a confirmed dead worker. It
+rereads ownership on every decision. An unreadable owner returns 503.
+The same checks apply to CLI approvals. Standalone workflows without an
+owner can wait independently of an unrelated Team run.
 
-POST accepts exactly `{workflowId,callId,approved:boolean}` with JSON and the
-usual control headers. It looks up the current checkpoint's durable tool step,
-then calls `approveToolCall(...,'human-ui')`. Responses: 202 `{ok:true}`, 404 when
-not pending/foreign, 409 when the waiting checkpoint is expired, 400 invalid body,
-403 authorization/Origin, 413 oversized body, 415 wrong content type. Verdicts
+POST accepts `{workflowId,step,callId,approved:boolean,grant?}` with JSON and the
+usual control headers. Send the exact step returned by GET. If the ID has
+already been put to a human in the workflow, GET adds `repeated:true` and
+the step is required. Older callers can omit it on the first request with
+that ID. Only an affirmative access decision accepts a read or write grant,
+which may narrow the request. The server calls `approveToolCall(...,'human-ui')`.
+A 202 `{ok:true}` acknowledges submission. Check the subsequent tool result
+for the outcome. A superseded step, absent call or foreign workflow returns
+404. Expiration returns 409. Invalid bodies, including ambiguous IDs, return
+400. The normal 403, 413 and 415 checks still apply. Verdicts
 retain the transport's first-write-wins idempotency key. Disabled single-hive
 control refuses POST with 404.
+
+For a conflicting verdict still in flight the response is 409 with
+`{code:"approval_conflict",recorded:"approve"|"deny"|"read"|"write"}`.
+An identical retry neither changes the recorded answer nor creates another
+grant. An unavailable receipt returns 202 with `{ok:true,confirmed:false}`.
+The sender cannot assume its answer won. A worker can also stop or exhaust
+its time after acknowledging a decision. Check the subsequent tool result.
 
 ## Run options
 

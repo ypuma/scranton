@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { credentialEntries, hasCredentialName } from './sandbox-native/protected.js';
-import { credentialLocations } from './sandbox-native/index.js';
+import { credentialLocations } from './sandbox-native/roots.js';
 
 export const containsPath = (root, file) => {
   const fold = value => ['win32', 'darwin'].includes(process.platform) ? value.toLowerCase() : value;
@@ -131,7 +131,7 @@ export function createAccess({ permissions = 'ask', home = os.homedir(), hiveDir
       const masks = granted ? await register(decision, request.protected) : null;
       emit('access_decision', decision);
       const shellWarning = masks === null ? '; not added to macOS/Linux shell permissions because the shell exclusions could not be verified' : '';
-      return { content: granted ? `Granted ${mode} access to ${request.path}${mode === 'write' ? '; outside writes are not covered by undo' : ''}${shellWarning}` : request.internal ? "Access refused: this is Scranton's private isolation storage (snapshots and history), not project data. Use your own checkout and the changed files listed in your message." : request.refused ? 'Access refused: read-only role or scranton-state write' : 'Access denied by the human', isError: !granted, details: decision };
+      return { content: granted ? `Granted ${mode} access to ${request.path}${mode === 'write' ? '; outside writes are not covered by undo' : ''}${shellWarning}` : request.internal ? "Access refused: this is Scranton's private isolation storage (snapshots and history), not project data. Use your own checkout and the changed files listed in your message." : request.refused ? 'Access refused: read-only role or scranton-state write' : decision.by === 'timeout' ? 'Access request timed out. No access was granted.' : 'Access denied by the human', isError: !granted, details: decision };
     },
   };
 }

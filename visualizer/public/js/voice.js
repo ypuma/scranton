@@ -38,7 +38,7 @@ export function parseVoiceStatus(doc) {
       label: line(o.label, LABEL_MAX) || o.id,
       bytes: count(o.bytes),
       installed: o.installed === true,
-      download: received === null ? null : { received, total: count(dl.total) || null },
+      download: received === null ? null : { received, total: count(dl.total) || null, ...(/^[a-f0-9-]{36}$/.test(dl.revision) && { revision: dl.revision }) },
     };
   }).filter(Boolean);
   const ids = models.map((m) => m.id);
@@ -179,11 +179,11 @@ export function insertText(value, start, end, text, max = Infinity) {
   let tail = trail;
   if (piece.length + tail.length > room) {
     tail = '';
-    piece = room > lead.length ? piece.slice(0, room).trimEnd() : '';
+    piece = room > lead.length ? piece.slice(0, room).replace(/[\uD800-\uDBFF]$/, '').trimEnd() : '';
   }
   if (!piece.trim()) return null;
   // the caret stays before the added trailing space, where the next dictation or word continues
-  return { value: before + piece + tail + after, caret: before.length + piece.length };
+  return { value: before + piece + tail + after, caret: before.length + piece.length, ...(piece.length < t.length + lead.length && { cut: true }) };
 }
 
 export function clockText(ms) {
@@ -198,7 +198,8 @@ export function micView(status, session, target, note = null, now = Date.now()) 
   const mine = session?.target === target;
   const phase = mine ? session.phase : 'idle';
   const elsewhere = Boolean(session && !mine);
-  const dl = downloadingModel(status);
+  const selected = chosenModel(status);
+  const dl = selected?.download ? selected : null;
   const view = {
     hidden: !shown,
     pressed: phase === 'recording',
@@ -236,25 +237,33 @@ export function settingsBody(change) {
 
 // The fetch calls of the routes. Every answer is { ok, status, data }; status 0 = no answer.
 export function voiceApi(fetcher = (...a) => globalThis.fetch(...a)) {
-  async function send(url, init) {
+  async function send(url, init, timeout = 10_000, signal) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, timeout);
+    signal?.addEventListener('abort', abort, { once: true });
     try {
-      const r = await fetcher(url, { credentials: 'same-origin', cache: 'no-store', ...init });
+      if (signal?.aborted) abort();
+      const r = await fetcher(url, { credentials: 'same-origin', cache: 'no-store', ...init, signal: controller.signal });
       let data = null;
       try { data = await r.json(); } catch { /* empty or non-JSON body */ }
       return { ok: r.ok, status: r.status, data };
     } catch {
       return { ok: false, status: 0, data: null };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
     }
   }
   return {
-    status: () => send(statusUrl(), { headers: CLIENT_HEADERS, signal: AbortSignal.timeout(10_000) }),
+    status: () => send(statusUrl(), { headers: CLIENT_HEADERS }),
     settings: (change) => send(settingsUrl(), { method: 'POST', headers: CONTROL_HEADERS, body: JSON.stringify(settingsBody(change) ?? {}) }),
     download: (id) => send(modelUrl(id), { method: 'POST', headers: CLIENT_HEADERS }),
-    remove: (id) => send(modelUrl(id), { method: 'DELETE', headers: CLIENT_HEADERS }),
+    remove: (id, revision) => send(modelUrl(id), { method: 'DELETE',
+      headers: revision ? { ...CLIENT_HEADERS, 'If-Match': '"' + revision + '"' } : CLIENT_HEADERS }),
     transcribe: (wav, language, signal) => send(transcribeUrl(language), {
       method: 'POST', headers: { 'Content-Type': 'audio/wav', ...CLIENT_HEADERS }, body: wav,
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS)]) : AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
-    }),
+    }, TRANSCRIBE_TIMEOUT_MS, signal),
   };
 }
 

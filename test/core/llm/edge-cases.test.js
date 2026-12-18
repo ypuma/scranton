@@ -44,11 +44,11 @@ for (const [api] of cases) {
 test('completions replays tool calls and errors, including reasoning', async t => {
   const local = await server(t, (_req, res) => res.end(sse(terminal('openai-completions', 'stop'))));
   await createLLM().complete(model('openai-completions', local.url), { ...context, messages: [...context.messages,
-    { role: 'assistant', content: [{ type: 'thinking', thinking: 'Think' }, { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a' } }] },
+    { role: 'assistant', provider: 'test', model: 'test-model', content: [{ type: 'thinking', thinking: 'Think' }, { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a' } }] },
     { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'not found' }], isError: true }] }, { auth: authFor('openai-completions') });
   const messages = local.requests[0].body.messages;
   assert.equal(messages[2].reasoning_content, 'Think'); assert.equal(messages[2].tool_calls[0].function.arguments, '{"path":"a"}');
-  assert.equal(messages[3].role, 'tool'); assert.equal(messages[3].tool_call_id, 'c1'); assert.equal(messages[3].content, 'not found');
+  assert.equal(messages[3].role, 'tool'); assert.equal(messages[3].tool_call_id, 'c1'); assert.equal(messages[3].content, '[tool error] not found');
 });
 
 test('reasoning unsupported levels clamp; adaptive Claude never sends off as effort', async t => {

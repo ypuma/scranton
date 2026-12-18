@@ -50,10 +50,23 @@ registering code. Both runtime and client expose:
 - `retrieveWorkflow(workflowId)` -> `{ workflowId, getResult(), getStatus() }`.
   Status is null for missing IDs, otherwise
   `{ workflowId, name, status, executorId, appVersion }`.
-- `listWorkflows({ status, executorId, appVersion } = {})` -> status records.
+- `listWorkflows({ status, executorId, appVersion, workflowId, prefixes } = {})`
+  returns matching status records. Prefixes are literal workflow ID prefixes
+  ending at a slash. A nonempty array matches any of the prefixes. All other
+  filters use equality. Scope authorization remains the caller's responsibility.
 - `send(workflowId, message, topic = '', idempotencyKey)` (deduplicated per destination).
+  SQLite also exposes `sentMessage(workflowId, topic, key)` for the first
+  stored message until its workflow is pruned. The DBOS SDK has no equivalent
+  lookup, so its adapter marks `requiresDeliveryReceipt` and new agent workflows
+  checkpoint a per-step verdict event. No provider arguments or credentials
+  appear in that receipt.
 - `getEvent(workflowId, key, { timeoutSeconds = 60 } = {})` -> value or null.
-- `readStream(workflowId, key, { fromOffset = 0 } = {})` -> async iterator of
+- `seekStream(workflowId, key, fromOffset)` returns a safe starting offset up
+  to the requested position. SQLite reads the last indexed row. On DBOS, the
+  client probes the value just before the requested offset with zero wait. If
+  absent, binary search finds the first gap. Active streams can grow during
+  this lookup. Read from the returned offset and count subsequent values.
+- `readStream(workflowId, key, { fromOffset = 0, onIdle } = {})` -> async iterator of
   `{ offset, value }`. Offsets are zero-based and inclusive. Closure or workflow
   termination ends the reader after all available values. SQLite accepts an optional
   `pageSize` (positive safe integer, default 256) in the same options object; both
@@ -61,6 +74,11 @@ registering code. Both runtime and client expose:
   while the consumer is paused. This bounds row count, not bytes: individual values
   can still be large. Pages resume at the next exact offset; terminal readers
   re-read until empty so writes committed during a paused yield are drained.
+  After each full SQLite page the reader yields to the event loop. An optional
+  reader-side `onIdle()` returns false to drain and stop when the owner has
+  gone. The server checks only between reads, so HTTP backpressure cannot
+  truncate a saved prefix. DBOS uses per-value timeouts when this callback
+  is supplied. Stopping a reader does not cancel the underlying workflow.
 - `cancelWorkflow(workflowId)`; cancellation is observed at checkpoints.
 - `prune({ olderThanMs, keepLastWorkflows = 0 })` -> `{ deletedWorkflows }`.
   Explicit, irreversible retention; `olderThanMs` is a required non-negative finite
@@ -80,15 +98,28 @@ Runtime additionally exposes `registerWorkflow(name, async (wf, ...args) => ...)
 and `startWorkflow(name, { workflowId }, ...args)`. Reusing an ID returns its
 existing handle without replacing inputs or rerunning completed work.
 
+A workflow with process-local dependencies can register a synchronous
+`registerRecoveryGuard(name, (id, ...args) => boolean)` before launch. The
+agent runner uses it to keep a recovered job pending until its original
+controls are available. SQLite skips scheduling that row. DBOS may re-enqueue
+it, then waits in the executor before any step. Call
+`resumeWorkflow(name, id)` after binding the adapters and await the result.
+It returns false for a missing binding and rejects mismatched scopes. This only
+attaches work already pending under the same executor and application version.
+Terminal rows are preserved. A DBOS job waiting for a binding still occupies
+an SDK execution slot. Repeated executor restarts count toward SDK recovery limits.
+
 ## Workflow context
 
-`wf.workflowId`, `runStep(fn, options)`, `now()`, `randomUUID()`, `sleep(seconds)`,
+`wf.workflowId`, `runStep(fn, options)`, `now()`, `randomUUID()`, `sleep(seconds)`, `sleepUntil(epochMilliseconds)`,
 `setEvent(key, value)`, `recv(topic, { timeoutSeconds = 60 })`,
 `writeStream(key, value)`, and `closeStream(key)` are available. All methods are
 asynchronous. Step bodies receive a one-based attempt number. Default is one
 attempt; retries must be explicit. Use named steps and deterministic operation
 order. Do not call workflow operations inside step bodies, except `writeStream`.
 Do not launch detached asynchronous work that outlives a step or workflow.
+
+Use `sleepUntil` for cancellable waits whose absolute deadline is already part of a step result. SQLite stores that time and checks cancellation at most 100 ms apart. DBOS uses a timed receive on the reserved topic `scranton.internal.deadline` with a 500 ms polling interval and rechecks the deadline after a wake-up. Its ordinary relative sleep can defer cancellation until the timer fires.
 
 Every workflow operation is checkpointed in call order. A different step name
 at a recorded position is an error. `now`, UUIDs, sleep deadlines, and receives
@@ -128,7 +159,14 @@ V8 serialization (including undefined). Five tables are created:
 | streams | workflow, key, offset | serialized value, closure flag |
 
 Receive consumption and its checkpoint commit atomically. Workflow-level event
-and stream mutations commit with their checkpoint. Receive deadlines use a
+and stream mutations commit with their checkpoint. `wf.setTimedEvent(key, value)`
+on SQLite writes the event and its timestamp in one position. The agent uses
+`now()` and `setEvent()` separately on DBOS. A covering status index keeps
+checks independent of prompt size. A separate executor index and a partial
+pending-workflow index keep CLI and approval polling proportional to the
+matching workflows. The last indexed stream row determines
+both closure and the next offset. Startup scans actual marker names once.
+Only legacy markers need a lookup of old operation positions. Receive deadlines use a
 second internal checkpoint, so replay reserves both positions. Stream closure
 occupies a final offset but is not yielded. Existing databases gain `completed_at`
 on open; old terminal rows are conservatively dated at migration time. Success,
@@ -139,8 +177,15 @@ and uncheckpointed markers together.
 
 ## Backend differences and limits
 
-- SQLite uses 10 ms polling; DBOS uses its native PostgreSQL notifications and
-  polling. SQLite clients initialize the schema but never recover workflows.
+- Local SQLite completion wakes readers immediately. A 10 ms poll also handles
+  external cancellation. Idle receives wait without taking a write lock, then
+  recheck and consume in a single transaction. Clients never recover workflows.
+- DBOS uses SDK notifications and polling. The fallback interval for waiting
+  event readers is at most 250 ms by default. Receives use at most one second,
+  with shorter intervals near short deadlines. Zero-time probes remain immediate.
+  A newly invoked workflow can wake its own result reader directly. The reader
+  still checks for external cancellation every second while the body runs,
+  and fetches the outcome from storage. Status lists omit input and output.
 - DBOS stream reads delegate directly to SDK 5.6.0. Both `DBOS.readStream` and
   `DBOSClient.readStream` use `readStreamCore` (`dist/src/streams.js`), which calls
   `readStreamValue` for one exact offset at a time. The latter queries the workflow
@@ -152,7 +197,7 @@ and uncheckpointed markers together.
   Age uses SDK completedAt, then updatedAt/createdAt for older records. Status is
   rechecked immediately before deletion. Run retention without concurrent SDK
   resume/restart/fork/delete operations: SDK deletion has no atomic terminal-only
-  condition. Scranton exposes no resume-in-place API. DBOS guarded step errors
+  condition. Scranton never revives a terminal workflow in place. DBOS guarded step errors
   are checkpointed as internal outcome data and rethrown outside the SDK step;
   checkpoint failures retain the marker. `reserveStep()` fixes the same SDK step
   position before execution/replay so a checkpoint replay can also remove a

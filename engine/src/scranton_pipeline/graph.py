@@ -1,15 +1,23 @@
 """Fixed graph with visible bounded loops, read-only fan-out and one terminal node."""
 import json
+import random
 import time
 from collections.abc import Callable
 from typing import Any, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import RetryPolicy, Send
 
-from scranton_pipeline import routing
-from scranton_pipeline.agents.gateway import call_context
-from scranton_pipeline.errors import EngineError, FailureClass, SuspendRequested, TransientError
+from scranton_pipeline import privacy, routing
+from scranton_pipeline.agents.gateway import model_scope
+from scranton_pipeline.errors import (
+    EngineError,
+    FailureClass,
+    RunCancelled,
+    SuspendRequested,
+    TransientError,
+)
 from scranton_pipeline.nodes import parallel, workflow
 from scranton_pipeline.nodes.common import Dependencies, scope_id
 from scranton_pipeline.nodes.grounding import ground
@@ -29,15 +37,53 @@ def feedback_summary(feedback: dict[str, Any], redactor: Redactor) -> str:
     return " | ".join(p for p in parts if p)[:800]
 
 
+def retry_policy(deps: Dependencies) -> RetryPolicy:
+    # LangGraph counts attempts. Sleep inside the node so stop signals and the active deadline still work.
+    return RetryPolicy(retry_on=TransientError, max_attempts=deps.cfg.limits.max_transient_attempts,
+                       initial_interval=0, jitter=False)
+
+
+def retry_pause(attempt: int, check_wait: Callable[[], float]) -> None:
+    defaults = RetryPolicy()
+    interval = min(defaults.max_interval, defaults.initial_interval * defaults.backoff_factor ** (attempt - 2))
+    until = time.monotonic() + interval + random.uniform(0, 1)
+    while True:
+        remaining = check_wait()
+        delay = until - time.monotonic()
+        if delay <= 0:
+            return
+        time.sleep(min(0.1, delay, remaining))
+
+
 def instrument(name: str, fn: Node, deps: Dependencies) -> Callable[[PipelineState], dict[str, Any]]:
     parent = deps
-    def wrapped(state: PipelineState) -> dict[str, Any]:
+    # A serial node has one outstanding invocation. Lanes share a wave clock instead.
+    retry_start: float | None = None
+
+    def wrapped(state: PipelineState, runtime: Runtime[Any] | None = None) -> dict[str, Any]:
+        nonlocal retry_start
         deps = parallel.lane_dependencies(state, parent) if state.get("lane") else parent
-        start = time.monotonic()
+        entered = start = time.monotonic()
+        if not state.get("lane") and retry_start is not None:
+            start, retry_start = retry_start, None
         clock = parent.wave_clocks.setdefault(state["lane"]["wave"], (start, state.get("active_seconds", 0.0))) if state.get("lane") else None
         elapsed = max(state.get("active_seconds", 0.0), clock[1] + start - clock[0]) if clock else state.get("active_seconds", 0.0)
+        deadline = start + deps.cfg.limits.max_active_seconds - elapsed - state.get("lane", {}).get("parent_active_seconds", 0)
+
+        def check_wait() -> float:
+            if deps.stop.cancel_requested():
+                raise RunCancelled()
+            if deps.stop.suspend_requested():
+                raise SuspendRequested()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EngineError(FailureClass.LIMIT, "run_time_exhausted", "Active run time exhausted")
+            return float(remaining)
+
         deps.events.emit("node_started", node=name)
         try:
+            if name == "merge_wave" and deps.stop.cancel_requested():
+                return {"outcome": "cancelled"}
             if name not in {"finalize", "apply_to_source", "lane_finish", "merge_wave"}:
                 if state.get("failure") or state.get("outcome"):
                     return {}
@@ -45,22 +91,48 @@ def instrument(name: str, fn: Node, deps: Dependencies) -> Callable[[PipelineSta
                     return {"outcome": "cancelled"}
                 if deps.stop.suspend_requested():
                     raise SuspendRequested()
-                if elapsed + state.get("lane", {}).get("parent_active_seconds", 0) >= deps.cfg.limits.max_active_seconds:
+                if entered >= deadline:
                     raise EngineError(FailureClass.LIMIT, "run_time_exhausted", "Active run time exhausted")
             try:
-                token = call_context.set((scope_id(state), state.get("lane", {}).get("step_id")))
-                try:
+                if runtime and runtime.execution_info and runtime.execution_info.node_attempt > 1:
+                    retry_pause(runtime.execution_info.node_attempt, check_wait)
+                if state.get("workspace") and name not in {
+                    "prepare_workspace", "approve_plan", "approve_delivery", "apply_to_source", "lane_finish", "finalize"
+                }:
+                    # A directory can be replaced while another node waits on a
+                    # model, command or checkpoint. Check before the next action.
+                    owner = parent if name == "lane_prepare" else deps
+                    if owner.allocation is not None:
+                        owner.allocation.verify()
+                with model_scope(scope_id(state), state.get("lane", {}).get("step_id"), check_wait):
                     update = fn(state, deps)
-                finally:
-                    call_context.reset(token)
+            except TransientError:
+                if deps.stop.cancel_requested():
+                    update = {"outcome": "cancelled"}
+                elif deps.stop.suspend_requested():
+                    raise SuspendRequested() from None
+                else:
+                    if not clock:
+                        retry_start = start
+                    raise
+            except RunCancelled:
+                update = {"outcome": "cancelled"}
             except EngineError as exc:
+                if name == "finalize":
+                    raise
                 deps.sandbox_failure(exc, code=exc.code, node=name)
                 update = {"failure": exc.to_failure(name)}
                 deps.events.emit("failure", **update["failure"])
         except EngineError as exc:
+            # There is no node after finalize that could publish this error.
+            # Let the owner suspend the run with finalize still resumable.
+            if name == "finalize":
+                raise
             update = {"failure": exc.to_failure(name)}
         duration = time.monotonic() - start
-        if state.get("mode") == "integration" and any(update.get(k) for k in ("failure", "outcome", "replan_request")):
+        # Finalization owns rollback for cancellation and failure. Only a
+        # replan needs the green tree back before continuing the graph.
+        if state.get("mode") == "integration" and update.get("replan_request"):
             update = {**parallel.rollback_integration(cast(PipelineState, {**state, **update}), deps), **update}
         update["active_seconds"] = update.get("active_seconds", 0.0) + duration + (elapsed - state.get("active_seconds", 0.0) if clock else 0.0)
         if name == "lane_finish":
@@ -71,6 +143,7 @@ def instrument(name: str, fn: Node, deps: Dependencies) -> Callable[[PipelineSta
                              summary=feedback_summary(update["feedback"], deps.redactor))
         deps.events.emit("node_finished", node=name, duration_s=duration)
         if name != "finalize" and not state.get("lane"):
+            update.update(privacy.capture(state, update))
             visible = cast(PipelineState, {**state, **update,
                 "counters": merge_counters(state.get("counters", {}), update.get("counters", {})),
                 "steps_done": [*state.get("steps_done", []), *update.get("steps_done", [])]})
@@ -91,14 +164,14 @@ def build_graph(deps: Dependencies) -> Any:
         "approve_delivery": workflow.approve_delivery, "apply_to_source": workflow.apply_to_source,
         "finalize": finalize_out_of_band, "replan": workflow.replan, "merge_wave": parallel.merge_wave,
     }
-    retry = RetryPolicy(retry_on=TransientError, max_attempts=deps.cfg.limits.max_transient_attempts)
+    retry = retry_policy(deps)
     for name, fn in nodes.items():
         graph.add_node(name, cast(Any, instrument(name, fn, deps)), retry_policy=retry if name in {"plan", "implement", "review"} else None)
     graph.add_node("run_lane", build_lane_graph(deps))
     graph.add_edge("run_lane", "merge_wave")
     graph.add_edge(START, "prepare_workspace")
     routes = [
-        ("merge_wave", routing.after_merge, ["verify", "replan", "finalize"]),
+        ("merge_wave", routing.after_merge, ["verify", "replan", "select_step", "finalize"]),
         ("prepare_workspace", routing.after_prepare, ["index_repo", "baseline_checks", "finalize"]),
         ("replan", routing.after_replan, ["plan", "finalize"]),
         ("plan", routing.after_plan, ["plan_context", "plan", "approve_plan", "finalize"]),
@@ -150,7 +223,7 @@ def lane_sends(state: PipelineState, deps: Dependencies) -> list[Send]:
 
 def build_lane_graph(deps: Dependencies) -> Any:
     graph = StateGraph(PipelineState, output_schema=LaneOutput)
-    retry = RetryPolicy(retry_on=TransientError, max_attempts=deps.cfg.limits.max_transient_attempts)
+    retry = retry_policy(deps)
     nodes: dict[str, Node] = {"lane_prepare": parallel.lane_prepare, "implement": workflow.implement,
         "implement_context": lambda s, d: workflow.context(s, d, planner=False),
         "apply_edits": workflow.apply_edits, "verify": workflow.verify, "lane_finish": parallel.lane_finish}

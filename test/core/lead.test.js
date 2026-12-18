@@ -165,6 +165,8 @@ test('worktree isolation: the workspace gets a milestone only when milestone_fin
     ['agent_tool', false], ['gate_result', false], ['agent_tool', false], ['gate_result', false], ['agent_tool', false], ['milestone_integrated', true]
   ]);
   assert.ok(ofType(run.events, 'milestone_integrated').length === 3);
+  assert.ok(run.events.at(-1).integrated?.paths.includes('todo.js'));
+  assert.deepEqual(run.state.integrated, run.events.at(-1).integrated);
   const dwight = run.invocations.find((i) => i.instanceId === 'dwight-m1'), angela = run.invocations.find((i) => i.instanceId === 'angela-m1');
   assert.notEqual(dwight.cwd, run.config.workspace);
   assert.notEqual(dwight.cwd, angela.cwd);
@@ -359,11 +361,15 @@ test('reducer: a revision keeps existing entries, adds new ones and drops remove
   assert.equal(s.status, 'running');
 });
 
-test('continuableHistory drops a trailing tool call without results', () => {
+test('continuableHistory explicitly closes interrupted calls without implying success', () => {
   const user = { role: 'user', content: 'go' };
   const asked = { role: 'assistant', content: [{ type: 'toolCall', id: 'a', name: 'ls', arguments: {} }] };
   const answered = { role: 'toolResult', toolCallId: 'a', toolName: 'ls', content: 'x' };
-  assert.deepEqual(continuableHistory([user, asked]), [user]);
+  const resumed = continuableHistory([user, asked]);
+  assert.deepEqual(resumed.slice(0, 2), [user, asked]);
+  assert.equal(resumed[2].toolCallId, 'a');
+  assert.equal(resumed[2].isError, true);
+  assert.match(resumed[2].content, /outcome is unknown/);
   assert.deepEqual(continuableHistory([user, asked, answered]), [user, asked, answered]);
   assert.deepEqual(continuableHistory([user, asked, answered, { role: 'assistant', content: [{ type: 'text', text: 'done' }] }]).length, 4);
 });
@@ -492,4 +498,56 @@ test('delegate and milestone_finish reject invalid requests without starting any
   assert.deepEqual(result, { status: 'partial', summary: '1 passed, 1 failed' });
   assert.equal(events.filter((e) => e.type === 'milestone_started').length, 1, 'rejected calls started nothing');
   assert.deepEqual(events.filter((e) => e.type === 'milestone_finished').map((e) => [e.milestoneId, e.status, e.reason]), [['m1', 'passed', undefined], ['m2', 'failed', 'Not needed after all']]);
+});
+
+for (const [agent, outcome] of [
+  ['dwight', { ok: false, text: '', failure: { message: 'lost connection' } }],
+  ['dwight', { ok: true, text: 'blocked', keyword: 'BLOCKED' }],
+  ['dwight', { ok: true, text: 'forgot the keyword', keyword: null }],
+  ['angela', { ok: true, text: 'failed', keyword: 'TEST_FAILED' }],
+  ['angela', { ok: false, text: '', failure: { message: 'unable to verify' } }],
+]) test('a previous pass is stale after a new ' + agent + ' attempt with ' + (outcome.keyword || outcome.text || 'failure'), async t => {
+  const { host, events } = stubHost(t, async submit => {
+    const task = role => submit('delegate', { tasks: [{ agent: role, milestone: 'm1', message: 'work' }] });
+    await submit('plan_set', { milestones: [{ title: 'A', description: 'a', acceptanceCriteria: ['works'] }] });
+    await task('dwight');
+    await task('angela');
+    await task(agent);
+    const close = await submit('milestone_finish', { milestone: 'm1', status: 'passed' });
+    assert.ok(close.isError, 'old delivery accepted ' + close.content);
+    const status = JSON.parse((await submit('team_status', {})).content);
+    assert.deepEqual(status.milestones[0].gatesPassedOnLatest, []);
+    if (agent === 'dwight') {
+      assert.ok((await task('angela')).isError, 'an incomplete Developer attempt is not reviewable');
+      await task('dwight');
+    }
+    await task('angela');
+    assert.ok(!(await submit('milestone_finish', { milestone: 'm1', status: 'passed' })).isError);
+  });
+  const run = host.runAgent;
+  let attempts = 0;
+  host.runAgent = async (id, opts) => id === agent && ++attempts === 2 ? outcome : run(id, opts);
+  assert.equal((await runLead(host)).result.status, 'success');
+  assert.equal(events.filter(e => e.type === 'milestone_finished').length, 1);
+});
+
+test('simultaneous commands cannot run two copies of a Developer in the same milestone', async t => {
+  const { host } = stubHost(t, async submit => {
+    await submit('plan_set', { milestones: [{ title: 'A', description: 'a', acceptanceCriteria: [] }] });
+    const develop = () => submit('delegate', { tasks: [{ agent: 'dwight', milestone: 'm1', message: 'work' }] });
+    await develop(); // Start the milestone before racing its next two requests.
+    await Promise.all([develop(), develop()]);
+    await submit('milestone_finish', { milestone: 'm1', status: 'skipped', reason: 'example' });
+  });
+  const run = host.runAgent;
+  let active = 0, peak = 0;
+  host.runAgent = async (id, opts) => {
+    if (id !== 'dwight') return run(id, opts);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return run(id, opts);
+  };
+  await runLead(host);
+  assert.equal(peak, 1);
 });

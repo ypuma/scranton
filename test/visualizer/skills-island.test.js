@@ -55,7 +55,8 @@ test('the state line, a trial skill with its evidence, the empty arm, gaps; mode
   const body = $('skills-body').el;
   assert.equal(body.querySelector('img'), null, 'never parsed into an element');
   assert.equal(body.querySelector('a'), null, 'never a link');
-  assert.equal(body.querySelector('strong, b'), null, 'never markdown');
+  assert.ok([...body.querySelectorAll('strong, b')].every(node => node.parentElement.matches('.sheet-fold > summary') && !node.textContent.includes('bold')),
+    'only static disclosure titles are bold, never markdown');
   assert.equal(trial.querySelector('[data-part="body"]').textContent, `Name files you read.\n${HOSTILE}`);
   assert.ok(trial.textContent.includes(HOSTILE));
   assert.equal(globalThis.window.__pwned, undefined);
@@ -77,4 +78,52 @@ test('a recording project offers learning with the cost sentence and says there 
   assert.equal($('skills-gap-list').textContent, 'none');
   assert.equal($('skills-empty').textContent, 'No skills yet.');
   assert.match($('skills-history-note').textContent, /no history while the project only records/);
+});
+
+test('proposals come first, unapplied mode and stale state stay visible and history loads on demand', { skip: islandsSkip }, async t => {
+  const { act, mountSkills } = await loadIsland('skills/index.jsx');
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  let failRead = false, journalCalls = 0;
+  const candidate = { ...DOC.status.skills[1], id: 'preview', status: 'proposed' };
+  const doc = structuredClone(DOC);
+  doc.status.skills.push(candidate);
+  doc.status.counts.proposed++;
+  globalThis.fetch = async url => {
+    if (url.includes('/journal?')) {
+      journalCalls++;
+      return journalCalls === 1 ? Response.json({}, { status: 503 }) : Response.json({ journal: [{ revision: 3, action: "retire", reason: HOSTILE }] });
+    }
+    return failRead ? Response.json({}, { status: 503 }) : Response.json(doc);
+  };
+  const store = createSkillsStore({ confirm() {}, getProjects: () => PROJECTS });
+  await act(async () => { mountSkills(host('skills'), { store }); store.open('core'); await sleep(40); });
+  const drawer = $('skills-dialog').el;
+  const index = [...drawer.querySelectorAll('.sheet-index button')];
+  assert.deepEqual(index.map(b => b.textContent), ['Overview', 'Review 1', 'Learning', 'In use', 'Gaps', 'History']);
+  for (const button of index) assert.equal(drawer.querySelectorAll('#' + button.getAttribute('aria-controls')).length, 1);
+  assert.equal(drawer.querySelector('[data-skill]').dataset.skill, candidate.id);
+  assert.equal(drawer.querySelector('[data-act="approve"]').getAttribute('aria-label'), 'Approve Ask early');
+  await act(async () => { store.setMode('observe'); await store.load(); });
+  assert.match($('skills-draft').textContent, /auto.*observe.*unapplied/i);
+  assert.equal(journalCalls, 0);
+  await act(async () => { index.at(-1).click(); await sleep(40); });
+  assert.ok($('skills-history').el.open);
+  assert.equal(journalCalls, 1);
+  assert.ok($('skills-rollback').disabled);
+  await act(async () => { $('skills-history-retry').el.click(); await sleep(40); });
+  assert.equal(journalCalls, 2);
+  assert.ok(!$('skills-rollback').disabled);
+  assert.ok($('skills-journal').textContent.includes(HOSTILE));
+  assert.ok(!drawer.querySelector('img, a'));
+  failRead = true;
+  await act(async () => { await store.load(); });
+  assert.match($('skills-error').textContent, /Out of date/);
+  assert.ok(drawer.querySelector('[data-act="approve"]').matches(':disabled, [aria-disabled="true"]'));
+  assert.ok($('skills-rollback').disabled);
+  failRead = false;
+  await act(async () => { $('skills-retry').el.click(); await sleep(40); });
+  assert.ok(!drawer.querySelector('[data-act="approve"]').matches(':disabled, [aria-disabled="true"]'));
+  assert.ok($('skills-error').missing);
+  await act(async () => { store.close(); });
 });

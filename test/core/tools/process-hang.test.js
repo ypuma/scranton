@@ -39,6 +39,7 @@ process.exit(0);
   if (mode === 'abort') controller.abort();
   const bounded = new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('launch did not settle after termination')), 5000); });
   const value = await Promise.race([result, bounded]);
+  assert.equal(value.terminationUnknown, true);
   assert.match(value.reason, mode === 'timeout' ? /timed out after 2 seconds/ : /Command aborted/);
   assert.equal(child.stdout.destroyed, true);
   assert.equal(child.stderr.destroyed, true);
@@ -48,6 +49,7 @@ for (const mode of ['throws', 'never resolves']) test(`termination is bounded wh
   const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), killOwnsTree: true,
     kill() { if (mode === 'throws') throw new Error('cannot kill'); return new Promise(() => {}); } });
   const result = await launch('fixture', [], { spawn: () => child }, { timeout: 0.01 });
+  assert.equal(result.terminationUnknown, true);
   assert.match(result.reason, /timed out/);
   assert.equal(child.stdout.destroyed, true); assert.equal(child.stderr.destroyed, true);
 });

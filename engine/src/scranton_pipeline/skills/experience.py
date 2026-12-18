@@ -1,11 +1,13 @@
 """Deterministic experience records from run traces; no model and no clock."""
 import json
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from scranton_pipeline.observability import _append, _redact, _rows
-from scranton_pipeline.skills.store import locked
+from scranton_pipeline.observability import _append, _rows, iter_rows
+from scranton_pipeline.public_records import redact_record
+from scranton_pipeline.skills.store import locked, read
 from scranton_pipeline.tools.fs import write_bytes_atomic
 from scranton_pipeline.tools.secrets import Redactor
 
@@ -72,7 +74,7 @@ def _round(previous: dict[str, Any], call: dict[str, Any]) -> str | None:
     return None
 
 
-def _calls(events: list[dict[str, Any]], redactor: Redactor, steps: dict[str, tuple[int, int]] | None = None,
+def _calls(events: Iterable[dict[str, Any]], redactor: Redactor, steps: dict[str, tuple[int, int]] | None = None,
            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Calls with their signals, the failure feedback behind each next:<failure> signal and what each context round asked."""
     calls: list[dict[str, Any]] = []
@@ -172,9 +174,24 @@ def extract(run_dir: Path) -> dict[str, Any] | None:
     state = _json(run_dir / "status.json")
     if not metadata.get("run_id") or state.get("status") not in {"succeeded", "failed"}:
         return None
-    events = _rows(run_dir / "events.jsonl")
+    routes: Counter[str] = Counter()
+    nodes: dict[str, dict[str, Any]] = {}
+
+    def events() -> Iterator[dict[str, Any]]:
+        # Count routes and node durations in the same pass that derives the
+        # signals. Keep every event's original position for the feedback links.
+        for event in iter_rows(run_dir / "events.jsonl"):
+            data = event.get("data") or {}
+            if event.get("type") == "route":
+                routes[f"{data.get('from')}>{data.get('to')}:{data.get('reason')}"] += 1
+            elif event.get("type") == "node_finished" and event.get("node"):
+                node = nodes.setdefault(str(event["node"]), {"n": 0, "s": 0.0})
+                node["n"] += 1
+                node["s"] = round(node["s"] + float(data.get("duration_s") or 0), 3)
+            yield event
+
     redactor = Redactor()
-    calls, feedback, asked = _calls(events, redactor, _steps(run_dir))
+    calls, feedback, asked = _calls(events(), redactor, _steps(run_dir))
     failure = (state.get("failure") or {}).get("code") if state["status"] == "failed" else None
     if failure and calls:
         calls[-1]["signals"] = sorted({*calls[-1]["signals"], f"fail:{failure}"})
@@ -182,16 +199,6 @@ def extract(run_dir: Path) -> dict[str, Any] | None:
     usage = _rows(run_dir / "usage.jsonl")
     summary = recompute_summary(run_dir)
     pinned = _json(run_dir / "artifacts" / "skills.json")
-    routes: Counter[str] = Counter()
-    nodes: dict[str, dict[str, Any]] = {}
-    for event in events:
-        data = event.get("data") or {}
-        if event.get("type") == "route":
-            routes[f"{data.get('from')}>{data.get('to')}:{data.get('reason')}"] += 1
-        elif event.get("type") == "node_finished" and event.get("node"):
-            node = nodes.setdefault(str(event["node"]), {"n": 0, "s": 0.0})
-            node["n"] += 1
-            node["s"] = round(node["s"] + float(data.get("duration_s") or 0), 3)
     details = _share([_details(run_dir, calls, redactor), feedback, asked], KEEP_DETAILS)
     record = {"schema": 1, "run_id": metadata["run_id"], "ts": metadata.get("created_at", ""), "status": state["status"],
               "failure": failure, "engine": metadata.get("engine_version"), "prompt": PROMPT_VERSION,
@@ -204,18 +211,21 @@ def extract(run_dir: Path) -> dict[str, Any] | None:
               "llm_calls": len(usage), "tokens": sum(int(r.get("input_tokens", 0)) + int(r.get("output_tokens", 0)) for r in usage),
               "calls": calls[-KEEP_CALLS:], "details": details,
               "routes": dict(sorted(routes.items())), "nodes": dict(sorted(nodes.items()))}
-    return dict(_redact(record, redactor))
+    return dict(redact_record(record, redactor))
 
 
-def ingest(run_dir: Path, library_dir: Path) -> bool:
+def ingest(run_dir: Path, library_dir: Path, *, reserve: Callable[[int], bool] | None = None) -> bool:
     record = extract(Path(run_dir))
-    return record is not None and append(record, library_dir)
+    return record is not None and append(record, library_dir, reserve=reserve)
 
 
-def append(record: dict[str, Any], library_dir: Path) -> bool:
+def append(record: dict[str, Any], library_dir: Path, *, reserve: Callable[[int], bool] | None = None) -> bool:
     """Add one extracted record under the library lock: deduplicated by run id, numbered by seq, pruned to the newest."""
     record = dict(record)
     with locked(library_dir) as root:
+        # Extraction can outlive the setting used when this run started.
+        if read(root).settings.mode == "off":
+            return False
         path = root / "experience.jsonl"
         rows = _rows(path)
         # The same rows store.records returns, without reading the file twice.
@@ -223,6 +233,8 @@ def append(record: dict[str, Any], library_dir: Path) -> bool:
         if any(r.get("run_id") == record["run_id"] for r in existing):
             return False
         record["seq"] = max((int(r.get("seq", 0)) for r in rows), default=0) + 1
+        if reserve is not None and not reserve(record["seq"]):
+            return False
         if len(existing) + 1 > KEEP_RECORDS:
             kept = [*existing, record][-KEEP_RECORDS:]
             write_bytes_atomic(path, b"".join((json.dumps(r, ensure_ascii=True, separators=(",", ":")) + "\n").encode() for r in kept))

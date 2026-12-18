@@ -38,9 +38,9 @@ test('the packaged project check requires a fresh home, a real successful run, d
   await fs.mkdir(home);
   process.env.SCRANTON_FAKE_MODE = '1';
   process.env.SCRANTON_FAKE_SCENARIO = 'happy';
-  const env = { ...process.env, HOME: home };
+  const env = { ...process.env, HOME: home, XDG_DATA_HOME: path.join(root, 'data') };
   delete env.NODE_TEST_CONTEXT;
-  const start = () => startVisualizerServer({ port: 0, dataDir: path.join(root, 'data'), publicDir: root,
+  const start = () => startVisualizerServer({ port: 0, dataDir: env.XDG_DATA_HOME, publicDir: root,
     projectsRoot: path.join(home, 'Documents', 'Scranton', 'projects'),
     control: { auth: { listAccounts: () => [], close() {} }, modelWindows: { warm() {} } } });
   let server = await start();
@@ -52,7 +52,25 @@ test('the packaged project check requires a fresh home, a real successful run, d
     await assert.rejects(probeProject(server.url, process.execPath, env), /fresh profile/);
     assert.deepEqual(await probeProject(server.url, process.execPath, env, receipt), receipt);
     await assert.rejects(probeProject(server.url, process.execPath, env, { ...receipt, run: 'other' }), /Run history/);
-    await fs.appendFile(path.join(home, 'desktop-project', 'README.md'), 'Later edit');
+    const project = path.join(home, 'desktop-project');
+    assert.equal(receipt.delivery, 'sample');
+    assert.deepEqual(await fs.readdir(project), []);
+    const sample = path.join(env.XDG_DATA_HOME, 'projects', receipt.project, 'chats', receipt.chat, 'demo-' + receipt.run);
+    const readme = path.join(sample, 'README.md');
+    const before = await fs.readFile(readme);
+    await fs.appendFile(readme, 'Later edit');
     await assert.rejects(probeProject(server.url, process.execPath, env, receipt), /project files changed/);
+    await fs.writeFile(readme, before);
+    await fs.writeFile(path.join(project, 'todo.js'), 'Unexpected project edit');
+    await assert.rejects(probeProject(server.url, process.execPath, env, receipt), /registered project/);
+    // Pre-isolation desktops wrote directly into the project. Verify that layout on upgrade only.
+    await fs.cp(sample, project, { recursive: true, force: true });
+    const legacy = { ...receipt, delivery: 'project' };
+    await assert.rejects(probeProject(server.url, process.execPath, env, legacy), /Unexpected sample/);
+    await fs.rename(sample, path.join(root, 'sample-copy'));
+    await assert.rejects(probeProject(server.url, process.execPath, env, receipt), /registered project/);
+    assert.deepEqual(await probeProject(server.url, process.execPath, env, legacy), legacy);
+    await fs.appendFile(path.join(project, 'todo.js'), 'Later edit');
+    await assert.rejects(probeProject(server.url, process.execPath, env, legacy), /project files changed/);
   } finally { await server.close(); }
 });

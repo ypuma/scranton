@@ -1,4 +1,4 @@
-import { createState, reduce, roleOf, interruptedView } from './state.js';
+import { createState, receive, roleOf, interruptedView } from './state.js';
 import { startFeed } from './feed.js';
 import { createDashboard } from './dashboard.js';
 import { createPipeline } from './pipeline.js';
@@ -18,6 +18,7 @@ import { createSkillsStore } from './skills-store.js';
 import { createContextPanel } from './context-panel.js';
 import { createUndo } from './undo-panel.js';
 import { createApprovals } from './approval-panel.js';
+import { layoutStore } from './layout-store.js';
 import { CLIENT_HEADERS } from './control.js';
 import { createScope, parseHash, hashFor, pickScope, scopeGone, scopedUrl, findChat, findProject, chatEngine, streamSuffix, isTaskScope } from './scope.js';
 import { createPipelineFormStore } from './pipeline-form-store.js';
@@ -32,8 +33,9 @@ import { createChatHeadStore } from './chat-head-store.js';
 import { createViewbarStore } from './viewbar-store.js';
 import { createViewMode, createDock } from './view-mode.js';
 import { createChatView } from './chat-view.js';
-import { teamChatAdapter, CHAT_EVENT_TYPES } from './chat-adapter-team.js';
-import { pipelineChatAdapter } from './chat-adapter-pipeline.js';
+import { createTeamTranscript, teamChatEvent } from './chat-adapter-team.js';
+import { createTeamJournal } from './team-journal.js';
+import { currentQuestion, pipelineChatAdapter } from './chat-adapter-pipeline.js';
 import { teamRunView, pipelineRunView, boardSummary, liveTails, liveTargets } from './activity-model.js';
 import { createFolds } from './folds.js';
 import { createSidePanel } from './side-panel.js';
@@ -45,10 +47,11 @@ import { createVoiceSettingsStore } from './voice-settings-store.js';
 import { island } from './islands.js';
 import { createDictation } from './dictation.js';
 import { createRunRail } from './run-rail.js';
-import { createActivityStore } from './activity-store.js';
+import { createActivityStore, createVisibility } from './activity-store.js';
+import { createToolActivity } from './tool-activity.js';
 import { createLivePoll } from './live-poll.js';
 import { createAgentStreams, mergeLive } from './agent-stream.js';
-import { createThoughtLog, thoughtColumns } from './thoughts.js';
+import { createThoughtLog, thoughtColumns, pipelineThoughtColumns } from './thoughts.js';
 import { createThinkingView } from './thinking-view.js';
 import { createChatLive } from './chat-live.js';
 
@@ -57,8 +60,8 @@ const mode = params.has('demo') ? 'demo' : params.has('live') ? 'live' : 'auto';
 const speed = Number(params.get('speed')) || 1;
 const seek = Math.max(0, Number.parseInt(params.get('seek') ?? '0', 10) || 0);
 const REFRESH_NAV_ON = new Set(['run_started', 'run_finished', 'hitl_request', 'hitl_response']);
-// the Chat view's events of the run on screen; a longer run keeps its request and its newest events
-const CHAT_EVENTS_MAX = 5000;
+
+if (typeof globalThis.__TAURI__?.window?.getCurrentWindow === 'function') await layoutStore.connect();
 
 const $ = (id) => document.getElementById(id);
 // first: the desktop window has no other way to be moved or closed, whatever fails further down
@@ -66,7 +69,7 @@ const $ = (id) => document.getElementById(id);
 const topbar = createTopbarStore();
 // the chat header is an island too: thread.js, view-mode.js and the run rail fill its parts (chat-head-store.js)
 const head = createChatHeadStore();
-// the view bar on the right edge too (viewbar-store.js)
+// the workspace toolbar's view buttons (viewbar-store.js)
 const viewbar = createViewbarStore();
 createWindowControls({ topbar });
 // a pipeline chat has a run once its run list has one; the team's reducer state knows nothing of it
@@ -76,6 +79,9 @@ island('dashboard').then((mount) => mount({ runline: $('runline-island'), alert:
 const pipeline = createPipeline();
 // the event log (log.js is its store) is part of the activity panel island, mounted with the Messages tab below
 const log = createLog();
+const visible = createVisibility();
+const chatVisible = createVisibility();
+const toolActivity = createToolActivity();
 
 // null until /api/projects answered: a server without projects keeps the unscoped routes of a single hive
 const scope = createScope(null);
@@ -103,9 +109,10 @@ let bound = false;
 let engine = 'team';
 // what the Chat view is drawn from: the live run's events the adapter reads, and whether the newest of them
 // was history (a chat that was just opened replays its run) or happened now
-let liveEvents = [];
+const journal = createTeamJournal();
 let catchingUp = true;
 let entries = [];
+const teamTranscript = createTeamTranscript();
 let entriesKey = '';
 // the same for a pipeline chat: what its view last loaded was the run as the page found it
 let pipelineHistory = true;
@@ -114,7 +121,7 @@ let feedMode = 'connecting';
 
 function forgetLive() {
   live = createState();
-  liveEvents = [];
+  journal.reset();
   catchingUp = true;
 }
 
@@ -147,6 +154,7 @@ const chat = createChatPanel({
 const viewMode = createViewMode({
   head,
   onChange: (next) => {
+    chatVisible.set(next === 'chat');
     if (next === 'chat') {
       thread?.live();
       if (engine === 'pipeline') pipelineView.live();
@@ -162,13 +170,20 @@ function chatEntries() {
   const c = pipelineView.chat();
   const outbox = chat.steering.pending();
   const task = taskOn();
-  const key = [engine, mixed, task, c.version, live.runId, live.lastSeq, liveEvents.length, thread?.version() ?? 0,
-    outbox.map((o) => `${o.id}:${o.delivery}:${o.stale}`).join(',')].join('|');
+  const runControl = control?.snapshot();
+  const gone = Boolean(runControl?.gone);
+  const pending = engine === 'team' && runControl?.gates.on ? runControl.control?.pendingHuman : null;
+  const key = [engine, mixed, task, c.version, live.runId, journal.version(), gone, thread?.version() ?? 0,
+    pending?.runId, pending?.requestSeq, JSON.stringify(outbox)].join('|');
   if (key !== entriesKey) {
     entriesKey = key;
     const pipe = engine === 'pipeline' || mixed ? pipelineChatAdapter(c) : [];
-    const team = engine === 'team' || mixed ? teamChatAdapter({ events: [...(thread?.details() ?? []), ...liveEvents], state: live,
+    const team = engine === 'team' || mixed ? teamTranscript({ events: journal.events(), archives: thread?.archives(), state: gone ? { ...live, status: 'exited' } : live,
       runs: thread?.runs() ?? [], outbox, replyFrom: task ? 'pam' : 'michael' }) : [];
+    if (pending && pending.runId === live.runId) {
+      const row = team.find(x => x.kind === 'question' && x.id === 'ask-' + pending.runId + '-' + pending.requestSeq);
+      if (row?.tone === 'warn') row.docked = true;
+    }
     entries = [...team, ...pipe];
     if (mixed) {
       const starts = new Map([...entries].reverse().map(e => [e.runId, e.ts ?? '']));
@@ -190,7 +205,7 @@ const chatView = createChatView({
   },
   // a pipeline gate is decided in Details, where the plan, the diff and the evidence are; a team question in the
   // answer panel docked under the transcript
-  ask: () => (engine !== 'pipeline' ? null : {
+  ask: (entry) => (engine !== 'pipeline' || !currentQuestion(entry, pipelineView.chat().run) ? null : {
     label: 'Review and decide',
     open() {
       viewMode.set('dashboard', { remember: false });
@@ -214,16 +229,25 @@ const dock = createDock([
 const activity = createTabs({
   onSelect: (name) => (name === 'events' ? log.reveal() : name === 'chat' ? chat.reveal() : null),
 });
-island('activity-panel').then((mount) => mount($('activity-island'), { stores: { tabs: activity, log, chat, dashboard } }));
+island('activity-panel').then((mount) => mount($('activity-island'), { stores: { tabs: activity, log, chat, dashboard, visible } }));
 // a lane's Message button opens the Messages tab with the composer
 const lanes = createLanes();
 lanes.setMessageable((id) => chat.canMessage(id));
 // What the header, cards and lanes show: the reducer state, or the interrupted view of it once the run's
 // process is gone without a run_finished. The event log always shows the events as they are.
+let interrupted;
 function view() {
   if (replay) return replay.state;
   const snap = control?.snapshot();
-  return snap?.gone ? interruptedView(live, { at: snap.control.lastExit?.finishedAt, exitCode: snap.control.lastExit?.exitCode }) : live;
+  if (!snap?.gone) {
+    interrupted = null;
+    return live;
+  }
+  const { finishedAt: at, exitCode } = snap.control.lastExit ?? {};
+  if (interrupted?.live !== live || interrupted.at !== at || interrupted.exitCode !== exitCode) {
+    interrupted = { live, at, exitCode, state: interruptedView(live, { at, exitCode }) };
+  }
+  return interrupted.state;
 }
 
 // Live activity (.enma/live-activity-contract.md): what the agents do now, the board and the usage, as one run view
@@ -253,21 +277,21 @@ const thinking = createThinkingView({ onToggle: () => renderActivity(), viewbar 
 island('thinking').then((mount) => mount($('think-island'), { think: thinking }));
 const chatLive = createChatLive({ openThinking: () => thinking.open() });
 // the transcript of the Chat view, with the agents working now at its end, is an island
-island('chat-view').then((mount) => mount($('chat-view-island'), { store: chatView, live: chatLive }));
+chatVisible.set(viewMode.get() === 'chat');
+island('chat-view').then((mount) => mount($('chat-view-island'), { store: chatView, live: chatLive, visible: chatVisible }));
 function renderThinking(rv) {
   chatLive.render(rv);
   thoughtLog.want(engine === 'team' ? rv.runId : null, { live: rv.live, open: thinking.isOpen() });
   if (!thinking.isOpen()) return;
   const log = thoughtLog.get();
-  // a pipeline run saves no thinking: its columns show the thought in progress the run view already carries
   const saved = engine === 'team' && !log.off;
-  const tools = engine === 'team' ? [...(thread?.details() ?? []), ...liveEvents].filter((e) => e.type === 'agent_tool' && e.runId === rv.runId) : [];
-  const columns = thoughtColumns({
-    agents: rv.agents, thoughts: log.runId === rv.runId ? log.thoughts : [], tools, saved, state: engine === 'team' ? view() : null,
-    tails: engine === 'team' && !replay ? liveTails(liveNow(), rv.runId) : null,
-  });
-  // without /live tails of its own, a pipeline agent's open block is the text of its run view entry
-  if (engine !== 'team') for (const c of columns) c.open = rv.agents.find((a) => a.id === c.id)?.text ?? null;
+  const columns = engine === 'pipeline'
+    ? pipelineThoughtColumns(rv.agents, pipelineView.chat().run?.events ?? [])
+    : thoughtColumns({
+        agents: rv.agents, thoughts: log.runId === rv.runId ? log.thoughts : [], saved, state: view(),
+        tools: replay?.toolEvents ?? journal.events(),
+        tails: replay ? null : liveTails(liveNow(), rv.runId),
+      });
   thinking.render({ runId: rv.runId, columns, off: !saved, live: rv.live });
 }
 // Settings and the top bar (with its update line) are Astryx islands; the stores stay here.
@@ -290,26 +314,40 @@ createViewBar({ topbar, head, viewbar });
 island('viewbar').then((mount) => mount($('viewbar-island'), { store: viewbar }));
 // the boards (dashboard, pipeline view, the sheet) and the usage tables are islands drawn from this store
 const boardsView = createActivityStore();
-const side = createSidePanel({ onChange: () => renderActivity(), onPlan: (has) => boardsView.setPlan(has), viewbar });
+const side = createSidePanel({
+  onChange: () => renderActivity(), onPlan: (has) => boardsView.setPlan(has), viewbar,
+  onRetry() {
+    if (engine === 'pipeline') pipelineView.retryChanges();
+    else { teamDiff = null; renderActivity(); }
+  },
+});
 island('side').then((mount) => mount($('side-island'), { side }));
 island('activity').then((mount) => mount({
   sheet: $('board-sheet-island'),
 }, { store: boardsView }));
 // the Dashboard's work column: the Agents row, the lanes, the board and cost and usage, each a section that folds
 const folds = createFolds();
+folds.subscribe(() => {
+  if (visible.snapshot() && folds.snapshot().agents) pipeline.render(view());
+});
 island('dash').then((mount) => mount($('dash-main-island'), {
-  stores: { folds, flow: pipeline, lanes, boards: boardsView, dashboard },
+  stores: { folds, flow: pipeline, lanes, boards: boardsView, dashboard, visible, tools: toolActivity },
   actions: {
     // a lane's Message button opens the Messages tab with the composer
     message: (id) => {
       activity.select('chat');
       chat.compose(id);
     },
+    inspect(id) {
+      activity.select('events');
+      log.inspect(id);
+    },
     openPlan: () => side.set('plan', { focus: true }),
   },
 }));
 // tool calls of the live run that wait for a human: one card each under the answer panel
 const approvals = createApprovals({
+  onPending: pending => control.onToolApproval(pending),
   url: () => (engine === 'team' ? urlFor('approvals') : null),
   wanted: () => !readOnlyView() && Boolean(control?.snapshot().gates.alive),
   getState: () => live,
@@ -332,6 +370,7 @@ const undo = createUndo({
   },
 });
 const rail = createRunRail({
+  initiallyCollapsed: true,
   head,
   undo,
   viewMode: () => viewMode.get(),
@@ -355,11 +394,14 @@ function renderActivity(v = view()) {
   const rv = runView();
   const summary = rv.board.total ? boardSummary(rv.board) : '';
   // a pipeline chat's live board and usage are part of its view (an island), drawn from boardsView
-  if (engine !== 'pipeline') lanes.render(v, rv);
+  if (visible.snapshot()) {
+    lanes.render(v, rv);
+    toolActivity.set(replay?.toolEvents ?? journal.events(), v, { clipped: !replay && journal.clipped(), ended: Boolean(replay) || v.status === 'exited' });
+  }
   boardsView.set(rv, summary, engine, taskOn());
   rail.render(rv);
   renderThinking(rv);
-  side.render(rv, engine === 'pipeline' ? pipelineView.changes() : teamChanges(rv, summary), engine === 'pipeline' ? '' : undo.note(rv.runId));
+  side.render(rv, engine === 'pipeline' ? pipelineView.changes() : teamChanges(rv, summary), engine === 'pipeline' ? '' : undo.note(rv.runId), { replay: Boolean(replay), engine });
   streams.sync({ runId: rv.runId, targets: engine === 'team' && !replay ? liveTargets(view()) : [], on: liveWanted() });
   livePoll.sync();
   approvals.sync();
@@ -375,7 +417,7 @@ function teamChanges(rv, progress) {
   if (!url) return null;
   const key = JSON.stringify([url, progress, rv.live]);
   if (teamDiff?.key === key) return teamDiff;
-  const mine = { key, runId: rv.runId, loading: true, content: teamDiff?.runId === rv.runId ? teamDiff.content : '', truncated: false, error: '' };
+  const mine = { key, runId: rv.runId, loading: true, content: '', truncated: false, error: '' };
   teamDiff = mine;
   fetch(url, { headers: CLIENT_HEADERS, cache: 'no-store' })
     .then(async (res) => (res.ok ? res.json() : res.status === 404 ? null : Promise.reject(new Error(`HTTP ${res.status}`))))
@@ -387,6 +429,7 @@ function teamChanges(rv, progress) {
 }
 
 const pipelineView = createPipelineView({
+  onReview: (gate, current) => control.onReview(gate, () => engine === 'pipeline' && !replay && current()),
   confirm: (opts) => control.confirm(opts),
   openRun: (target, onStarted, { task, problem } = {}) => control.openRun({ engine: 'pipeline', target, onStarted, task, problem }),
   onChange: () => nav?.refresh(),
@@ -397,7 +440,7 @@ const pipelineView = createPipelineView({
   },
 });
 // a pipeline chat's main area is an island; its live board and usage come from boardsView
-island('pipeline').then((mount) => mount($('pipeline-island'), { view: pipelineView, boards: boardsView, onStart: () => { if (pipelineView.canStart()) openProjectRun(); } }));
+island('pipeline').then((mount) => mount($('pipeline-island'), { view: pipelineView, boards: boardsView, openChanges: () => side.set('changes', { focus: true }), onStart: () => { if (pipelineView.canStart()) openProjectRun(); } }));
 
 // a new planner pick changes the recipient of a Pipeline chat's context
 const pipelineForm = createPipelineFormStore({ onPlanner: () => context.plannerChanged() });
@@ -458,7 +501,11 @@ control = createControlPanel({
     const v = view();
     const settle = dock.hold();
     dashboard.render(v);
-    pipeline.render(v);
+    visible.set(engine !== 'pipeline' && viewMode.get() === 'dashboard' && Boolean(v.runId));
+    if (visible.snapshot()) {
+      if (folds.snapshot().agents) pipeline.render(v);
+      log.render(v);
+    }
     renderActivity(v);
     chat.render();
     accounts?.render();
@@ -514,7 +561,6 @@ island('context').then((mount) => mount($('context-island'), { store: context.st
 
 function render() {
   frame = 0;
-  log.render(current());
   control.render();
 }
 
@@ -523,21 +569,18 @@ function schedule() {
   if (!frame) frame = requestAnimationFrame(render);
 }
 
-function onEvent(event, { instant }) {
+function onEvent(raw, { instant }) {
   const prev = live;
-  live = reduce(live, event);
-  if (live === prev) return;
-  if (live.runId !== prev.runId) liveEvents = [];
-  if (CHAT_EVENT_TYPES.has(event.type)) {
-    liveEvents.push(event);
-    if (liveEvents.length > CHAT_EVENTS_MAX) liveEvents.splice(1, liveEvents.length - CHAT_EVENTS_MAX);
-  }
+  const { event, state } = receive(live, raw);
+  if (state === prev) return;
+  live = state;
+  journal.append(event, prev, live);
   catchingUp = Boolean(instant);
   if (!replay) {
     if (live.runId !== prev.runId) pipeline.clear();
     // instance mailboxes animate between their role cards
-    if (event.type === 'hive_write' && !instant) pipeline.animateMessage(roleOf(event.from, live), roleOf(event.to, live), event.kind);
-    if (event.type === 'chat_message' && !instant) pipeline.animateMessage(roleOf(event.from, live), roleOf(event.to, live), 'message');
+    if (visible.snapshot() && folds.snapshot().agents && event.type === 'hive_write' && !instant) pipeline.animateMessage(roleOf(event.from, live), roleOf(event.to, live), event.kind);
+    if (visible.snapshot() && folds.snapshot().agents && event.type === 'chat_message' && !instant) pipeline.animateMessage(roleOf(event.from, live), roleOf(event.to, live), 'message');
   }
   control.onEvent(event, { instant });
   if (projectsMode && REFRESH_NAV_ON.has(event.type)) nav.refresh();
@@ -559,6 +602,8 @@ function bind(next) {
   feed = null;
   forgetLive();
   replay = null;
+  teamDiff = null;
+  side.project(next?.project);
   // before the control panel reads its url again
   applyEngine();
   pipeline.clear();
@@ -636,7 +681,7 @@ function onReplay(next) {
 }
 
 nav = createNav({
-  topbar,
+  topbar, viewbar,
   taskHost,
   getScope: () => scope.get(),
   navigate,
@@ -685,7 +730,7 @@ thread = createThread({
   view: () => viewMode.get(),
   hasRun: () => Boolean(current().runId),
   onRuns: schedule,
-  keepEvent: (event) => CHAT_EVENT_TYPES.has(event.type),
+  keepEvent: teamChatEvent,
   projectRun: {
     options: openProjectRun,
     hint: pipelineForm.routeHint,
@@ -694,6 +739,7 @@ thread = createThread({
       const target = projectRunTarget();
       const selected = await pipelineForm.route(prompt);
       if (mine !== scope.gen()) return { error: 'Another chat is open.' };
+      if (selected?.error) return selected;
       if (selected === 'team') return control.startFollowUp(prompt);
       const next = engine === 'pipeline' ? pipelineView.nextRun() : null;
       const result = await control.startPipelineFollowUp(prompt, target);

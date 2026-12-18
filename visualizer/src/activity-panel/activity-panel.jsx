@@ -2,7 +2,7 @@
 // between them), the event log, and the Messages transcript with the inboxes and the composer; the composer's news
 // line sits outside both panels, so news on another tab shows until it is seen. Inactive panels are hidden, not
 // removed, so they keep their place.
-import { useEffect } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { useStore } from '../use-store.js';
 import { EventLog } from '../log/event-log.jsx';
 import { Inboxes } from '../dashboard/dashboard.jsx';
@@ -14,11 +14,23 @@ const TABS = [
   { name: 'chat', label: 'Messages', panel: 'chat-panel' },
 ];
 
-// stores: { tabs, log, chat, dashboard }
+const Grid = memo(EventLog);
+const Transcript = memo(MessagesList);
+const InboxList = memo(Inboxes);
+
 export function ActivityPanel({ stores }) {
-  const t = useStore(stores.tabs);
-  const counts = { events: useStore(stores.log).counts.all, chat: useStore(stores.chat).count };
-  const aside = useStore(stores.chat).aside;
+  const active = useStore(stores.visible) ?? true;
+  const [shown, setShown] = useState(active);
+  if (!shown && !active) return null;
+  if (!shown) setShown(true);
+  return <Panel stores={stores} active={active} />;
+}
+
+function Panel({ stores, active }) {
+  const t = useStore(stores.tabs, active);
+  const { count, aside } = useStore(stores.chat, active);
+  const counts = { events: useStore(stores.log, active).counts.all, chat: count };
+  const messaging = active && t.current === 'chat';
   useEffect(() => {
     if (t.focus.to) document.getElementById(t.focus.to)?.focus();
   }, [t.focus.seq]);
@@ -34,12 +46,12 @@ export function ActivityPanel({ stores }) {
         ))}
       </div>
       <div className="tabpanel log-panel" role="tabpanel" id="log-panel" aria-labelledby="tab-events" hidden={t.current !== 'events'}>
-        <EventLog store={stores.log} />
+        <Grid store={stores.log} active={active && t.current === 'events'} />
       </div>
       <div className="tabpanel chat-panel" role="tabpanel" id="chat-panel" aria-labelledby="tab-chat" hidden={t.current !== 'chat'}>
         <p className="panel-note" id="chat-aside">{aside}</p>
-        <MessagesList store={stores.chat} />
-        <Inboxes store={stores.dashboard} />
+        <Transcript store={stores.chat} active={messaging} />
+        <InboxList store={stores.dashboard} active={messaging} />
         <SteerComposer store={stores.chat.composer} label="Send a message to an agent instance" placeholder="Message the selected instance" ownStatus={false}
           style={{ padding: 'var(--spacing-3)' }} />
       </div>

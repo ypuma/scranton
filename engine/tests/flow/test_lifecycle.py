@@ -234,3 +234,55 @@ def test_cancel_running_check(case):
         if process.poll() is None:
             process.kill()
             process.communicate()
+
+
+@pytest.mark.parametrize("operation", ["status_run", "cancel"])
+@pytest.mark.parametrize("published", ["awaiting_approval", "succeeded", "cancelled"])
+def test_owner_publishes_between_status_read_and_lock(case, monkeypatch, operation, published):
+    from scranton_pipeline import runner
+
+    begin(case)
+    directory = case["root"] / "test0001"
+    gate = runner.read_status(directory)
+    pending = gate.pending if published == "awaiting_approval" else None
+    newer = gate.model_copy(update={"status": published, "pending": pending})
+    runner.write_status(directory, newer)
+    stale = gate.model_copy(update={"status": "running", "pending": None})
+    read = runner.read_status
+    reads = 0
+
+    def snapshot(path):
+        nonlocal reads
+        reads += 1
+        return stale if reads == 1 else read(path)
+
+    monkeypatch.setattr(runner, "read_status", snapshot)
+    result = getattr(runner, operation)(directory)
+    if operation == "cancel" and pending:
+        assert result.status == "cancelled"
+    else:
+        assert result == newer
+        assert not (directory / "cancel.requested").exists()
+    assert read(directory) == result
+
+
+def test_cancel_rechecks_gate_after_busy_owner_exits(case, monkeypatch):
+    from scranton_pipeline import runner
+
+    begin(case)
+    directory = case["root"] / "test0001"
+    resume = runner.resume
+    attempts = 0
+
+    def handoff(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise runner.invalid("run_active", "Another owner still exiting")
+        return resume(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "resume", handoff)
+    status = runner.cancel(directory)
+    assert status.status == "cancelled"
+    assert attempts == 2
+    assert status.usage["calls"] == 1

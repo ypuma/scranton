@@ -75,3 +75,27 @@ test('shared database approval listings and verdicts refuse the other hive and l
     assert.equal((await own.done).ok, true);
   }
 });
+
+for (const scoped of [false, true]) test(`reused approval IDs reject old answers and ambiguous requests (${scoped ? 'chat' : 'single'})`, async t => {
+  const f = await fixture(t, scoped), route = f.prefix + '/approvals';
+  const ask = file => ({ toolCalls: [{ id: 'reused', name: 'write', arguments: { path: file, content: file } }] });
+  const runner = f.start([ask('first.txt'), ask('second.txt'), { text: '[TASK_COMPLETE]' }],
+    { approvals: { tools: ['write'], timeoutSeconds: 30 } });
+  const waiting = step => until(async () => (await (await f.request(route)).json()).approvals[0], row => row?.step === step);
+  const post = async body => (await f.request(route, body)).status;
+  const first = await waiting('tool:0:0');
+  const body = { workflowId: first.workflowId, callId: first.callId, approved: true };
+  for (const step of [false, null, '', 'any', 'tool:0']) assert.equal(await post({ ...body, step }), 400);
+  assert.equal(await post({ ...body, step: 'tool:0:1' }), 404);
+  assert.equal(await post({ ...body, approved: false }), 202);
+  const second = await waiting('tool:1:0');
+  assert.equal(second.args.path, 'second.txt');
+  assert.equal(second.repeated, true);
+  assert.equal(await post({ ...body, step: first.step }), 404);
+  assert.equal(await post(body), 400);
+  assert.equal((await waiting(second.step)).callId, first.callId);
+  assert.equal(await post({ ...body, step: second.step }), 202);
+  assert.equal((await runner.done).ok, true);
+  assert.equal(fs.existsSync(path.join(f.dir, 'workspace/first.txt')), false);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'workspace/second.txt'), 'utf8'), 'second.txt');
+});

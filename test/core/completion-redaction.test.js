@@ -36,18 +36,27 @@ for (const mode of ['factory', 'stream', 'close']) test(`Pipeline ${mode} errors
       } };
     };
     const code = await runPipelineCompletion(['--provider', 'offline', '--model', 'test', request, response], { env, clientFactory });
-    assert.equal(code, mode !== 'close' && transient ? 75 : 1);
+    assert.equal(code, mode === 'close' ? 0 : transient ? 75 : 1);
+    if (mode === 'close') assert.equal(JSON.parse(await fs.readFile(response, 'utf8')).text, 'normal');
     if (mode === 'stream') assert.equal(stderr, '');
     else masked(stderr);
   }
 });
 
-for (const mode of ['factory', 'stream', 'close']) test(`Dreaming ${mode} rejection text is masked`, async () => {
+for (const mode of ['factory', 'stream', 'close']) test(`Dreaming ${mode} rejection text is masked`, async t => {
   const clientFactory = async () => {
     if (mode === 'factory') throw new Error(diagnostic);
     return { model: {}, close() { if (mode === 'close') throw new Error(diagnostic); }, llm: mode === 'close' ? createScriptedProvider([{ text: 'normal' }]) : {
       stream() { return { async *[Symbol.asyncIterator]() { throw new Error(diagnostic); } }; }
     } };
   };
+  if (mode === 'close') {
+    let stderr = '';
+    t.mock.method(process.stderr, 'write', text => { stderr += text; return true; });
+    const result = await runDreamingCompletion({ model: 'offline/test', system: 'system', user: 'user' }, { env, clientFactory });
+    assert.equal(result.text, 'normal');
+    masked(stderr);
+    return;
+  }
   await assert.rejects(runDreamingCompletion({ model: 'offline/test', system: 'system', user: 'user' }, { env, clientFactory }), error => { masked(error.message); return true; });
 });

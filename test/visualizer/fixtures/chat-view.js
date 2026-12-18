@@ -11,7 +11,7 @@ export const ROW_PX = 20;
 export const VIEW_PX = 100;
 
 // options: what createChatView takes; live: a chat-live.js store (a quiet one by default)
-export async function chatViewMount(options, { live = createChatLive() } = {}) {
+export async function chatViewMount(options, { live = createChatLive(), visible } = {}) {
   const lib = await loadIsland('chat-view/index.jsx');
   const watching = [];
   globalThis.ResizeObserver = class {
@@ -22,7 +22,7 @@ export async function chatViewMount(options, { live = createChatLive() } = {}) {
   };
   const store = createChatView(options);
   const el = host('chat-view-island');
-  lib.act(() => { lib.mountChatView(el, { store, live }); });
+  lib.act(() => { lib.mountChatView(el, { store, live, visible }); });
   setActor(lib.act);
   const scroller = el.querySelector('#chat-view-scroll');
   let top = 0;

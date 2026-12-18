@@ -40,7 +40,7 @@ test('tabs, counts, hidden panels, the transcript, the inboxes, the composer and
     getState: state, url: (suffix) => `/api/projects/core/chats/a/${suffix}`, shown: () => tabs.current() === 'chat',
     getControl: () => ({ control, mode: 'live', gates: { on: true, alive: true }, gone: false }),
   });
-  t.after(() => chat.reset());
+  t.after(() => act(() => { chat.reset(); }));
   tabs = createTabs({ onSelect: (name) => selected.push(name) });
   const run = (fn) => act(async () => { await fn(); await sleep(20); });
   await act(async () => { mountActivityPanel(host('activity-island'), { stores: { tabs, log, chat, dashboard } }); });

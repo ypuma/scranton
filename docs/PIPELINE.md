@@ -1,6 +1,6 @@
 # Pipeline-Chats in der Desktop-App
 
-Stand: implementierter Quellcode vom 10. November 2026. Dieses Dokument beschreibt die Registry-/Weboberfläche, die auch die Tauri-App verwendet. [CLI/Installation](../engine/README.md) · [Architektur und Sicherheitsdetails](../engine/docs/ARCHITECTURE.md).
+Diese Beschreibung der Registry- und Weboberfläche für die Tauri-App enthält die Änderungen vom 17. Dezember 2026. [CLI/Installation](../engine/README.md) · [Architektur und Sicherheitsdetails](../engine/docs/ARCHITECTURE.md).
 
 ## Pipeline oder Team?
 
@@ -38,7 +38,9 @@ Bei einem neuen Chat legt Start zuerst den Chat und dann den Lauf an. Ein HTTP-2
 
 **Links und Junctions:** Die native Windows-Sandbox verweigert Links und Junctions im Arbeitsordner, auch wenn das Setup sie erzeugt (z. B. mit pnpm oder npm Workspaces). Der nächste native Befehl scheitert dann mit `sandbox_failed`. Für solche Projekte explizit **Docker** wählen.
 
-**Welche Sandbox?** Die **Scranton-Sandbox** läuft für Pipeline in dieser Version nur unter Windows. `low` beschränkt Schreibzugriffe mit niedriger Integritätsstufe (der eigene Arbeitsordner und ein privater Tempordner sind beschreibbar, eventuell auch bereits vorhandene Low-Bereiche). Normale Dateien mittlerer Integrität bleiben lesbar; auch Checks können das Netz nutzen. `strict` verwendet einen AppContainer ohne Capabilities: Programme können nur lesen, was Windows für AppContainer freigibt, und weder Checks noch Setup haben Netz. Für Setup mit Netz bei gleichzeitig netzlosen Checks ausdrücklich **Docker** wählen. Die native Sandbox hat keinen Mount unter `/workspace/.pipeline`; Setupausgaben bleiben im Arbeitsordner. **Host** ist keine OS-Isolation; private Snapshots ersetzen sie nicht.
+**Welche Sandbox?** Auf macOS nutzt die **Scranton-Sandbox** Seatbelt, auf Linux bubblewrap. Checks bleiben offline. Nur unter `low` dürfen mit **needs network** markierte Setup-Befehle ins Netz. Mit **Block network (strict)** bleibt auch das Setup offline. Unter macOS prüft die Engine die Schreib- und Lesegrenzen und die Netzwerkregeln bei jedem ausführenden Start. Die [Isolationsgrenzen](ISOLATION.md#pipeline-check-and-setup-isolation) erklären, welche Werkzeuge im temporären Home verfügbar sind.
+
+Unter Windows beschränkt `low` Schreibzugriffe mit niedriger Integritätsstufe (der eigene Arbeitsordner und ein privater Tempordner sind beschreibbar, eventuell auch bereits vorhandene Low-Bereiche). Normale Dateien mittlerer Integrität bleiben lesbar; auch Checks können das Netz nutzen. `strict` verwendet einen AppContainer ohne Capabilities: Programme können nur lesen, was Windows für AppContainer freigibt, und weder Checks noch Setup haben Netz. Für Setup mit Netz bei gleichzeitig netzlosen Checks ausdrücklich **Docker** wählen. Die native Sandbox hat keinen Mount unter `/workspace/.pipeline`; Setupausgaben bleiben im Arbeitsordner. **Host** ist keine OS-Isolation; private Snapshots ersetzen sie nicht.
 
 ## Plan, Checks und Lieferung
 
@@ -46,18 +48,22 @@ Die Ansicht zeigt Laufstatus, Phase, Schritte/Versuche und Usage, darunter nur b
 
 **Plan-Gate:** Plan mit Kriterien, Dateien, Annahmen, Risiken und maschinellen Flags lesen. **Approve plan** setzt fort; **Reject plan** beendet als `rejected`. Optionaler Kommentar wird mit der Entscheidung gespeichert. Bei `auto_low_risk` darf Python nur ohne Risikoflag automatisch freigeben. Flags: Manifeständerung, Löschung, >10 Dateien, CI-/Buildkonfiguration, rote Pflichtbaseline. Keine Flags bedeutet nicht „sicher“. Ein revidierter Plan trägt immer `replan`, auch unter `auto_low_risk`: **Revised plan (revision N) waits for your approval** nennt unter **Why:** den Grund. Neuplanung verwirft gescheiterte Versuche bis zum letzten grünen Stand, plant nur Restarbeit und verlangt einen neuen Digest. Auch nach bestandenen Lanes muss die Integration grün geprüft sein, bevor sie als grüner Wiederaufnahmestand zählt.
 
-**Checks:** Status, Kategorie, Pflicht/optional und Dauer. Der Reviewer erhält checkentschiedene Kriterien als Python-Fakten. Ein `approve`, das eigenen `not_met`-Assessments oder eigenen `blocking`-Findings widerspricht, ist ungültiger Output und geht in die begrenzte Outputreparatur. Nur ein ansonsten konsistentes `approve` trotz eines durch Python als nicht erfüllt entschiedenen Checkkriteriums wird zu `request_changes` mit Python-Finding (Kriterium, fehlgeschlagener Check, Outputtail), begrenzt durch `max_review_rounds`; das ist kein ungültiger Modelloutput. Bei nicht bestandenen Checks mit Ausgabe öffnet **Output** den redigierten Tail auf Wunsch; der aufgeklappte Zustand bleibt bei Aktualisierungen erhalten. `RunStatus.checks[*].output_tail` enthält dafür höchstens die letzten 4096 Zeichen nach Redaktion, bei bestandenen Checks `""`. Ausführlichere Ergebnisse stehen im lesbaren Markdown-/JSON-Abschlussbericht und begrenzte Logs lokal unter `artifacts/logs`; „Engine output“ zeigt stderr, nicht automatisch jeden Checklog. Fehlende optionale Checks verhindern einen Erfolg nicht. Eine rote Pflichtbaseline ist Planungsevidenz. War ein Pflichtcheck schon an der Baseline `failed`, vergleicht Verify die einzeln gemeldeten fehlschlagenden Tests (node:test, TAP, pytest, cargo, go, jest) beider vollständigen Logs: Schlagen nur Tests fehl, die schon vorher fehlschlugen, blockiert der Check den Schritt nicht (`baseline_unchanged:true`, Status bleibt `failed`, Bericht „only failures already at baseline“) und die folgenden Checks laufen trotzdem. Neu fehlschlagende Tests stehen zuerst im Feedback an den Implementer, mit ihrem Detail. Ohne erkennbare Testnamen, bei gekapptem Log, anderem Status oder wenn ein `verified_by:"checks"`-Kriterium den Check nennt, gilt weiter: nur `passed` besteht. Eine ungültige Modellantwort behält das Feedback, auf das sie antwortete, unter `prior`.
+**Checks:** Status, Kategorie, Pflicht/optional und Dauer. Der Reviewer erhält checkentschiedene Kriterien als Python-Fakten. Ein `approve`, das eigenen `not_met`-Assessments oder eigenen `blocking`-Findings widerspricht, ist ungültiger Output und geht in die begrenzte Outputreparatur. Nur ein ansonsten konsistentes `approve` trotz eines durch Python als nicht erfüllt entschiedenen Checkkriteriums wird zu `request_changes` mit Python-Finding (Kriterium, fehlgeschlagener Check, Outputtail), begrenzt durch `max_review_rounds`; das ist kein ungültiger Modelloutput. Bei nicht bestandenen Checks mit Ausgabe öffnet **Output** den redigierten Tail auf Wunsch; der aufgeklappte Zustand bleibt bei Aktualisierungen erhalten. `RunStatus.checks[*].output_tail` enthält dafür höchstens die letzten 4096 Zeichen nach Redaktion, bei bestandenen Checks `""`. Ausführlichere Ergebnisse stehen im lesbaren Markdown-/JSON-Abschlussbericht und begrenzte Logs lokal unter `artifacts/logs`; „Engine output“ zeigt stderr, nicht automatisch jeden Checklog. Fehlende optionale Checks verhindern einen Erfolg nicht. Eine rote Pflichtbaseline ist Planungsevidenz. Bei einem bereits vorher fehlgeschlagenen Pflichtcheck vergleicht Python die einzelnen Fehler beider vollständigen Ausgaben von node:test, TAP, pytest, Cargo, Go oder Jest. Titel allein können mehrfach vorkommen. Wo der Runner sie liefert, zählen auch Datei, Gruppe und Häufigkeit. Bei mehrdeutigen Orten oder geändertem Testquelltext darf eine gleiche Zeilennummer keinen neuen Fehler verdecken.
 
-**Liefer-Gate:** Bei `apply` erscheint nach Checks/Review der kumulative Diff. **Apply to <Ordner>** nennt das tatsächliche Quellziel; **Keep as patch only** lässt es unverändert und beendet trotzdem `succeeded`. Bei `patch` wird das Gate nicht angeboten. Diffanzeige maximal 4000 Zeilen, HTTP-Artefakte maximal 1 MiB mit Kürzungskennzeichnung; vollständige Datei lokal prüfen. Erfolg bedeutet nicht automatisch `delivery.applied:true`. Nach Fehler/Ablehnung/Abbruch verweist das benannte `diff`-Artefakt stattdessen auf `status.artifacts.diff` (`partial.diff`); die UI nennt es **Changes up to the last passing step**. Es zeigt den letzten als grün gespeicherten Stand (vor dem ersten grünen Schritt die Basis), nicht die letzten fehlgeschlagenen Edits. Ein fehlgeschlagener Artefaktabruf wird erst bei geändertem Statuszeitstempel erneut versucht.
+Nur eindeutig zugeordnete alte Fehler können mit `baseline_unchanged:true` den nächsten Schritt zulassen. Der Check bleibt `failed`. Neue Fehler stehen zuerst im Feedback. Ein für ein Kriterium erforderlicher Check muss immer bestehen. Fehlende Abschlüsse, vorzeitiger Abbruch, gekappte Logs und unklare Zuordnung erlauben keine Ausnahme. Verändert ein Check versionierte Dateien, stellt Python den Stand wieder her und markiert die Ergebnisse der betroffenen Serie als unzuverlässig. Eine ungültige Modellantwort behält das Feedback, auf das sie antwortete, unter `prior`.
+
+**Liefer-Gate:** Bei `apply` erscheint nach Checks/Review der kumulative Diff. **Apply to <Ordner>** nennt das tatsächliche Quellziel; **Keep as patch only** lässt es unverändert und beendet trotzdem `succeeded`. Bei `patch` wird das Gate nicht angeboten. Das Dashboard zeigt bis zu 4000 Diffzeilen. Die HTTP-Vorschau enthält höchstens 1 MiB und kennzeichnet Kürzungen. Die CLI zeigt eine kürzere Vorschau. Vor einer Freigabe den vollständigen lokalen Diff prüfen, wenn die Vorschau abgeschnitten ist. Bei geänderten oder unlesbaren Artefakten kann die Oberfläche keine positive Entscheidung senden. Mit **Retry** lassen sich die Daten erneut lesen. Server und Engine prüfen die Entscheidung auch dann, wenn ein anderer Client sie sendet.
+
+Nur `delivery.applied:true` belegt eine abgeschlossene Quellübernahme. Nach Fehler, Ablehnung oder Abbruch kann **Changes up to the last passing step** den letzten grünen Stand als `partial.diff` zeigen. Vor dem ersten grünen Schritt ist das die Basis. Nicht abgeschlossene Edits sind darin nicht enthalten.
 
 ### Evidence lesen
 
-Das Liefer-Gate zeigt unter Quellziel und gegebenenfalls Risikoflags den Bereich **Evidence**, bevorzugt aus `pending.grounding`, sonst `status.grounding`. Ein abgeschlossener oder suspendierter Lauf ohne wartendes Gate zeigt ihn einmal unter **Result**, vor **Limitations**. Vor dem ersten ausgewerteten Output oder bei älterer Engine ohne Groundingobjekt bleibt er weg; die Review-Kriterienliste wird nicht daneben ein zweites Mal gezeigt.
+Die Lieferkarte bündelt Ziel, Hinweise, offene Kriterien, Diff und Entscheidung. Unter **Evidence** stehen die zugehörigen Checks und das Modellurteil. Die Daten stammen aus `pending.grounding` oder, falls dieser Eintrag fehlt, aus `status.grounding`. Nach Abschluss oder Suspend findet man sie unter **Result**. Vor dem ersten ausgewerteten Output oder bei älteren Läufen ohne Groundingdaten fehlt dieser Bereich.
 
 | State aus der Engine | Exakte Anzeige | Bedeutung |
 |---|---|---|
-| `demonstrated` | **shown by checks** | Bei `by:baseline`: **failed before the change, passes now**; bei `by:probe`: **the new tests fail without the change**. Python verknüpft Baseline bzw. Gegenprobe mit dem aktuellen Ergebnis. Die Gegenprobe verlangt zuerst bestandene Testchecks mit der Änderung; auch ein Importfehler ohne neu hinzugefügten Code zählt anschließend als Fehlschlag ohne Änderung. |
-| `met_not_demonstrated` | **passes, but passed before the change too** | Zugeordnete Checks sind grün, aber eine Wirkung der Änderung ist damit nicht demonstriert. Kein pauschales „Änderung erfolgreich getestet“. |
+| `demonstrated` | **shown by checks** | `by:baseline` bedeutet, dass ein zuvor roter Check nun besteht. Bei `by:probe` bestehen die Tests mit der Änderung zweimal und scheitern ohne sie zweimal. Auch ein reproduzierbarer Importfehler ohne den neu hinzugefügten Code kann dazu führen. |
+| `met_not_demonstrated` | **passes, but passed before the change too** | Die Checks sind grün. Ob die Änderung dafür erforderlich ist, bleibt offen. |
 | `attested` | **reviewer's judgement, with cited evidence** | Modellurteil mit im Prompt gezeigter H-/K-Citation, kein Testbeweis. |
 | `not_met` | **not met** | Nicht erfüllt; invertiert hervorgehoben. |
 | `unclear` | **unclear** | Nicht klar belegt. |
@@ -67,9 +73,13 @@ Jede Zeile nennt Kriterien-ID/-Text, Zustand und gegebenenfalls `checks: <IDs>` 
 
 Der Score verbindet Kriterienerfüllung und Evidenzweg, vermindert um den quadratischen Verstoßfaktor; die Architektur nennt die genaue Formel. Ein hoher Score ist kein vollständiger Korrektheitsbeweis. Verstöße bleiben auch nach erfolgreicher Reparatur im Score sichtbar. Bei nur wenigen Modelloutputs pro Lauf verschiebt bereits ein einzelner verworfener Output das Tier (2 von 5 ergeben `failing`): Es beschreibt die Evidenzdisziplin der Modelle, nicht die fachliche Güte der gelieferten Änderung; unter `enforce` wurde jeder solche Output abgewiesen und repariert. Die Verstoßtexte nennen z. B. **cited evidence that was never shown**, **planned a change to a file it had not read**, **edited a file it had not been shown** oder **claimed something was missing that exists**. Activity zeigt Groundingoutputs nur bei `accepted:false`; unter `enforce` als Ablehnung hervorgehoben. Die Verstoßliste beginnt mit **Rejected and repaired:** unter `enforce` bzw. **Accepted without evidence:** unter `observe`. Eine verifizierte Abwesenheit erscheint in Activity beispielsweise als **Verified: helper.py was not found in the 3 files models may read**. Angenommene Observeverstöße stehen in Evidence, nicht als zusätzliche Activityzeilen.
 
-Zwei Lieferflags sind besonders zu beachten:
+Die Gegenprobe nutzt frische private Kopien desselben Arbeitsstands. Sie führt einen Test mit der Änderung aus und dann nur mit den neuen Tests auf dem ursprünglichen Produktivcode. Besteht der Test beide Male, ist kein Unterschied belegt. Bei einem Unterschied wiederholt Python die beiden Läufe in umgekehrter Reihenfolge. Die Einzelwerte stehen bei der Gegenprobe. Abgebrochene oder widersprüchliche Paare liefern für die zugehörigen Kriterien keinen Nachweis.
 
-- `criteria_not_demonstrated` → **A criterion's checks passed before the change too**: mindestens ein Kriterium bleibt `met_not_demonstrated`. Sinnvolle neue Regressionstests verlangen oder Diff manuell prüfen; grün allein zeigt keine Wirkung. Die Gegenprobe verlangt in derselben privaten Kopie zuerst bestandene zugeordnete Testchecks mit der Änderung, behält dann neue Tests und restauriert geänderte Nichttestdateien auf die Basis. Scheitert bereits die Kontrolle, ist sie `inconclusive`.
+Besonders wichtige Hinweise vor der Lieferung
+
+- `criteria_without_checks` bedeutet, dass sich einem Checkkriterium kein Pflichtcheck zuordnen lässt. Es bleibt `undecided` und erhält keine Punkte.
+- `checks_modified_tracked` warnt vor Änderungen an versionierten Dateien durch Prüfbefehle. Die betroffene Serie kann kein verlässliches Bestehen belegen.
+- `criteria_not_demonstrated` markiert mindestens ein weiterhin grünes, aber nicht belegtes Kriterium. Dafür einen geeigneten Regressionstest verlangen oder den Diff gezielt prüfen.
 - `grounding_violations` → **Output that was not backed by evidence was accepted (observe only)**: mindestens ein **angenommener** Output hatte Verstöße. Unter `observe` möglich; unter `enforce` bleibt dieses Flag aus. Verworfene und anschließend reparierte Antworten bleiben in den Verstoßzahlen und senken den Score.
 
 Beide Flags sind Informationen für die weiterhin menschliche Lieferentscheidung. Eine gültige Citation belegt, dass das Item gezeigt wurde, nicht dass es die Behauptung trägt. Abwesenheit bedeutet nur „not found in the files models may read“: geschützte Pfade sind ausgeschlossen. `missing_file` vergleicht ausschließlich Namen, ohne Inhalte zu lesen, und erkennt auch vorhandene Verzeichnisse; Nichttextdateien sind nur von der Symbol-Inhaltssuche ausgeschlossen. Eine Suche mit null erfassten Dateien bleibt `unverifiable`. Globs und `missing_file`-Subjects werden normalisiert; ungültige Pfade gehen in die normale Outputreparatur. Ein erstmals widerlegtes `blocked_claim` geht unter `enforce` in die begrenzte Outputreparatur, nicht sofort in Neuplanung; wiederholtes `blocked` folgt dem bisherigen Neuplanungs-/Fehlerpfad. Grounding, Guidance und Offline-Evolution wurden nur mit scripted Modellen geprüft; kein realer Modelllauf damit und kein gemessener Nutzen der Guidance. [Regression und bewusste Graphaktivierung per CLI](../engine/README.md#regression-ohne-judge-ausführen).
@@ -87,7 +97,11 @@ Messwerte des aufgezeichneten R9-Laufs vom 10.11.2026 (hier nicht neu ausgeführ
 
 ### Was „Apply“ schreibt
 
-Nur die validierten erzeugten/ersetzten/gelöschten Dateien des privaten Workspace-Commits werden in den Projektordner übertragen. Quell-Git-HEAD, Index und Historie werden nicht geändert. Vorbedingungen: richtige Gate-/Digestentscheidung, unverändertes Lieferartefakt, erlaubte Pfade, bestehende Änderungs-/Löschziele haben noch ihren Snapshot-SHA-256; neue Ziele existieren nicht. Bei Konflikt wird die Übernahme verweigert; keine automatische Konfliktauflösung oder Mergeentscheidung durch ein Modell. Originale werden gesichert, Fortschritt journalisiert, I/O-Fehler führen zum Rollbackversuch. Kein allgemeiner Transaktionslock gegen fremde Editoren: während der Übernahme nicht parallel im Ziel schreiben.
+Die Quelle erhält die freigegebenen Dateiinhalte aus den Git-Objekten des privaten Commits. Spätere Änderungen in der privaten Arbeitskopie gehen nicht mit. Die Engine prüft Gate, Digest, Diff, Dateiliste, erlaubte Pfade, ursprünglichen Inhalt und Dateimodus. Neue Ziele müssen weiterhin fehlen. HEAD, Index und Historie des Quellprojekts bleiben unverändert.
+
+Team und Pipeline koordinieren die Übernahme pro Zielverzeichnis über eine lokale Sperre. Backups und ein fortlaufendes Journal erlauben nach einem Prozessabbruch, bereits ausgeführte Schritte zu erkennen, die Übernahme fortzusetzen oder zurückzurollen. Bei einem fremden Speicherstand bleibt die Datei erhalten und ein Konflikt kann manuelles Prüfen verlangen. Andere Editoren beachten diese Sperre nicht. Während der Übernahme bitte nicht parallel im Ziel speichern. Ein Prozessabbruchtest belegt keine Stromausfallsicherheit.
+
+Solange ein Stopp aussteht, blendet die App die bisherigen Freigaben aus. Schlägt das Stoppen fehl, zeigt sie **Retry cancellation**. Eine bereits bestätigte Änderung kann bis dahin übernommen worden sein. Im Terminal funktioniert Strg+C auch während der Freigabe. Ein Abbruch aus einem anderen Fenster schließt die Nachfrage beim nächsten Abruf. Auch `--yes` kann eine alte Freigabe während des Aufräumens nicht bestätigen.
 
 **Cancel run** fordert kooperativen Abbruch an, kann laufende Checks stoppen, aber unterbricht keinen bereits laufenden Quellübernahmeschritt und macht schon angewandte Änderungen nicht rückgängig. Ein direkter HTTP-Modellaufruf kann bis zu seiner Deadline warten; der Commandprovider berücksichtigt das Stop-Signal im Prozessadapter. **Resume** gibt es nur bei `suspended`; am Gate stattdessen die Entscheidungsschaltflächen verwenden. Server-/Appende schließt Parent-stdin und fordert Suspend an, auch während eines Command-Modellaufrufs (Exit 5, Cleanup, anschließend Resume); nach fünf Sekunden darf der Supervisor den Baum beenden. Checkpoints ermöglichen Wiederaufnahme, nicht die Garantie, dass jedes externe Modell nur einmal abgerechnet wurde.
 
@@ -114,13 +128,15 @@ Engine-Auflösung in `src/core/pipeline-command.js`, erster Treffer:
 2. Gebündelt: `<PACKAGE_ROOT>/engine-runtime/launch.json` (Schema 1, siehe unten): nativer privater Interpreter plus absolut aufgelöstes `bootstrap.py`. Ohne Manifest bleibt der Windows-Legacypfad `engine-runtime/python/python.exe` mit `-m scranton_pipeline` kompatibel.
 3. Entwicklercheckout: `<PACKAGE_ROOT>/.scratch/pipeline/venv/Scripts/python.exe` unter Windows, sonst `.scratch/pipeline/venv/bin/python`. Kein automatischer System-Python-Fallback für Endnutzer.
 
-Probe `sandbox check` maximal 45 Sekunden im Supervisor; Sandboxergebnis kurz (3 Sekunden ab Probeabschluss) gecacht, veraltete Ergebnisse werden im Hintergrund erneuert. Start/Build verlangen eine frische Prüfung. Probe `version` maximal 15 Sekunden; erfolgreicher Probe wird pro argv gecacht, fehlgeschlagener nicht. Das Vorhandensein eines Pfads allein bedeutet noch keine Importfähigkeit. Python/Git/Containerumgebung müssen getrennt funktionieren. Pipeline unterstützt hier Registry-Chats, nicht das implizite Single-Hive-Chatmodell.
+Die Docker-Prüfung hat 45 Sekunden Zeit. Eine native Prüfung hat für einen Modus 45 Sekunden und für beide Modi zusammen 90 Sekunden. Der Supervisor speichert das Ergebnis drei Sekunden und erneuert es im Hintergrund. Start und Build prüfen die benötigte Sandbox erneut. Ein erfolgreicher `version`-Aufruf wird je Umgebung und Kommando höchstens 30 Sekunden gespeichert. Ein Austausch der ausführbaren Datei oder eines Skripts mit absolutem Pfad löst eine neue Prüfung aus. Fehlgeschlagene Prüfungen werden wiederholt. Python, Git und die gewählte Sandbox müssen auf dem Rechner funktionieren. Pipeline benötigt einen registrierten Projektchat.
 
 Pro Chat höchstens ein nichtterminaler Lauf, auch `suspended` und `awaiting_approval` blockieren einen neuen. Live Pythonprozesse zählen zum Appserver-`maxConcurrentRuns`; Gatewartezeit ohne Kindprozess zählt nicht als laufender Slot. Chatentfernung räumt Pipeline-Daten und Workspaces auf, sofern deren gespeicherter Root dem aktuell konfigurierten Root entspricht; bei verändertem Root nicht von vollständiger Bereinigung ausgehen. Entfernen ist bei nichtterminalem Lauf gesperrt. Projektentfernung löscht Pipelinehistorie nur mit `deleteHistory`.
 
+Lauf und paralleler Abbruchprozess teilen sich die Reservierung des Chats. Der letzte Prozess behält sie bis zur abschließenden Statusprüfung und zum Abschluss einer offenen Abbruchanforderung. Erst dann darf ein weiterer Lauf starten. Ein Startfehler ohne veröffentlichten Status berechtigt niemals zum Löschen eines gleichnamigen Arbeitsverzeichnisses. Die API meldet eine unvollständige Bereinigung nach erfolgreichem Entfernen mit `cleanupWarning`.
+
 ## Modelle und Konten: direkter Zugriff oder Scranton-Bridge
 
-`pipeline-supervisor.js:modelCatalog` bestimmt den tatsächlichen Weg; `GET /api/pipeline` meldet je Provider `via:"direct"|"bridge"`. Die frühere Einschränkung auf kompatible API-Key-Konten gilt nur für den **direkten** Weg, nicht mehr für alle Pipeline-Modelle:
+`src/core/pipeline-models.js` bestimmt den tatsächlichen Weg; `GET /api/pipeline` meldet je Provider `via:"direct"|"bridge"`. Die frühere Einschränkung auf kompatible API-Key-Konten gilt nur für den **direkten** Weg, nicht mehr für alle Pipeline-Modelle:
 
 | Weg | Exakte Auswahl im Supervisor | Authentifizierung |
 |---|---|---|
@@ -128,9 +144,22 @@ Pro Chat höchstens ein nichtterminaler Lauf, auch `suspended` und `awaiting_app
 | `bridge` | Übrige verfügbare Modelle aus Scrantons angemeldetem Katalog, einschließlich OAuth | `provider:"command"` über `tools/pipeline-complete.js`; eigener hostseitiger Credentialstore, keine Tool-/Agentensession. |
 | nicht auswählbar | Kein verfügbares Modell im eigenen Katalog | `supported:false` mit Diagnose. |
 
-Die Host-Bridge `tools/pipeline-complete.js --provider P --model M [--thinking T] <request.json> <response.json>` verwendet Scrantons eigene LLM-Clients und Credentialstore für eine Completion mit `tools:[]`, ohne Agentensession. Der Supervisor meldet `via:"bridge"` und konfiguriert `provider:"command"`. Kompatible API-Key-Konten können weiterhin `via:"direct"` verwenden. Modellaufrufe laufen auf dem Host, unabhängig von der Pipeline-Check-Sandbox. Automatisierte Tests nutzen lokale/scripted Provider; historische Pi-Smokes sind kein Nachweis des neuen Transports.
+Die Host-Bridge `tools/pipeline-complete.js --provider P --model M [--route HASH] [--thinking T] <request.json> <response.json>` verwendet Scrantons eigene LLM-Clients und Credentialstore für eine Completion mit `tools:[]`, ohne Agentensession. Der Supervisor meldet `via:"bridge"` und konfiguriert `provider:"command"`. Kompatible API-Key-Konten können weiterhin `via:"direct"` verwenden. Modellaufrufe laufen auf dem Host, unabhängig von der Pipeline-Check-Sandbox. Automatisierte Tests nutzen lokale/scripted Provider; historische Pi-Smokes sind kein Nachweis des neuen Transports.
 
-Automatisierte Bridgeprüfungen verwenden lokale/scripted Completionclients. Frühere Realmodellnachweise in der Engine-Anleitung betreffen den damaligen Pi-Transport, nicht die eigene Bridge. Modellberechtigungen und Endpunktkompatibilität sind separat zu prüfen.
+Vor dem Auflösen eines Schlüssels prüft der Supervisor die Auswahl aller benötigten Rollen. Eine gemeinsame direkte Verbindung erfordert pro Start oder Fortsetzung nur eine Abfrage je Provider. Die Rollen behalten getrennte Variablennamen. Beim eigenen Command-Provider bindet ein Hash die API und die Zieladresse. Ändert sich das Ziel, muss die gespeicherte Auswahl erneut geprüft werden. Der Schlüssel darf am selben Ziel wechseln. Bereits vorhandene alte Command-Konfigurationen ohne `--route` haben diese Bindung nicht.
+
+Eine Planablehnung und die Entscheidung über die fertige Lieferung erfordern keine neue Modellantwort. Sie bleiben nach dem Abmelden möglich. Auch eine bereits entschiedene Lieferung kann die Engine lokal abschließen. Für neue Plan- oder Implementierungsarbeit bleibt ein geeignetes Konto nötig. Die optionale Skill-Auswertung kann nach Lieferung separat ein Modell anfordern.
+
+Die Bridgeprüfungen verwenden lokale Testendpunkte. Modellberechtigungen und externe Endpunkte sind separat zu prüfen.
+
+### When a model asks Pipeline to wait
+
+The activity feed and CLI show the wait requested by a provider. Pipeline checks
+the remaining time before dispatch, including on explicit resume. Lanes that
+share the same model configuration share the delay. Other models can proceed.
+Waiting uses active run time but no calls or tokens. If the delay is too long
+for the remaining active time, Pipeline suspends. Resume later from the same
+run. A hard credit or spend limit needs an account change before a new run.
 
 ## HTTP-API für Entwickler
 
@@ -146,9 +175,9 @@ Abkürzungen: `P=/api/projects/:p`, `C=P/chats/:c`, `R=C/pipeline/runs/:runId`.
 | POST `P/chats` | `{title?,engine:"pipeline"}` | neuer Chat; sonst Team wie bisher |
 | GET `C/pipeline` | – | `{active,runs:[{runId,status,phase,task,createdAt,updatedAt}]}`, älteste zuerst |
 | POST `C/pipeline/runs` | unten beschriebene Startparameter | 202 `{ok:true,runId}` |
-| GET `R?after=N` | nichtnegative sichere Sequenzzahl | `{status,launchError,live,events,lastSeq,plan,review,stderrTail}`; `status:RunStatus\|null`, `launchError:{code:number\|null,message:string}\|null`; höchstens 500 vollständige Events mit `seq>N` |
+| GET `R?after=N` | nichtnegative sichere Sequenzzahl | `{status,launchError,live,events,lastSeq,hasMore,plan,review,stderrTail,…}`; `status:RunStatus\|null`, `launchError:{code:number\|null,message:string}\|null`; höchstens 500 vollständige Events mit `seq>N` |
 | GET `R/artifacts/:name` | `plan\|diff\|report\|report-json` | `{name,content,truncated}`, höchstens 1 MiB Text; `diff` folgt `status.artifacts.diff`, auch bei Fehlern; `report` ist Markdown |
-| POST `R/decision` | `{gate:"plan"\|"delivery",decision:"approve"\|"reject",digest,comment?}` | 202 `{ok:true}`; Digest muss zum wartenden Gate passen |
+| POST `R/decision` | `{gate:"plan"\|"delivery",decision:"approve"\|"reject",digest,comment?}` | 202 `{ok:true}`; Digest muss zum wartenden Gate passen. Vor der Freigabe muss das Artefakt weiterhin mit dem geprüften Stand übereinstimmen. |
 | POST `R/resume` | `{}` | 202 `{ok:true}`, nur `suspended` |
 | POST `R/cancel` | `{}` | 202 `{ok:true}`, nichtterminal |
 | GET `/api/control` | – | aggregiert `{v,enabled,scenarios,defaults,running,pendingHuman,chats}`; `scenarios` auch ohne Teamchat verfügbar, Pipeline-Gates zählen in `pendingHuman` |
@@ -170,7 +199,7 @@ Additive Antwortfelder, weiterhin Schema 1:
 - Liefer-Gate `pending.grounding` und `pending.risk_flags`; der Gate-Digest bindet Diffhash, Evidencezusammenfassung und Flags, nicht mehr nur die Diffbytes. `delivery.diff_sha256` bleibt der reine Diffhash.
 - Scopes in Tracezeilen und `grounding`-/`procedure`-Events: Planner `plan:r<revision>`, Reviewer `review:<round>`, Implementer `step:<id>`, `rev:<round>` bzw. `int:<wave>`.
 - `status.skills:{enabled,revision,mode,shown,trial}`; ohne angehängte Bibliothek (Demo) oder mit Modus `off` `{enabled:false,revision:null,mode:null,shown:0,trial:0}`. Der Supervisor setzt bei jedem echten Lauf (nie bei Demos) `skills:{enabled:true,library}` mit `library=<dataDir>/projects/<projectId>/skills` in die Operator-Konfiguration, auch ohne `library.json`: dann liest die Engine eine leere Bibliothek, zeigt nichts und hängt nur das Laufergebnis an `experience.jsonl` an (Zustand „recording“, `status.skills` meldet dann `{enabled:true,revision:0,mode:"auto",shown:0,trial:0}`); `library.json` mit Modus `off` lässt die Engine die Bibliothek ganz ignorieren. Events `skills {role,scope,situation,shown:[id]}` (gezeigte Skills eines Aufrufs) und `skills_updated {ingested,promoted,retired,revision}` (Buchführung nach `succeeded`/`failed`, ohne Modellaufruf). Additiv dazu meldet `feedback {kind,summary,lane?}` jede an ein Modell zurückgegebene Fehlerrückmeldung als begrenzte, redigierte Kurzfassung (höchstens 800 Zeichen); sie ist die Lerngrundlage für `next:`-Signale. Das Event `context {requests,fulfilled,asked,lane?}` trägt additiv `asked`: höchstens 8 erfüllte Anfragen `{kind,path,query?}` (Pfad höchstens 160, Suchtext höchstens 80 Zeichen, redigiert), aus denen das Lernen ablesen kann, welche Dateien eine vermeidbare Kontextrunde nachgefordert hat. Regeln und Grenzen: [SKILLS.md](SKILLS.md). Nur wenn `library.json` existiert und `status.skills.enabled` des Laufs nicht `false` ist (Modus `off`), startet der Supervisor danach im Hintergrund höchstens einen Lernzyklus pro Projekt (`skills learn ... --learner planner --real-calls --gate core --max-seconds 240` mit den Zugangsdaten des Laufs; Node bricht nach 300 s ab); Auslöser währenddessen werden zu einem Folgezyklus zusammengefasst. Der Zyklus hält weder die Laufbehandlung auf noch schreibt er Fehlerdateien; das Ergebnis liegt nur im Speicher (`supervisor.skills(projectId).lastLearn`). Nutzerseite: [Pipeline skills](guide/skills.md).
-- Events `grounding {role,scope,accepted,violations:[kind],cited,shown,lane?}`, `absence_refuted {kind,subject,hits:[{path,line}]}`, `absence_verified {kind,subject,files_searched,meaning}` (`meaning:"not found in the files models may read"`), `criteria_decided {states:{state:n}}`, `probe_finished {status,checks:[id]}`, `procedure {role,scope,situation,matched,lane?}`. `cited`/`shown` sind Anzahlen. Der Supervisor transportiert die Objekte additiv ohne neue Mappingfilter.
+- Events `grounding {role,scope,accepted,violations:[kind],cited,shown,lane?}`, `absence_refuted {kind,subject,hits:[{path,line}]}`, `absence_verified {kind,subject,files_searched,meaning}` (`meaning:"not found in the files models may read"`), `criteria_decided {identity,states:{state:n}}`, `probe_finished {identity,status,checks:[id]}`, `procedure {role,scope,situation,matched,lane?}`. `cited`/`shown` sind Anzahlen. Der Supervisor transportiert die Objekte additiv ohne neue Mappingfilter.
 
 Fehler: 400 Eingabe/Optionen, 403 Zugriff/Pfad, 404 fehlendes Artefakt, 409 nichtterminale Konkurrenz/falsche Engine/fehlendes Hostvertrauen/veraltetes Gate/fehlendes Docker oder lokales Image beim Runstart, 429 `too_many_runs`, 503 Engine/Detection nicht verfügbar. Projektchats können mit beiden Engines starten. Während eines Pipeline-Laufs bleiben dessen Entscheidungen an die Pipeline-Routen gebunden. Kein Übersetzen von Pipeline-Gates in Hive-HITL-Dateien.
 
@@ -184,7 +213,7 @@ Docker startet Checks mit read-only Root, tmpfs `/tmp`, UID 10001, ohne Capabili
 
 ### Offene Punkte der nativen Sandbox
 
-Nicht in dieser Version: native Pipeline-Sandbox für macOS und Linux; Netzwerk-Capability nach Art von `internetClient` für Strict-Setup; erneute Vertrauensbestätigung für alte Hostläufe; ein typisierter Rückkanal des Windows-Helfers statt Exit 125; geringerer Aufwand für das erneute Kennzeichnen großer Bäume pro Befehlsstart.
+Nicht in dieser Version: Netzwerk-Capability nach Art von `internetClient` für Strict-Setup; erneute Vertrauensbestätigung für alte Hostläufe; ein typisierter Rückkanal des Windows-Helfers statt Exit 125; geringerer Aufwand für das erneute Kennzeichnen großer Bäume pro Befehlsstart.
 
 ## Fehlerdiagnose
 
@@ -200,7 +229,7 @@ Nicht in dieser Version: native Pipeline-Sandbox für macOS und Linux; Netzwerk-
 | `llm_output/output_invalid` nach erschöpften Reparaturen, Modell produziert weiter ungeerdeten Output | Verstoßarten und **Evidence** prüfen (z. B. `unseen_target`, `unknown_citation`); für einen **neuen** Lauf unter **Evidence checks** auf **Observe only - record and score, reject nothing** wechseln. Das schwächt nur die Groundingdurchsetzung, nicht Pfad-/Check-/Sicherheitsregeln. Terminal fehlgeschlagener Lauf ist nicht per Resume reparierbar; persistierte Konfiguration nicht nachträglich ändern. |
 | `suspended` nach Schließen/Absturz/Providerstörung | Im `warning`-Event mit Code `suspended` und in **Engine output** stehen Exceptiontyp, redigierte Nachricht mit laufrelativem Pfad (externe Pfade maskiert), `errno`/`winerror` und innerster Engineframe (`Modul:Funktion`). Atomare Ersetzung wiederholt Windows-`PermissionError` mit WinError 5/32/33 höchstens 40-mal je 50 ms (2 Sekunden Wartezeit, maximal 41 Versuche), danach wird die ursprüngliche Exception weitergereicht. Ursache beheben und Resume; kein zweiter Run im selben Chat. Kosten eines wiederholten Provideraufrufs möglich. |
 | `source_conflict` | Nutzeränderung seit Snapshot oder Übernahmeproblem; Backups/Journal/Report prüfen, keine fremde Änderung überschreiben. Neuer Lauf nach bewusster Konfliktklärung. |
-| Scranton-Sandbox nicht verfügbar | Grund beim gewählten Modus oder in `sandbox.native.modes` prüfen. Auf Windows kann `sandbox check --mode scranton` mit passender Runner-Bindung die Modi prüfen; auf macOS/Linux steht Pipeline native in dieser Version nicht zur Verfügung. Kein automatischer Wechsel. |
+| Scranton-Sandbox nicht verfügbar | Grund beim gewählten Modus oder in `sandbox.native.modes` prüfen. `sandbox check --mode scranton` prüft die Voraussetzungen. Windows und macOS brauchen die Runner-Bindung des Supervisors, Linux ein nutzbares `bwrap`. Kein automatischer Wechsel. |
 | Docker nicht erreichbar/Image fehlt | Docker Desktop starten, Statuszeile prüfen und **Build sandbox image** verwenden (erster Build braucht Netzwerk); alternativ CLI `sandbox check`/`sandbox build`. Runstart wird mit 409 verweigert, kein stiller Hostfallback. |
 | Checks fehlen/keine Details | Prüfrezept hinzufügen; bei nicht bestandenen Checks **Output** aufklappen (Tail, kein vollständiger Log). Logs lokal unter `artifacts/logs`, Ergebnisse im Markdown-/JSON-Bericht; kein separater Checklog-Endpunkt. |
 | Cancel scheint langsam | Modellaufruf kann bis Deadline weiterlaufen; Quellübernahme wird nicht mitten im Schreiben abgebrochen. Status/Eventfortschritt prüfen, keine fremden Prozesse anhand einer alten PID beenden. |
@@ -260,16 +289,29 @@ Bauen und Paketprüfung erfolgen auf dem nativen Zielhost, nicht als Universal-/
 
 ## Live-Aktivität und Usage (additiv)
 
-`GET R` ergänzt `usage:{input,output,cost,tokens,calls,startedAt,byAgent,series}`.
-`tokens` ist Input + Output; `byAgent` verwendet Pipeline-Rollen und enthält je
-`{input,output,cost,tokens,calls}`. `series` enthält kumulative Punkte
-`{ts,tokens,cost,byAgent:{[role]:{tokens,cost}}}`; oberhalb 120 Punkten werden ungerade
-Indizes bis auf den letzten entfernt. Die Node-Seite aggregiert das Usageledger, ersatzweise
-`llm_call`-Events, unabhängig von der angeforderten Eventseite. Ledger und Events werden nicht doppelt
-gezählt. Ledgerzeilen ohne Zeitstempel verwenden den korrespondierenden Eventzeitpunkt bzw.
-`status.updated_at`. Ohne Einzelpreise bleiben Punktkosten `null`; der Runpreis kommt aus
-`status.usage.estimated_cost` und ist mit `estimated:true` gekennzeichnet. Fehlende Preise sind nicht null Dollar.
-Die Runliste ergänzt je Zeile `usage:{tokens,cost,estimated?}|null`.
+**Usage** zeigt den Verbrauch und das verbleibende Budget getrennt. Bei 1.782.000 Eingabetokens,
+66.000 Ausgabetokens und 396.000 Tokens aus dem Cache zählen 1.452.000 Tokens für das Budget.
+Eine Reservierung von 40.000 Tokens belegt zusätzlich Platz. Bei einem Limit von 1.500.000
+bleiben dann 8.000 übrig. Abgeschlossene und fehlgeschlagene Aufrufe zählen beide.
+Eine Reservierung mit unbekanntem Ausgang kann auch nach einem Absturz bestehen bleiben.
+
+`GET R` liefert die abgeschlossenen Aufrufe in `usage` mit `input`, `output`, `tokens`, `calls`,
+`startedAt`, `byAgent`, `series` und `cost`. `cachedInput` ist Teil der Eingabe. Die Zahl der
+geschätzten Aufrufe steht in `estimatedCalls`. `reservedTokens` und `reservedCalls` bezeichnen
+offene Reservierungen. `budgetTokens` enthält den angerechneten Verbrauch inklusive Reservierungen.
+`maxTotalTokens` und `maxCalls` können bei älteren Läufen fehlen. Die Kosten aus der Preistabelle
+sind Schätzungen (`estimated: true`). Bei fehlenden Preisen bleibt `cost` unbekannt.
+
+Die Zeitreihe enthält bis zu 120 kumulative Punkte. Nur ein `llm_call` liefert den Zeitpunkt
+eines Abschlusses. Fehlt das Ereignis nach einem Abbruch, zählt der Eintrag in `usage.jsonl`
+weiterhin. `status.usage` behält die bisherigen Summen inklusive Reservierungen. Solange welche
+offen sind, kommen `reserved_calls`, `reserved_tokens` und `reserved_input_tokens` hinzu.
+
+Die API begrenzt eine Eventseite auf 500 Einträge und 2 MiB an Rohdaten. Bei `hasMore: true`
+mit fortschreitender Sequenznummer ruft der Client die nächste Seite mit `after=lastSeq` ab.
+Ein lokaler Index im Arbeitsspeicher speichert Dateipositionen und Summen. Kann die App den
+aktiven Prozess vorübergehend nicht prüfen, zeigt sie den gespeicherten Stand mit einem Hinweis
+in **Engine output**. Vor einer Aktion prüft der Supervisor den Prozess erneut.
 
 `live` bleibt ausdrücklich ein Boolean für den besessenen Kindprozess. `liveText` wird nicht geliefert:
 Die Python-Schnittstelle liefert abgeschlossene strukturierte Antworten, keine Reasoningdeltas. Dafür

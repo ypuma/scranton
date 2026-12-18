@@ -4,6 +4,8 @@
 // main.js (Settings). onPress(fn) hears every press (the Thinking view closes when a view of the chat is picked).
 import { createPartsStore } from './parts-store.js';
 
+export const VIEW_NAMES = { chat: 'Chat', dash: 'Dashboard', think: 'Thinking', plan: 'Plan', browser: 'Browser', changes: 'Changes', agents: 'Agents', accounts: 'Accounts', settings: 'Settings' };
+
 const INITIAL = {
   chat: { shown: false, pressed: false },
   dash: { shown: false, pressed: false, label: 'Dashboard' },

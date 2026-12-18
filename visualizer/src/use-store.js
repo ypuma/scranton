@@ -1,9 +1,15 @@
 // Renders a page store (public/js/*-store.js: subscribe + snapshot) and follows it.
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 
 const NONE = { subscribe: () => () => {}, snapshot: () => null };
 
-export function useStore(store) {
+// Freeze an inactive view at the last snapshot so selection and scroll survive a switch.
+export function useStore(store, active = true) {
   const s = store ?? NONE;
-  return useSyncExternalStore(s.subscribe, s.snapshot);
+  const read = useMemo(() => {
+    if (active) return s.snapshot;
+    const current = s.snapshot();
+    return () => current;
+  }, [s, active]);
+  return useSyncExternalStore(active ? s.subscribe : NONE.subscribe, read);
 }

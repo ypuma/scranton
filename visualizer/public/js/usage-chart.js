@@ -116,11 +116,28 @@ export function usageFigures(usage) {
   const money = (v, est) => (v === null || v === undefined ? 'not reported' : `${est ? '~' : ''}${formatCost(v)}`);
   const c = usage?.chat && usage.chat.of > 1 ? usage.chat : null;
   return {
-    cost: money(r.cost, r.estimated), tokens: `${formatTokens(r.tokens)} tokens`, estimated: r.estimated && r.cost !== null,
+    cost: usage?.simulated ? 'Demo' : money(r.cost, r.estimated), tokens: `${formatTokens(r.tokens)} tokens`, estimated: r.estimated && r.cost !== null,
     sub: `in ${formatTokens(r.input)} · out ${formatTokens(r.output)} · ${r.calls} model call${r.calls === 1 ? '' : 's'}`,
     chat: c ? {
       cost: money(c.cost, c.estimated), tokens: `${formatTokens(c.tokens)} tokens`,
       sub: c.runs < c.of ? `${c.runs} of ${c.of} runs report it` : `${c.of} runs`,
     } : null,
+  };
+}
+
+// The engine admits calls against uncached input + output + holds. Cost
+// estimates and the raw token chart measure different quantities.
+export function budgetFigures(usage) {
+  const b = usage?.budget;
+  if (!b) return null;
+  const settled = Math.max(0, b.charged - b.reserved);
+  const calls = usage.run.calls + b.pending;
+  const width = n => b.maxTokens > 0 ? Math.min(100, 100 * n / b.maxTokens) : 0;
+  return { ...b, settled, calls,
+    average: usage.run.calls ? Math.round(settled / usage.run.calls) : null,
+    remaining: b.maxTokens == null ? null : Math.max(0, b.maxTokens - b.charged),
+    over: b.maxTokens == null ? 0 : Math.max(0, b.charged - b.maxTokens),
+    freeCalls: b.maxCalls == null ? null : Math.max(0, b.maxCalls - calls),
+    usedWidth: width(settled), reservedWidth: Math.max(0, width(b.charged) - width(settled)),
   };
 }

@@ -1,9 +1,11 @@
+import { isRelativeFile } from './context/shared.js';
 import { REFLECTION_SIZE } from './dreaming/reflection.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { LIMITS } from './context/limits.js';
 import { canonicalDirectory } from './context/paths.js';
 import { sameFileIdentity } from './context/file-identity.js';
+import { savedProjection } from './pipeline-privacy.js';
 
 import { PIPELINE_TERMINAL, maskHistoricalText } from './context/shared.js';
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
@@ -13,18 +15,30 @@ const string = (v) => typeof v === 'string' ? v : '';
 const strings = (v) => array(v).filter((s) => typeof s === 'string').slice(0, 32);
 const MAX_ARTIFACT = 1024 * 1024;
 
+// The authoritative source for an engine sample is private to that run.
+// Use the stable suffix even after data is moved. This only filters history
+// and billing. It never grants access to the location named in a status.
+export function pipelineSample(status, id = status?.run_id) {
+  return typeof id === 'string' && idPattern.test(id) && typeof status?.source_dir === 'string'
+    && status.source_dir.replaceAll('\\', '/').endsWith('/pipeline/runs/' + id + '/demo-source');
+}
+
 // Reject even in-root links: history must never acquire authority through a redirected artifact.
 function regularPath(base, rel, directory = false) {
-  let current = path.resolve(base);
-  if (fs.lstatSync(current).isSymbolicLink() || fs.realpathSync(current) !== current) throw Error('Linked history root');
+  // The caller has canonicalized the root. Keep per-component lstat (also
+  // catches broken links) and Windows junction checks. On POSIX resolve the
+  // whole path once per pass instead of re-walking its parents at every level.
+  const windows = process.platform === 'win32';
+  let current = path.resolve(base), stat = fs.lstatSync(current);
+  if (stat.isSymbolicLink() || windows && fs.realpathSync(current) !== current) throw Error('Linked history root');
   for (const part of rel.split('/')) {
     if (!part || part === '.' || part === '..' || part.includes('\\')) throw Error('Invalid history path');
     current = path.join(current, part);
-    const stat = fs.lstatSync(current);
+    stat = fs.lstatSync(current);
     if (stat.isSymbolicLink()) throw Error('Linked history artifact');
-    if (fs.realpathSync(current) !== current) throw Error('Redirected history artifact');
+    if (windows && fs.realpathSync(current) !== current) throw Error('Redirected history artifact');
   }
-  const stat = fs.lstatSync(current);
+  if (!windows && fs.realpathSync.native(current) !== current) throw Error('Redirected history artifact');
   if (directory ? !stat.isDirectory() : !stat.isFile()) throw Error('Invalid history artifact');
   return current;
 }
@@ -43,14 +57,17 @@ export function readPipelineHistoryJson(base, rel, { budget, cache = budget?.cac
     const stat = fs.fstatSync(fd, { bigint: true });
     if (!sameFileIdentity(stat, before) || stat.size > MAX_ARTIFACT) return invalid();
     if (budget && stat.size > budget.bytes) { budget.exhausted = true; return null; }
-    const buffer = Buffer.alloc(budget ? Number(stat.size) : MAX_ARTIFACT + 1);
+    // Both the open file and the path are checked again after the read.
+    const buffer = Buffer.alloc(Number(stat.size));
     let length = 0, count;
     while (length < buffer.length && (count = fs.readSync(fd, buffer, length, buffer.length - length, null))) length += count;
     if (budget) { budget.bytes -= length; if (budget.bytes < 0) { budget.exhausted = true; return null; } }
     regularPath(base, rel);
     if (length > MAX_ARTIFACT || BigInt(length) !== stat.size || !sameFileIdentity(fs.fstatSync(fd, { bigint: true }), stat) || !sameFileIdentity(fs.lstatSync(file, { bigint: true }), stat)) return invalid();
-    const value = JSON.parse(buffer.subarray(0, length).toString('utf8'));
-    const result = object(value) ? value : invalid();
+    const bytes = buffer.subarray(0, length);
+    const value = JSON.parse(bytes.toString('utf8'));
+    const record = /(?:^|\/)artifacts\/(?:plan|review-\d+)\.json$/.test(rel) ? savedProjection(file, bytes, value, budget) : value;
+    const result = object(record) ? record : invalid();
     cache?.set(key, result);
     return result;
   } catch (error) { if (error.code !== 'ENOENT') invalid(); if (!budget?.exhausted) cache?.set(key, null); return null; }
@@ -59,7 +76,8 @@ export function readPipelineHistoryJson(base, rel, { budget, cache = budget?.cac
 
 function planProjection(plan, revision) {
   if (!object(plan) || typeof plan.summary !== 'string' || !Array.isArray(plan.steps) || !plan.steps.length) return '';
-  const filePath = (v) => typeof v === 'string' && !/^(?:[A-Za-z]:|\/|\\)|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(v) ? v : '[unavailable path]';
+  // Earlier snapshots preserve blank plan fields byte for byte.
+  const filePath = value => typeof value === 'string' && (!value.trim() || isRelativeFile(value)) ? value : '[unavailable path]';
   return { revision: Number.isSafeInteger(revision) ? revision : 'unknown', summary: plan.summary,
     steps: plan.steps.slice(0, 32).filter(object).map((s) => ({ id: string(s.id), title: string(s.title), description: string(s.description),
       files: array(s.files).slice(0, 100).filter(object).map((f) => ({ path: filePath(f.path), action: string(f.action) })),
@@ -150,20 +168,28 @@ export function buildPipelineHistory({ dataDir, projectId, chatId, redact = (tex
   };
   const candidates = ids.flatMap((id) => {
     const s = read(`runs/${id}/status.json`);
-    if (id === excludedRunId || !s || !PIPELINE_TERMINAL.includes(s.status) || since && Number.isFinite(Date.parse(since)) && !(Date.parse(s.created_at) > Date.parse(since))) return [];
+    if (id === excludedRunId || !s || pipelineSample(s, id) || !PIPELINE_TERMINAL.includes(s.status) || since && Number.isFinite(Date.parse(since)) && !(Date.parse(s.created_at) > Date.parse(since))) return [];
     return [{ id, date: typeof s.created_at === 'string' ? s.created_at : '', status: s }];
   }).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const projectPlan = (c) => {
     const plan = planProjection(read(`runs/${c.id}/artifacts/plan.json`), c.status.progress?.plan_revision);
     return plan ? fitProjection(plan, 8000) : '';
   };
+  // A scripted sample must neither consume a history slot nor supply the
+  // latest plan for a real project request. Walk only as far as necessary.
+  const selected = [];
   let anchor;
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const c = candidates[i]; c.plan = projectPlan(c);
-    if (c.plan) { anchor = c; break; }
+  for (let i = candidates.length - 1; i >= 0 && (!anchor || selected.length < 3); i--) {
+    const c = candidates[i];
+    // Once the three recent rows are filled, earlier metadata can only
+    // matter for a usable plan. Avoid parsing every old request to find it.
+    if (selected.length >= 3 && !(c.plan = projectPlan(c))) continue;
+    const meta = read(`runs/${c.id}/run.json`) ?? read(`requests/${c.id}.json.launch.json`);
+    if (meta?.demo === true) continue;
+    c.plan ??= projectPlan(c);
+    if (c.plan) anchor ??= c;
+    if (selected.length < 3 || c === anchor) selected.unshift(c);
   }
-  const selected = candidates.slice(-3);
-  if (anchor && !selected.includes(anchor)) selected.unshift(anchor);
   const project_memory = [];
   for (const item of Array.isArray(projectMemory) ? projectMemory.slice(0, 16) : []) {
     if (!object(item) || typeof item.id !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(item.id) || typeof item.text !== 'string' || !Array.isArray(item.sources) || !item.sources.length || item.sources.some((s) => typeof s !== 'string' || s.length > 240 || !/^projects\//.test(s))) continue;

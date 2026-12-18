@@ -12,7 +12,7 @@ const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, i
 // side-panel.js imports the store of control-panel.js, which needs no DOM until it is used
 const { parsePreviewUrl, changedFiles, parseSide, createSidePanel } = await import('../../visualizer/public/js/side-panel.js');
 
-test('prefs: anything stored that is no choice is the default; a default sets no attribute', () => {
+test('prefs: anything stored that is no choice is the default; the monochrome defaults respect explicit overrides', () => {
   assert.deepEqual(parsePrefs(null), PREF_DEFAULTS);
   assert.deepEqual(parsePrefs('not json'), PREF_DEFAULTS);
   assert.deepEqual(parsePrefs('[1]'), PREF_DEFAULTS);
@@ -20,11 +20,11 @@ test('prefs: anything stored that is no choice is the default; a default sets no
   assert.deepEqual(parsePrefs(JSON.stringify({ density: 'compact', motion: 'off', color: false })), { density: 'compact', motion: 'off', color: false });
   const root = { dataset: {} };
   applyPrefs(root, PREF_DEFAULTS);
-  assert.deepEqual(root.dataset, {});
+  assert.deepEqual(root.dataset, { motion: 'subtle', color: 'off' });
   applyPrefs(root, { density: 'airy', motion: 'subtle', color: false });
   assert.deepEqual(root.dataset, { density: 'airy', motion: 'subtle', color: 'off' });
-  applyPrefs(root, PREF_DEFAULTS);
-  assert.deepEqual(root.dataset, {}, 'back to the defaults clears them');
+  applyPrefs(root, { density: 'comfortable', motion: 'lively', color: true });
+  assert.deepEqual(root.dataset, {}, 'an explicit choice restores full motion and status colours');
 });
 
 test('run defaults: only valid fields the human set; the host acknowledgement is never stored', () => {
@@ -63,13 +63,14 @@ test('Changes: each changed file once, by who touched it last; a file that was o
 });
 
 
-test('page: the bar closes the shell, the frame is sandboxed, and the controls the bar presses stay in the page', () => {
+test('page: the toolbar groups navigation and window actions, the frame is sandboxed, and the controls the bar presses stay in the page', () => {
   const html = read('index.html');
+  assert.match(html, /<div class="workspace-toolbar">\s*<div class="island-contents" id="topbar-island"><\/div>\s*<div class="island-contents" id="viewbar-island"><\/div>\s*<\/div>/);
   const shellEnd = html.slice(html.indexOf('<div class="island-contents" id="rail-island">'), html.indexOf('<section id="settings-island"'));
-  assert.match(shellEnd, /<div class="island-contents" id="rail-island"><\/div>\s*<div class="island-contents" id="side-island"><\/div>\s*<div class="island-contents" id="viewbar-island"><\/div>\s*<\/div>\s*$/);
+  assert.match(shellEnd, /<div class="island-contents" id="rail-island"><\/div>\s*<div class="island-contents" id="side-island"><\/div>\s*<\/div>\s*$/);
   // the side panel is an island: its frame is sandboxed, and nothing loads until an address is opened
   const side = readFileSync(new URL('../../visualizer/src/side/side-panel.jsx', import.meta.url), 'utf8');
-  assert.match(side, /<iframe className="browser-frame" id="browser-frame" title="Web preview" sandbox="allow-scripts allow-same-origin allow-forms" referrerPolicy="no-referrer"\s*hidden=\{!b\.shown\} src=\{b\.shown \|\| undefined\}/,
+  assert.match(side, /\{b\.shown && <iframe className="browser-frame" id="browser-frame" title="Web preview" sandbox="allow-scripts allow-same-origin allow-forms" referrerPolicy="no-referrer"\s*src=\{b\.shown\}/,
     'no top navigation, no popups, and nothing loads until an address is opened');
   // the view bar is an island (viewbar-island.test.js draws it): its parts, in order, each pressed through its owner
   const bar = readFileSync(new URL('../../visualizer/src/viewbar/viewbar.jsx', import.meta.url), 'utf8');
@@ -137,7 +138,7 @@ test('plan: the planner\'s JSON message is read as a plan, anything else stays t
 
   // the adapter hands the plan to the view; the view itself stays engine neutral and parses nothing
   assert.doesNotMatch(read('js/plan.js'), /\bdocument\b|createElement/, 'parsing touches no DOM');
-  assert.match(read('js/chat-adapter-team.js'), /const plan = parsePlanText\(body\.text\);/);
+  assert.match(read('js/chat-adapter-team.js'), /plan: parsePlanText\(body\.text\)/);
   assert.doesNotMatch(read('js/chat-view.js'), /parsePlanText|plan\.jsx/);
   assert.match(read('styles.css'), /\.md pre code \{[^}]*white-space: pre-wrap; overflow-wrap: anywhere; \}/, 'a long line of code wraps instead of scrolling sideways');
   // "Read the plan" beside the board: shown while the side panel has a plan (onPlan), in the work column island
@@ -145,3 +146,28 @@ test('plan: the planner\'s JSON message is read as a plan, anything else stays t
   assert.match(read('js/side-panel.js'), /onPlan\?\.\(items\.length > 0\);/);
 });
 
+
+test('preview respects loopback aliases, reloads exact URLs, stops and scopes the address to one project', () => {
+  installTree();
+  globalThis.localStorage = fakeStorage();
+  assert.match(parsePreviewUrl('http://127.0.0.1:1725/', 'http://localhost:1725').error, /this app/);
+  const side = createSidePanel();
+  const preview = () => side.snapshot().browser;
+  side.project('first');
+  side.input('localhost:3000/page?q=1#test');
+  side.submit();
+  assert.equal(preview().shown, 'http://localhost:3000/page?q=1#test');
+  side.submit();
+  assert.equal(preview().reload, 1);
+  side.project('second');
+  assert.equal(preview().url, '');
+  assert.equal(preview().shown, '');
+  side.project('first');
+  assert.equal(preview().url, 'http://localhost:3000/page');
+  assert.equal(preview().shown, '');
+  side.submit();
+  side.stop();
+  assert.equal(preview().shown, '');
+  assert.equal(preview().url, 'http://localhost:3000/page');
+  assert.equal(side.snapshot().focus.to, 'browser-url');
+});

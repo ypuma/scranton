@@ -36,11 +36,12 @@ function planFrom(body) {
   }));
 }
 
-// The plan of the run on screen, from the cards of its board (activity-model.js), in the order of their ids.
+// Put the board columns back into planner order. Older boards only have natural IDs.
 export function planOf(board) {
   const cards = (board?.columns ?? []).flatMap((c) => c.cards.map((card) => ({ ...card, column: c.id })));
-  return cards.sort((a, b) => NATURAL.compare(a.id, b.id)).map((c) => ({
+  return cards.sort((a, b) => a.planIndex - b.planIndex || NATURAL.compare(a.id, b.id)).map((c) => ({
     id: c.id, title: c.title, description: text(c.description), criteria: list(c.criteria),
-    dependsOn: [], note: text(c.note), state: text(c.state), column: c.column,
+    dependsOn: list(c.dependsOn), note: text(c.note), state: text(c.state), column: c.column,
+    files: c.files ?? [], reason: text(c.reason),
   }));
 }

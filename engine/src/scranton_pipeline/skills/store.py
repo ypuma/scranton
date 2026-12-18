@@ -1,7 +1,7 @@
 """Skill library directory: locked read-modify-write, revision snapshots, journal and human controls."""
 import json
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,7 +9,9 @@ from typing import Any
 from pydantic import ValidationError
 
 from scranton_pipeline.errors import EngineError, FailureClass
-from scranton_pipeline.observability import _append, _redact, _rows
+from scranton_pipeline.observability import _rows
+from scranton_pipeline.public_records import redact_record
+from scranton_pipeline.skills import history
 from scranton_pipeline.skills.model import Library, Mode, Skill, Status, problems
 from scranton_pipeline.tools._locking import file_lock
 from scranton_pipeline.tools.fs import write_bytes_atomic
@@ -27,7 +29,8 @@ def invalid(message: str, detail: str = "", code: str = "invalid_skills") -> Eng
 
 def checked(directory: Path) -> Path:
     directory = Path(directory)
-    for path in (directory, directory / "library.json"):
+    for path in (directory, directory / "library.json", directory / "revisions", directory / ".lock",
+                 directory / history.PENDING, directory / history.JOURNAL, directory / history.REJECTED):
         if path.is_symlink() or path.is_junction():
             raise invalid("Skill library path cannot be a link")
     if directory.exists() and not directory.is_dir():
@@ -40,6 +43,7 @@ def locked(directory: Path) -> Iterator[Path]:
     directory = checked(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with file_lock(directory / ".lock"):
+        history.recover(directory)
         yield directory
 
 
@@ -82,8 +86,11 @@ def records(directory: Path) -> list[dict[str, Any]]:
 
 
 def journal(directory: Path, limit: int | None = None) -> list[dict[str, Any]]:
-    rows = _rows(checked(directory) / "journal.jsonl")
-    return rows[-limit:] if limit else rows
+    return history.entries(checked(directory), limit=limit)
+
+
+def rejections(directory: Path) -> list[Change]:
+    return history.entries(checked(directory), rejected=True)
 
 
 def _without_evidence(library: Library) -> dict[str, Any]:
@@ -111,10 +118,14 @@ def _drop_retired(library: Library) -> None:
             skill.supersedes = [i for i in skill.supersedes if i not in dropped]
 
 
-def mutate(directory: Path, fn: Callable[[Library], list[Change] | None], *, action: str, by: str) -> Library:
+def mutate(directory: Path, fn: Callable[[Library], list[Change] | None], *, action: str, by: str,
+           expected_revision: int | None = None) -> Library:
     """Apply fn to a private copy; only status/text/settings changes create a revision and journal rows."""
     with locked(directory) as root:
         before = read(root)
+        # Compare under the same lock as the change, even for no-op commands.
+        if expected_revision is not None and before.revision != expected_revision:
+            raise invalid("The skill library changed. Review the current revision before trying again.", code="stale_revision")
         after = before.model_copy(deep=True)
         changes = fn(after) or []
         _drop_retired(after)
@@ -126,15 +137,18 @@ def mutate(directory: Path, fn: Callable[[Library], list[Change] | None], *, act
             return after
         after.revision = before.revision + 1
         candidate = parse(json.dumps(after.dump()))
-        write_json(root / "revisions" / f"{candidate.revision}.json", candidate.dump())
-        write_json(root / "library.json", candidate.dump())
+        data = json.dumps(candidate.dump(), ensure_ascii=True, indent=2).encode()
+        write_bytes_atomic(root / "revisions" / f"{candidate.revision}.json", data)
+        rows = []
         redactor = Redactor()
         ts = datetime.now(UTC).isoformat()
         for change in changes or [{}]:
             row = {"ts": ts, "revision": candidate.revision, "action": change.get("action", action), "by": by,
                    **{k: v for k, v in change.items() if k != "action" and v not in (None, "", {})}}
-            _append(root / "journal.jsonl", _redact(row, redactor))
-        _prune(root)
+            rows.append(redact_record(row, redactor))
+        history.commit(root, candidate.revision, rows, library=data)
+        with suppress(OSError):  # Retention is retried at the next revision.
+            _prune(root)
         return candidate
 
 
@@ -156,7 +170,7 @@ def snapshot(directory: Path, revision: int) -> Library:
     return parse(path.read_bytes())
 
 
-def rollback(directory: Path, to: int | None = None, *, by: str = "human") -> Library:
+def rollback(directory: Path, to: int | None = None, *, by: str = "human", expected_revision: int | None = None) -> Library:
     def restore(library: Library) -> list[Change]:
         target = library.revision - 1 if to is None else to
         if target >= library.revision:
@@ -174,11 +188,11 @@ def rollback(directory: Path, to: int | None = None, *, by: str = "human") -> Li
         # The mode is the operator's switch and changes only through configure; a rollback restores skills.
         library.skills = old.skills
         return [{"action": "rollback", "to": target}]
-    return mutate(directory, restore, action="rollback", by=by)
+    return mutate(directory, restore, action="rollback", by=by, expected_revision=expected_revision)
 
 
 def _human(directory: Path, skill_id: str, action: str, allowed: set[str] | None,
-           edit: Callable[[Skill, int], Change | None]) -> Library:
+           edit: Callable[[Skill, int], Change | None], expected_revision: int | None) -> Library:
     def apply(library: Library) -> list[Change]:
         skill = library.get(skill_id)
         if skill is None:
@@ -187,19 +201,19 @@ def _human(directory: Path, skill_id: str, action: str, allowed: set[str] | None
             raise invalid(f"Cannot {action} a {skill.status} skill", code="invalid_transition")
         change = edit(skill, experience_seq(directory))
         return [] if change is None else [{**change, "action": action}]
-    return mutate(directory, apply, action=action, by="human")
+    return mutate(directory, apply, action=action, by="human", expected_revision=expected_revision)
 
 
-def approve(directory: Path, skill_id: str) -> Library:
-    return _human(directory, skill_id, "approve", {"proposed"}, lambda s, seq: set_status(s, "trial", "approved", seq))
+def approve(directory: Path, skill_id: str, *, expected_revision: int | None = None) -> Library:
+    return _human(directory, skill_id, "approve", {"proposed"}, lambda s, seq: set_status(s, "trial", "approved", seq), expected_revision)
 
 
-def reject(directory: Path, skill_id: str) -> Library:
-    return _human(directory, skill_id, "reject", {"proposed"}, lambda s, seq: set_status(s, "retired", "rejected", seq))
+def reject(directory: Path, skill_id: str, *, expected_revision: int | None = None) -> Library:
+    return _human(directory, skill_id, "reject", {"proposed"}, lambda s, seq: set_status(s, "retired", "rejected", seq), expected_revision)
 
 
-def disable(directory: Path, skill_id: str) -> Library:
-    return _human(directory, skill_id, "disable", {"proposed", "trial", "active"}, lambda s, seq: set_status(s, "retired", "human", seq))
+def disable(directory: Path, skill_id: str, *, expected_revision: int | None = None) -> Library:
+    return _human(directory, skill_id, "disable", {"proposed", "trial", "active"}, lambda s, seq: set_status(s, "retired", "human", seq), expected_revision)
 
 
 def _lock(value: bool) -> Callable[[Skill, int], Change | None]:
@@ -211,15 +225,15 @@ def _lock(value: bool) -> Callable[[Skill, int], Change | None]:
     return edit
 
 
-def lock(directory: Path, skill_id: str) -> Library:
-    return _human(directory, skill_id, "lock", None, _lock(True))
+def lock(directory: Path, skill_id: str, *, expected_revision: int | None = None) -> Library:
+    return _human(directory, skill_id, "lock", None, _lock(True), expected_revision)
 
 
-def unlock(directory: Path, skill_id: str) -> Library:
-    return _human(directory, skill_id, "unlock", None, _lock(False))
+def unlock(directory: Path, skill_id: str, *, expected_revision: int | None = None) -> Library:
+    return _human(directory, skill_id, "unlock", None, _lock(False), expected_revision)
 
 
-def configure(directory: Path, mode: Mode) -> Library:
+def configure(directory: Path, mode: Mode, *, expected_revision: int | None = None) -> Library:
     def apply(library: Library) -> list[Change]:
         # Callers treat library.json as the on-switch, so configuring a fresh library always writes it.
         if library.settings.mode == mode and (Path(directory) / "library.json").exists():
@@ -227,4 +241,4 @@ def configure(directory: Path, mode: Mode) -> Library:
         previous = library.settings.mode
         library.settings.mode = mode
         return [{"action": "configure", "mode": mode, "from": previous}]
-    return mutate(directory, apply, action="configure", by="human")
+    return mutate(directory, apply, action="configure", by="human", expected_revision=expected_revision)

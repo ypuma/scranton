@@ -8,7 +8,7 @@ const PUBLIC = fileURLToPath(new URL('../../visualizer/public/', import.meta.url
 const CHROMATIC_NAMES = /\b(red|green|blue|yellow|orange|purple|violet|magenta|fuchsia|cyan|aqua|teal|lime|olive|navy|maroon|pink|brown|gold|indigo|crimson|coral|salmon|tomato|orchid|khaki|beige|tan|turquoise|chartreuse|plum|lavender|slategr[ae]y|steelblue|ivory|azure|aliceblue|ghostwhite|honeydew|mintcream|seashell|snow|linen|wheat)\b/gi;
 
 // Brand, surface and status colors live in the shell palette. Components consume the named tokens.
-const SHELL_TOKEN = /^\s*--(?:bg|panel(?:-2)?|fill(?:-hover)?|row-line|flash|line(?:-strong)?|text(?:-[234])?|bar|brand(?:-hover)?|on-brand|selection|lilac|hero-ink):[^;]+;/gm;
+const SHELL_TOKEN = /^\s*--(?:bg|panel(?:-2)?|fill(?:-hover)?|row-line|flash|line(?:-strong)?|text(?:-[234])?|bar|brand(?:-hover)?|on-brand|selection|lilac|composer):[^;]+;/gm;
 const STATUS_TONES = ['ok', 'bad', 'warn', 'run'];
 const STATUS_TOKEN = /^[ \t]*--(ok|bad|warn|run)(-bg|-line)?:[^;\n]+;[ \t]*$/gm;
 
@@ -102,12 +102,12 @@ test('the smallest text tone and every status tone keep 4.5:1 on the page and it
   }
 });
 
-test('the workspace uses distinct brand and navigation accents and a readable primary action', () => {
+test('the workspace uses distinct neutral brand and navigation tones and a readable primary action', () => {
   const css = readFileSync(path.join(PUBLIC, 'styles.css'), 'utf8');
   const value = name => new RegExp(`--${name}: (#[0-9a-f]{6});`).exec(css)[1];
   for (const name of ['brand', 'lilac']) {
     const channels = hexChannels(value(name).slice(1));
-    assert.ok(Math.max(...channels) - Math.min(...channels) >= 30);
+    assert.ok(Math.max(...channels) - Math.min(...channels) <= 10);
   }
   assert.notEqual(value('brand'), value('lilac'));
   assert.ok((luminance(value('brand')) + 0.05) / (luminance(value('on-brand')) + 0.05) >= 4.5);

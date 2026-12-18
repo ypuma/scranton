@@ -7,7 +7,7 @@ import {
   dependencyState, humanNeeded, customRoles, freshUsage, addUsage, countWritten, USAGE_POINTS_MAX, TOUCHED_MAX,
   checkView, TRIP_WORD, orchestrationLine,
 } from './state.js';
-import { stripBidi, formatDuration, runElapsed } from './format.js';
+import { stripBidi, formatDuration, runElapsed, formatClock } from './format.js';
 import { ROLE_LABEL, TERMINAL, lastWorkNode, stepper } from './pipeline-model.js';
 import { accessView } from './access.js';
 
@@ -57,9 +57,14 @@ export function parseLive(doc) {
   for (const [id, raw] of Object.entries(d.instances)) {
     const i = obj(raw);
     if (!i) continue;
+    const r = i.retry;
+    const retry = r && ['rate_limit', 'temporary'].includes(r.reason) && Number.isInteger(r.attempt) &&
+      r.attempt >= 2 && r.attempt <= 5 && stamp(str(r.until)) !== null
+      ? { attempt: r.attempt, until: r.until, reason: r.reason } : null;
     instances[id] = {
       agent: str(i.agent), phase: PHASES.includes(i.phase) ? i.phase : 'idle',
-      thinking: tailOf(i.thinking, i.thinkingCut), text: tailOf(i.text, i.textCut), updatedAt: str(i.updatedAt) || null,
+      ...(retry && { retry }), updatedAt: str(i.updatedAt) || null,
+      thinking: retry ? null : tailOf(i.thinking, i.thinkingCut), text: retry ? null : tailOf(i.text, i.textCut),
       // the block still being written ('thinking' | 'text'); null from a server that saves no thoughts
       open: i.open === 'thinking' || i.open === 'text' ? i.open : null,
     };
@@ -113,6 +118,11 @@ function said(activity, word) {
 
 // x: an instance or a role aggregate of the reducer state
 function teamLine(x, tail, gate) {
+  if (tail?.retry) {
+    const { reason, until, attempt } = tail.retry;
+    const cause = reason === 'rate_limit' ? 'Rate limited' : 'Provider unavailable';
+    return `${cause} · Attempt ${attempt} at ${formatClock(until)}`;
+  }
   if (x.tool) return toolLine(x.tool);
   switch (x.status) {
     case 'starting': return 'Starting';
@@ -253,7 +263,7 @@ function board(kind, cards, { notice = null, empty = '', note = '' } = {}) {
 export function teamBoard(state, agents = teamAgents(state)) {
   if (!state?.runId) return board('milestone', [], { empty: 'No run yet' });
   const lines = new Map(agents.map((a) => [a.id, a]));
-  const cards = (state.milestones ?? []).map((m) => {
+  const cards = (state.milestones ?? []).map((m, planIndex) => {
     const { column, word } = milestoneColumn(state, m);
     const mine = lanesOf(state).filter((i) => i.milestoneId === m.id);
     const dep = dependencyState(state, m);
@@ -261,7 +271,7 @@ export function teamBoard(state, agents = teamAgents(state)) {
     const check = column === 'done' || column === 'todo' ? null : checkView(m);
     return {
       id: m.id, title: m.title, column, state: word, loud: column === 'blocked' || word === 'blocked',
-      note: dependencyText(dep, m),
+      planIndex, dependsOn: m.dependsOn ?? [], note: dependencyText(dep, m),
       reason: failed ? m.lastReason : m.status !== 'passed' && m.status !== 'active' && m.status !== 'pending' ? str(m.lastReason) : '',
       // on the card of its milestone an instance is its role; which instance it is, is a hover away
       agents: m.status === 'active' ? mine.filter(isLive).map((i) => ({
@@ -336,7 +346,7 @@ export function pipelineBoard(run) {
     const attempt = lane?.attempt || (current ? s.progress.attempt : 0);
     const working = s.status === 'running' && column === 'in_progress' && (!lane || lane.state === 'running');
     return {
-      id: step.id, title: step.title, column, state: word, loud: column === 'blocked' || lane?.state === 'failed',
+      id: step.id, title: step.title, planIndex: i, files: step.files ?? [], column, state: word, loud: column === 'blocked' || lane?.state === 'failed',
       note: step.files?.length ? `${step.files.length} file${step.files.length === 1 ? '' : 's'}` : '',
       reason: column === 'blocked' ? str(s.failure?.message) : '',
       agents: working ? [{ id: 'implementer', status: 'working', line: lane ? 'Implementing in its own lane' : stepLine(s, step, i, steps.length) }] : [],
@@ -349,7 +359,9 @@ export function pipelineBoard(run) {
   let notice = null;
   if (s.status === 'awaiting_approval' && s.pending) {
     notice = { loud: true, text: s.pending.gate === 'plan' ? (s.pending.revision > 0 ? `The revised plan (revision ${s.pending.revision}) waits for your approval.` : 'The plan waits for your approval.') : 'The changes wait for your decision.' };
-  } else if (STOPPED.has(s.status)) notice = { loud: true, text: `The run is ${s.status}.` };
+  } else if (STOPPED.has(s.status)) {
+    notice = { loud: true, text: s.status === 'failed' ? 'The run failed.' : `The run is ${s.status}.` };
+  }
   const empty = TERMINAL.has(s.status) ? 'This run had no steps.' : 'Waiting for the plan...';
   // the engine only stores the exact done steps once a run has ended; until then they are derived from its events
   const derived = run.stepsDoneExact === false || (!Array.isArray(run.stepsDone) && !TERMINAL.has(s.status));
@@ -443,7 +455,13 @@ export function parseUsage(doc) {
     ts: str(p.ts) || null, tokens: count(p.tokens), cost: cost(p.cost),
     byAgent: Object.fromEntries(Object.entries(obj(p.byAgent) ?? {}).filter(([, a]) => obj(a)).map(([id, a]) => [stripBidi(id), { tokens: count(a.tokens), cost: cost(a.cost) }])),
   } : null)).filter(Boolean);
-  return { ...part(d), startedAt: str(d.startedAt) || null, byAgent, series, ...(d.estimated === true ? { estimated: true } : {}) };
+  const budget = Number.isSafeInteger(d.budgetTokens) && d.budgetTokens >= 0 ? {
+    charged: d.budgetTokens, cached: count(d.cachedInput), reserved: count(d.reservedTokens),
+    pending: count(d.reservedCalls), estimated: count(d.estimatedCalls),
+    maxTokens: Number.isSafeInteger(d.maxTotalTokens) && d.maxTotalTokens >= 0 ? d.maxTotalTokens : null,
+    maxCalls: Number.isSafeInteger(d.maxCalls) && d.maxCalls >= 0 ? d.maxCalls : null,
+  } : null;
+  return { ...part(d), ...(budget ? { budget } : {}), startedAt: str(d.startedAt) || null, byAgent, series, ...(d.estimated === true ? { estimated: true } : {}) };
 }
 
 // The same fold as the reducer's for a pipeline run whose server sends no usage: its llm_call events, tokens only.
@@ -466,19 +484,19 @@ export function foldCalls(usage, events) {
 // What a chat has used: the listed runs that report it, with the run on screen counted as it stands now.
 // rows: [{ runId, usage: { tokens, cost } | null }]. -> { tokens, cost, runs, of, estimated } | null (no total)
 function chatTotal(rows, runId, current) {
-  const others = (rows ?? []).filter((r) => r && r.runId !== runId);
+  const others = (rows ?? []).filter((r) => r && !r.simulated && r.runId !== runId);
   const known = others.filter((r) => obj(r.usage));
   if ((others.length && !known.length) || (!known.length && !current)) return null;
   const all = [...known.map((r) => r.usage), ...(current ? [current] : [])];
   return {
-    tokens: all.reduce((n, u) => n + count(u.tokens), 0), cost: all.some((u) => typeof u.cost === 'number') ? all.reduce((n, u) => n + count(u.cost), 0) : null,
+    tokens: all.reduce((n, u) => n + count(u.tokens), 0), cost: all.every((u) => typeof u.cost === 'number') ? all.reduce((n, u) => n + count(u.cost), 0) : null,
     runs: all.length, of: others.length + (current ? 1 : 0), estimated: all.some((u) => u.estimated === true),
   };
 }
 
 // usage: contract section 2 shape. names(id) -> what an agent is called. order: agent ids in display order.
 // full(id) -> the name in full, where names says it short for a table column.
-function usageView(usage, { rows = [], runId = null, names = (id) => id, full = names, order = [], total = null, estimated = false, costSeries = true } = {}) {
+function usageView(usage, { rows = [], runId = null, names = (id) => id, full = names, order = [], total = null, estimated = false, costSeries = true, simulated = false } = {}) {
   const u = usage ?? freshUsage();
   const run = {
     cost: total ? total.cost : u.cost, tokens: total?.tokens ?? u.tokens, input: total?.input ?? u.input, output: total?.output ?? u.output,
@@ -493,31 +511,36 @@ function usageView(usage, { rows = [], runId = null, names = (id) => id, full = 
   });
   let last = stamp(u.startedAt);
   const series = u.series.map((p) => {
+    if (u.budget && !p.ts) return { at: null };
     last = stamp(p.ts) ?? last;
     return { at: last, tokens: p.tokens, cost: costSeries ? p.cost : null, by: p.byAgent };
   }).filter((p) => p.at !== null);
   const started = Boolean(runId) || run.calls > 0;
   return {
-    run, agents, series, shareMetric: byCost ? 'cost' : 'tokens',
+    run, agents, series, ...(u.budget ? { budget: u.budget } : {}), shareMetric: byCost ? 'cost' : 'tokens',
     startedAt: stamp(u.startedAt) ?? series[0]?.at ?? null, hasCost: run.cost !== null,
     costSeries: series.some((p) => p.cost !== null),
-    chat: chatTotal(rows, runId, started ? { tokens: run.tokens, cost: run.cost, estimated: run.estimated } : null),
+    ...(simulated && { simulated: true }),
+    chat: chatTotal(rows, runId, started && !simulated ? { tokens: run.tokens, cost: run.cost, estimated: run.estimated } : null),
   };
 }
 
 export function teamUsage(state, runs = []) {
   const order = [...AGENT_IDS, ...customRoles(state).map((r) => r.id)];
-  return usageView(state?.usage, { rows: runs, runId: state?.runId ?? null, names: (id) => shortName(id, state), full: (id) => displayName(id, state), order });
+  const simulated = state?.execution?.simulated || runs?.some(r => r?.runId === state?.runId && r?.simulated);
+  return usageView(state?.usage, { rows: runs, simulated, runId: state?.runId ?? null, names: (id) => shortName(id, state), full: (id) => displayName(id, state), order });
 }
 
 // run.usage: parseUsage of the response; run.calls: foldCalls of its llm_call events, for a server without usage.
-// The run total is the engine's own (status.usage) wherever the points carry no cost.
+// Current servers reconcile completed usage and outstanding reservations. Only
+// use the older status total when there is no such ledger projection.
 export function pipelineUsage(run, list = null) {
   const s = run?.status ?? null;
   const reported = run?.usage ?? null;
   const exact = Boolean(reported) && reported.cost !== null && reported.series.every((p) => p.cost !== null);
-  const total = s?.usage && !exact ? { cost: s.usage.cost, tokens: s.usage.inputTokens + s.usage.outputTokens, input: s.usage.inputTokens, output: s.usage.outputTokens, calls: s.usage.calls } : null;
+  const total = s?.usage && !reported?.budget && !exact ? { cost: s.usage.cost, tokens: s.usage.inputTokens + s.usage.outputTokens, input: s.usage.inputTokens, output: s.usage.outputTokens, calls: s.usage.calls } : null;
   return usageView(reported ?? run?.calls ?? null, {
+    simulated: s?.simulated || list?.runs?.some(r => r?.runId === run?.runId && r?.simulated),
     rows: list?.runs ?? [], runId: run?.runId ?? null, names: (id) => own(ROLE_LABEL, id) ?? id, order: Object.keys(ROLE_LABEL), total,
     // the engine prices its calls from a table: its total is an estimate
     estimated: Boolean(total) && total.cost !== null, costSeries: Boolean(reported),
@@ -535,7 +558,9 @@ export function teamRunView({ state, live = null, runs = [], now = Date.now() } 
   const board = teamBoard(state, agents);
   return {
     runId: state?.runId ?? null, live: going, agents, board, usage: teamUsage(state, runs), outcome: going ? null : teamOutcome(state, board),
-    written: countWritten(state), access: accessView(state),
+    ...(state?.integrated && { integrated: state.integrated }),
+    ...(state?.writtenLimited && { writtenLimited: true }),
+    written: countWritten(state), access: accessView(state), directAnswer: state?.reply?.kind === 'answer',
   };
 }
 
@@ -564,7 +589,14 @@ export function pipelineRunView({ run = null, list = null, now = Date.now() } = 
   const going = Boolean(run?.status) && !TERMINAL.has(run.status.status);
   const tails = going && run.liveText ? liveTails({ doc: { ...run.liveText, runId: run.liveText.runId ?? run.runId }, at: run.liveAt ?? now }, run.runId, now) : null;
   const board = pipelineBoard(run);
-  return { runId: run?.runId ?? null, live: going, agents: pipelineAgents(run, tails), board, usage: pipelineUsage(run, list), outcome: going ? null : pipelineOutcome(run, board) };
+  const reply = run?.status?.reply ?? run?.events?.find(e => e.type === 'run_reply')?.data
+    ?? list?.runs?.find(r => r.runId === run?.runId)?.reply;
+  return {
+    runId: run?.runId ?? null, live: going, agents: pipelineAgents(run, tails), board, usage: pipelineUsage(run, list),
+    outcome: going ? null : pipelineOutcome(run, board), directAnswer: reply?.kind === 'answer', plan: run?.plan ?? null,
+    approval: run?.status?.status === 'awaiting_approval',
+    pendingGate: run?.status?.pending?.gate,
+  };
 }
 
 // ------------------------------------------------------------ what the rail says in one line

@@ -26,7 +26,13 @@ for (const shutdown of ['exit', 'stop', 'close']) test(`controller settles exite
   const dir = await fs.mkdtemp(path.join(base, 'pipes-'));
   const pidFile = path.join(dir, 'pid');
   const shell = path.join(dir, 'shell.cjs');
+  const hive = path.join(dir, 'hive');
   await fs.writeFile(shell, `const {spawn}=require('node:child_process');
+    const root = ${JSON.stringify(path.join(hive,'control'))};
+    const owner = JSON.parse(require('node:fs').readFileSync(root+'/owner.json'));
+    require('node:fs').writeFileSync(root+'/heartbeat.json', JSON.stringify({
+      v:1, runId:owner.runId, instance:owner.instance, pid:process.pid, at:new Date().toISOString()
+    }));
     const child=spawn(process.execPath,['-e',${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);`)}],{detached:true,stdio:['ignore','inherit','inherit']});
     child.unref();process.exit(0);`);
   let child, control;
@@ -38,7 +44,6 @@ for (const shutdown of ['exit', 'stop', 'close']) test(`controller settles exite
     await control?.close();
     await fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
-  const hive = path.join(dir, 'hive');
   control = createControl({ hive, workspace: dir, auth: { close() {} }, runner(_exe, _args, options) {
     child = spawn(process.execPath, [shell], options);
     return child;
@@ -58,8 +63,10 @@ for (const shutdown of ['exit', 'stop', 'close']) test(`controller settles exite
   assert.equal(control.snapshot().run, null, 'exit must not wait forever for inherited pipes');
   assert.equal(child.stdout.destroyed, true);
   assert.equal(child.stderr.destroyed, true);
+  await control.recoverGone();
   assert.ok(readRunLease(hive), 'pipe cleanup is not proof that descendants stopped');
   assert.equal(control.snapshot().recoveryRequired, true);
+  assert.match(control.snapshot().orphan.recoveryError, /cleanup.*unverified/);
   assert.equal(control.snapshot().lastExit.exitCode, 0);
   assert.match(control.snapshot().lastExit.outputTail, /descendant cleanup is unverified/);
   await closing;

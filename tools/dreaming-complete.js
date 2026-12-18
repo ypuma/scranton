@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { createCompletionClient, completionUsage, completionError } from './completion-client.js';
+import { createCompletionClient, completionUsage, completionError, visibleOutputGuard } from './completion-client.js';
 export { validateCompletionPayload as validateDreamingPayload } from './completion-client.js';
 import { pathToFileURL } from 'node:url';
 import { validateDreamingRequest, validateDreamingResult } from '../src/core/dreaming-completion.js';
@@ -12,24 +12,34 @@ export async function runDreamingCompletion(input, { env = process.env, clientFa
   try {
     const request = validateDreamingRequest(input);
     client = await clientFactory(request.model, request.maxOutputTokens);
+    const maxTokens = Math.min(request.maxOutputTokens, client.model.maxTokens || Infinity);
+    const guard = visibleOutputGuard(client, maxTokens);
     const stream = client.llm.stream(client.model, { systemPrompt: request.system,
       messages: [{ role: 'user', content: request.user }], tools: [] },
-    { maxTokens: request.maxOutputTokens, timeoutMs: request.timeoutMs, signal: controller.signal });
+    { maxTokens, timeoutMs: request.timeoutMs, signal: controller.signal });
     let final, started = false, events = 0, bytes = 0;
     for await (const event of stream) {
-      const size = Buffer.byteLength(JSON.stringify(event));
+      // partial and *_end.content repeat the accumulated answer. Charge the
+      // incoming frame and check the complete message once, including metadata.
+      const { partial, message: terminal, content, ...frame } = event;
+      const size = Buffer.byteLength(JSON.stringify(frame));
       bytes += size;
-      if (++events > 16384 || size > 32768 || bytes > 8 * 1024 * 1024 || final ||
+      if (terminal) bytes += Buffer.byteLength(JSON.stringify(terminal));
+      if (++events > 16384 || size > 32768 || bytes > 8 * 1024 * 1024 || guard(event) || final ||
           !['start', 'text_start', 'text_delta', 'text_end', 'thinking_start', 'thinking_delta', 'thinking_end', 'done'].includes(event.type)) throw Error();
       if (event.type === 'start') {
         if (started) throw Error();
         started = true;
       } else if (!started) throw Error();
-      const message = event.message ?? event.partial;
-      if (!message || message.role !== 'assistant' || !Array.isArray(message.content) ||
-          message.content.some((block) => !block || !['text', 'thinking'].includes(block.type) ||
-            (block.type === 'text' ? typeof block.text !== 'string' : typeof block.thinking !== 'string')) ||
-          message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n').length > REFLECTION_SIZE.outputChars) throw Error();
+      const message = terminal ?? partial;
+      if (message?.role !== 'assistant' || !Array.isArray(message.content)) throw Error();
+      let chars = 0, lines = 0;
+      for (const block of message.content) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          chars += block.text.length + (lines++ ? 1 : 0);
+          if (chars > REFLECTION_SIZE.outputChars) throw Error();
+        } else if (block?.type !== 'thinking' || typeof block.thinking !== 'string') throw Error();
+      }
       if (event.type === 'done') {
         if (event.reason !== 'stop' || message.stopReason !== 'stop') throw Error();
         final = message;
@@ -42,12 +52,12 @@ export async function runDreamingCompletion(input, { env = process.env, clientFa
     }).join('\n');
     const usage = completionUsage(final.usage);
     if (usage && final.usage.cost?.totalFromProvider === true && Number.isFinite(final.usage.cost.total) && final.usage.cost.total >= 0) usage.costUsd = final.usage.cost.total;
-    return validateDreamingResult({ text, usage }, request.maxOutputTokens);
+    return validateDreamingResult({ text, usage }, maxTokens);
   } catch (error) { throw new Error(completionError(error, env)); }
   finally {
     controller.abort();
     try { await client?.close(); }
-    catch (error) { throw new Error(completionError(error, env)); }
+    catch (error) { process.stderr.write(completionError(error, env) + '\n'); }
   }
 }
 

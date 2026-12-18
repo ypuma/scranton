@@ -64,13 +64,13 @@ export function approvalsProbe(panel, page$) {
     approvals: part('approvals', { get hidden() { return panel.snapshot().cards.length === 0; } }),
     'approvals-list': part('approval-list', { get children() { return panel.snapshot().cards.map((c) => card(c.key)); } }),
   };
-  // focus as the island moves it: the first answer button of the card the store names
+  // focus as the island moves it: the card the store names
   let seen = panel.snapshot().focus.seq;
   panel.subscribe(() => {
     const f = panel.snapshot().focus;
     if (f.seq === seen) return;
     seen = f.seq;
-    if (f.to) card(f.to).children.find((n) => n.className === 'hitl-actions').children.find((b) => !b.hidden)?.focus();
+    if (f.to) card(f.to).focus();
   });
   return (id) => els[id] ?? page$(id);
 }

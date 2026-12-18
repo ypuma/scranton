@@ -473,3 +473,384 @@ test('reflection status names why it failed and notes dropped changes', async (t
   assert.ok(ready.reflection.limitations.includes('Some proposed changes were invalid and dropped.'));
   assert.equal(mixed.api.applyProposal(ready.reflection.proposal.id).reflection.memory.length, 1);
 });
+
+test('faulty rollback cannot discard a pending proposal or publish an uncommitted projection', async (t) => {
+  const f = fixture(t);
+  f.api.configure({ reflectionModel: 'fake/model' });
+  const ready = await f.api.propose();
+  const names = ['state.json', 'DREAMS.md', 'MEMORY.md', 'NOTES.md', 'proposal.json'];
+  const snapshot = () => names.map((name) => fs.readFileSync(path.join(f.dir, name), 'utf8'));
+  const before = snapshot(), rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', function (a, b) {
+    if (path.basename(b) === 'state.json') throw Error('failed commit');
+    return rename.call(this, a, b);
+  });
+  assert.throws(() => f.api.rollback(), statusCode(409));
+  fault.mock.restore();
+  assert.deepEqual(createDreaming(f.options).status(), ready);
+  assert.deepEqual(snapshot(), before);
+});
+
+test('failed reflection lease construction retains no marker from this attempt', (t) => {
+  const f = fixture(t), sync = fs.fsyncSync;
+  let call = 0;
+  const fault = t.mock.method(fs, 'fsyncSync', function (fd) {
+    if (++call === 2) throw Error('disk full');
+    return sync.call(this, fd);
+  });
+  assert.throws(() => f.api.propose({ model: 'fake/model' }), statusCode(409));
+  fault.mock.restore();
+  assert.equal(fs.existsSync(path.join(f.dir, '.reflection-job')), false);
+  assert.equal(f.api.configure({ enabled: true }).enabled, true);
+});
+
+for (const name of ['DREAMS.md', 'NOTES.md', 'MEMORY.md', 'proposal.json', '.owner-lock']) {
+  test('commit is authoritative when a later ' + name + ' update fails', async (t) => {
+    const f = fixture(t);
+    const ready = await f.api.propose({ model: 'fake/model' });
+    const fn = name.endsWith('.md') ? 'renameSync' : 'unlinkSync', original = fs[fn];
+    let injected = false;
+    const fault = t.mock.method(fs, fn, function (...args) {
+      if (path.basename(args.at(-1)) === name) { injected = true; throw Error('private disk diagnostic'); }
+      return original.apply(this, args);
+    });
+    const applied = f.api.applyProposal(ready.reflection.proposal.id);
+    fault.mock.restore();
+    assert.equal(injected, true);
+    assert.equal(applied.reflection.memory.length, 1);
+    assert.ok(applied.cleanupWarning);
+    assert.doesNotMatch(applied.cleanupWarning, /private/);
+    const next = createDreaming(f.options);
+    assert.equal(next.status().revision, applied.revision);
+    assert.equal(next.rollback().reflection.memory.length, 0);
+  });
+}
+
+test('invalid model JSON records valid token usage without echoing the provider reply', async (t) => {
+  const usage = { inputTokens: 71, outputTokens: 19, costUsd: 0.02 };
+  const f = fixture(t, async () => ({ text: 'PRIVATE BODY', usage }));
+  const failed = await f.api.propose({ model: 'fake/model' });
+  assert.equal(failed.reflection.state, 'failed');
+  assert.deepEqual(failed.reflection.usage, usage);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE BODY/);
+  const retry = createDreaming({ ...f.options, completeReflection: async () => ({ text: output(), usage: { ...usage, private: 'PRIVATE' } }) });
+  assert.equal((await retry.propose({ model: 'fake/model' })).reflection.usage, null);
+  assert.equal(retry.status().reflection.usage, null);
+});
+
+test('legacy defaults do not consume the last undo or trigger a write', (t) => {
+  const f = fixture(t);
+  f.api.configure({ enabled: true });
+  const file = path.join(f.dir, 'state.json'), record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete record.settings.reflectionEnabled;
+  delete record.settings.reflectionTimeoutSeconds;
+  const original = JSON.stringify(record);
+  fs.writeFileSync(file, original);
+  f.api.configure({ reflectionEnabled: false, reflectionTimeoutSeconds: 60 });
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(f.api.rollback().enabled, false);
+});
+
+test('a concurrent review during collection invalidates the first request before it spends any tokens', async (t) => {
+  const f = fixture(t);
+  await f.api.propose({ model: 'fake/model' });
+  const file = path.join(f.dir, 'state.json'), pending = fs.readFileSync(file);
+  const previous = JSON.parse(pending);
+  previous.reflection = emptyReflection();
+  fs.writeFileSync(file, JSON.stringify(previous));
+  let calls = 0;
+  const race = createDreaming({ ...f.options,
+    collectReflection: () => { fs.writeFileSync(file, pending); return f.options.collectReflection(); },
+    completeReflection: async () => { calls++; return { text: output(), usage: null }; } });
+  try { assert.throws(() => race.propose({ model: 'fake/model' }), statusCode(409)); }
+  finally { await race.close(); }
+  assert.equal(calls, 0);
+  assert.deepEqual(fs.readFileSync(file), pending);
+});
+
+test('stale cancel cannot abort a newer job and a second process can request cancellation before a fast reply', async (t) => {
+  const slow = Promise.withResolvers();
+  const f = fixture(t, () => slow.promise);
+  const other = createDreaming(f.options);
+  const stale = other.status();
+  const pending = f.api.propose({ model: 'fake/model' });
+  await Promise.resolve();
+  try {
+    assert.throws(() => other.cancelReflection(stale.revision), statusCode(412));
+    const running = other.status();
+    const requested = other.cancelReflection(running.revision);
+    assert.equal(requested.cancelRequested, true);
+    assert.equal(requested.reflection.state, 'running');
+  } finally { slow.resolve({ text: output(), usage: null }); await pending; }
+  const done = other.status();
+  assert.equal(done.reflection.state, 'cancelled');
+  assert.equal(done.reflection.proposal, null);
+  assert.ok(!done.cancelRequested);
+});
+
+test('failed reflection is never rebilled by the scheduler, even after other inputs', async (t) => {
+  let calls = 0;
+  const f = fixture(t, async () => ({ text: ++calls === 2 ? output([]) : 'invalid', usage: { inputTokens: 10, outputTokens: 2 } }));
+  const model = 'fake/model';
+  f.api.configure({ enabled: true, reflectionEnabled: true, reflectionModel: model });
+  assert.equal((await f.api.propose()).reflection.state, 'failed');
+  f.signals([{ ...signal(), id: digest('later') }]);
+  assert.equal((await f.api.propose({ model }, f.api.status().revision, true)).reflection.state, 'idle');
+  f.signals([signal()]);
+  assert.throws(() => f.api.propose({ model }, f.api.status().revision, true), statusCode(409));
+  assert.equal(calls, 2);
+  assert.equal((await f.api.propose()).reflection.state, 'failed');
+  assert.equal(calls, 3);
+  assert.throws(() => f.api.propose(), statusCode(409));
+});
+
+test('a concurrent reject during an unlocked read does not look like permanent corruption', async (t) => {
+  const f = fixture(t), ready = await f.api.propose({ model: 'fake/model' });
+  const reader = createDreaming(f.options);
+  const original = fs.readSync;
+  let changed = false;
+  t.mock.method(fs, 'readSync', function (fd, bytes, ...args) {
+    const n = original.call(this, fd, bytes, ...args);
+    if (!changed && n && String(bytes).includes('"state":"ready"')) {
+      changed = true;
+      f.api.rejectProposal(ready.reflection.proposal.id);
+    }
+    return n;
+  });
+  assert.equal(reader.status().reflection.state, 'idle');
+  assert.ok(changed);
+});
+
+test('a completed job observed while reading running state is not reported as interrupted', async (t) => {
+  const f = fixture(t);
+  const ready = await f.api.propose({ model: 'fake/model' });
+  const file = path.join(f.dir, 'state.json'), settled = fs.readFileSync(file);
+  const record = JSON.parse(settled);
+  Object.assign(record.reflection, { state: 'running', finishedAt: null, proposal: null });
+  fs.writeFileSync(file, JSON.stringify(record));
+  const original = fs.readSync;
+  let changed = false;
+  t.mock.method(fs, 'readSync', function (fd, bytes, ...args) {
+    const n = original.call(this, fd, bytes, ...args);
+    if (!changed && n && String(bytes).includes('"state":"running"')) {
+      changed = true;
+      fs.writeFileSync(file + '.new', settled);
+      fs.renameSync(file + '.new', file);
+    }
+    return n;
+  });
+  assert.equal(f.api.status().reflection.state, 'ready');
+  assert.equal(f.api.status().revision, ready.revision);
+  assert.ok(changed);
+});
+
+test('a model reply arriving on time survives a contended state commit past the transport deadline', async (t) => {
+  const { tryFileGate } = await import('../../../src/core/sqlite-gate.js');
+  const { checkPath } = await import('../../../src/core/dreaming/storage.js');
+  const f = fixture(t, async () => ({ text: output(), usage: null }));
+  const model = 'fake/model';
+  f.api.configure({ reflectionTimeoutSeconds: 10 });
+  const gate = path.join(f.options.dataDir, '.project-gates/project/.owner-lock.sqlite');
+  const clock = t.mock.method(performance, 'now', () => 1000);
+  const work = f.api.propose({ model });
+  clock.mock.mockImplementation(() => 10900); // Reply at 9.9 s, with 0.1 s left on the call.
+  const release = tryFileGate(gate, checkPath);
+  assert.ok(release);
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.mock.mockImplementation(() => 11001);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  } finally { release(); clock.mock.restore(); }
+  assert.equal((await work).reflection.state, 'ready');
+});
+
+test('unknown or partial leases fail closed with recovery guidance, never PID-based deletion', (t) => {
+  const f = fixture(t);
+  f.api.configure({ enabled: true });
+  for (const name of ['.owner-lock', '.reflection-job']) {
+    const file = path.join(f.dir, name);
+    for (const text of ['', '{"v":', '{"pid":999999,"token":"old"}']) {
+      fs.writeFileSync(file, text);
+      assert.equal(f.api.status().state, 'busy');
+      assert.throws(() => f.api.configure({ enabled: false }), { status: 409, code: 'DREAMS_LOCK_UNRECOGNIZED' });
+      assert.equal(fs.readFileSync(file, 'utf8'), text);
+      fs.unlinkSync(file);
+    }
+  }
+});
+
+test('timer and launch checks do not read evidence or perform project scans for idle disabled projects', (t) => {
+  const f = fixture(t);
+  let scans = 0;
+  const dream = createDreaming({ ...f.options, isBusy: () => { scans++; return false; } });
+  assert.equal(dream.schedule().enabled, false);
+  dream.interruptForRun();
+  assert.equal(scans, 0);
+  assert.equal(fs.existsSync(f.dir), false);
+  assert.equal(dream.status().state, 'idle');
+  assert.equal(scans, 1);
+});
+
+test('unsupported hard links retain exclusive legacy-compatible markers and clean partial writes', async (t) => {
+  const f = fixture(t);
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(Error('no hard links'), { code: 'ENOTSUP' }); });
+  const slow = Promise.withResolvers();
+  const api = createDreaming({ ...f.options, completeReflection: () => slow.promise });
+  const pending = api.propose({ model: 'fake/model' });
+  try {
+    const file = path.join(f.dir, '.reflection-job');
+    assert.throws(() => fs.closeSync(fs.openSync(file, 'wx')), { code: 'EEXIST' });
+    assert.equal(f.api.status().reflection.state, 'running');
+    assert.throws(() => f.api.configure({ enabled: true }), statusCode(409));
+  } finally { slow.resolve({ text: output(), usage: null }); }
+  assert.equal((await pending).reflection.state, 'ready');
+  assert.equal(fs.existsSync(path.join(f.dir, '.reflection-job')), false);
+});
+
+const reportOptions = { model: 'fake/model', at, usage: null, base: digest('base') };
+const report = (ops, memory = []) => reduceOutputReport(output(ops), memory, input(), reportOptions);
+const removeNotes = (...targetIds) => add({ action: 'remove', targetIds, type: null, title: null, text: null, evidence: [] });
+const notes = (n) => Array.from({ length: n }, (_, i) => ({ ...reduce(output()).operations[0].after, id: 'existing' + i }));
+
+test('final capacity retains supported changes without dropping existing memory or relaxing strict apply', () => {
+  const full = notes(16), remove = removeNotes(full[0].id), next = add({ title: 'Another note' });
+  assert.equal(report([add(), remove], full).proposal.operations.length, 2);
+  const { proposal, dropped } = report([remove, add(), next], full);
+  assert.equal(dropped, 1);
+  assert.deepEqual(proposal.operations.map((o) => o.action), ['remove', 'add']);
+  const memory = applyOperations(full, proposal);
+  assert.equal(memory.length, 16);
+  assert.deepEqual(memory.slice(0, -1), full.slice(1));
+  assert.equal(memory.at(-1).title, add().title);
+  assert.throws(() => normalizeOutput(JSON.parse(output([remove, add(), next])), full, input(), reportOptions));
+  assert.throws(() => report([next], full));
+});
+
+test('one duplicate in a paid reply cannot discard distinct grounded additions', () => {
+  const old = applyOperations([], reduce(output())), next = add({ title: 'Independent' });
+  const a = report([add(), next], old);
+  assert.equal(a.dropped, 1);
+  assert.equal(a.proposal.operations[0].title, 'Independent');
+  const b = report([add(), add(), next]);
+  assert.equal(b.dropped, 1);
+  assert.equal(b.proposal.operations.length, 2);
+  assert.throws(() => normalizeOutput(JSON.parse(output([add(), add()])), [], input(), reportOptions));
+});
+
+test('duplicate targets prefer the largest independent reviewable subset and break ties in model order', () => {
+  const mem = notes(3);
+  const merge = add({ action: 'replace', targetIds: mem.map((n) => n.id) });
+  const one = (i) => add({ action: 'replace', title: 'Replacement ' + i, targetIds: [mem[i].id] });
+  const result = report([merge, one(0), one(1), one(2), removeNotes(mem[0].id)], mem);
+  assert.equal(result.dropped, 2);
+  assert.deepEqual(result.proposal.operations.map((op) => op.title), [0, 1, 2].map((i) => one(i).title));
+  assert.equal(applyOperations(mem, result.proposal).length, 3);
+});
+
+test('UTF-8 byte pressure keeps two fitting notes ahead of one large addition', () => {
+  const mem = notes(14).map((n) => ({ ...n, text: '界'.repeat(200) }));
+  const large = add({ title: 'Large', text: '界'.repeat(400) });
+  const small = [add({ title: 'A', text: 'Keep A' }), add({ title: 'B', text: 'Keep B' })];
+  const size = (n) => Buffer.byteLength(JSON.stringify(n));
+  const smallAfter = applyOperations([], report(small).proposal);
+  const space = 16384 - size([...mem, ...smallAfter]);
+  assert.ok(space > 0);
+  for (const n of mem) n.text += 'x'.repeat(Math.floor(space / mem.length));
+  const result = report([large, ...small], mem);
+  assert.equal(result.dropped, 1);
+  assert.deepEqual(result.proposal.operations.map((o) => o.title), ['A', 'B']);
+  assert.ok(size(applyOperations(mem, result.proposal)) <= 16384);
+});
+
+test('different spellings of the same grounded quote cannot create a proposal that fails strict revalidation', () => {
+  const duplicate = add({ evidence: [add().evidence[0], { ...add().evidence[0], quote: 'use offline tests' }] });
+  const valid = add({ title: 'Valid' });
+  const result = report([duplicate, valid]);
+  assert.equal(result.dropped, 1);
+  assert.deepEqual(result.proposal.operations.map((o) => o.title), ['Valid']);
+});
+
+test('provider sees the cost of each grounded quote and real remaining capacity, never raw source paths', async () => {
+  const { modelInput, systemPrompt } = await import('../../../src/core/dreaming/reflection.js');
+  const signal3 = signal();
+  signal3.sources = Array.from({ length: 3 }, (_, i) => ({ path: 'example/' + i, sha256: digest(String(i)) }));
+  const mem = notes(1), provided = collectInput({ signals: [signal3], limitations: [] }, () => true);
+  const { user, input: shown } = modelInput(mem, provided);
+  const request = JSON.parse(user);
+  assert.equal(request.signals[0].refs, 3);
+  assert.match(systemPrompt, /refs/);
+  assert.deepEqual([request.freeNotes, request.freeBytes], [15, 16384 - Buffer.byteLength(JSON.stringify(mem))]);
+  assert.ok(!user.includes('example/'));
+  assert.equal(reduce(output(), mem, shown).operations[0].evidence.length, 3);
+  assert.throws(() => reduce(output([add({ evidence: [add().evidence[0], { signalId: signal3.id, quote: 'offline' }] })]), mem, shown));
+});
+
+test('prefixes respect emoji boundaries as well as redaction when a request fills the wire budget', async (t) => {
+  const { modelInput, systemPrompt } = await import('../../../src/core/dreaming/reflection.js');
+  const mem = notes(16).map((n) => ({ ...n, text: 'abcdefg😀'.repeat(44) }));
+  const supplied = collectInput({ signals: Array.from({ length: 8 }, (_, i) => ({
+    ...signal(), id: 'source' + i, runId: digest('run' + (i >> 1)), text: '😀x'.repeat(410)
+  })), limitations: [] }, () => true);
+  const stringify = JSON.stringify;
+  let probes = 0;
+  t.mock.method(JSON, 'stringify', function (value, ...args) {
+    if (value?.signals && value?.memory) probes++;
+    return stringify.call(this, value, ...args);
+  });
+  const projected = modelInput(mem, supplied);
+  assert.ok(systemPrompt.length + projected.user.length <= REFLECTION_SIZE.inputChars);
+  assert.ok(probes <= 12, probes + ' serialized attempts');
+  for (const { text } of projected.input.signals) assert.ok(text.isWellFormed());
+  assert.equal(boundedRedact('Keep 😀!', 6), 'Keep ');
+});
+
+test('legacy v1 notes remain valid but newly recognized secret formats stay out of provider requests', async () => {
+  const { validateNotes, modelInput } = await import('../../../src/core/dreaming/reflection.js');
+  const mem = notes(1);
+  mem[0].title = 'DB_PASSWORD=hidden-old';
+  mem[0].text = '{"password":"hidden-new"}';
+  validateNotes(mem);
+  assert.doesNotMatch(modelInput(mem, input()).user, /hidden-old|hidden-new/);
+  assert.equal(mem[0].title, 'DB_PASSWORD=hidden-old');
+});
+
+test('equivalent notes cannot outvote a real merge, trigger empty reviews or turn into an orphan removal', () => {
+  const originals = [add({ title: 'A' }), add({ title: 'B' })], mem = applyOperations([], report(originals).proposal);
+  const copies = originals.map((op, i) => ({ ...op, action: 'replace', targetIds: [mem[i].id] }));
+  const merge = add({ action: 'replace', title: 'Merge', targetIds: mem.map((n) => n.id) });
+  const later = { ...reportOptions, at: '2026-11-16T12:00:00.000Z' };
+  const propose = (ops) => reduceOutputReport(output(ops), mem, input(), later);
+  const combined = propose([merge, ...copies]);
+  assert.deepEqual(combined.proposal.operations.map((op) => op.title), ['Merge']);
+  for (const ops of [copies, [originals[0]], [originals[0], removeNotes(mem[0].id)]]) {
+    assert.equal(propose(ops).proposal, null);
+  }
+  assert.equal(normalizeOutput(JSON.parse(output(copies)), mem, input(), later).operations.length, 2, 'old v1 pending proposals still revalidate');
+});
+
+test('case-insensitive quotes retain original offsets after Unicode case expansion', () => {
+  const s = signal(); s.text = 'İyi. Prefer npm.';
+  const op = add({ evidence: [{ signalId: s.id, quote: 'prefer npm.' }] });
+  const supplied = collectInput({ signals: [s], limitations: [] }, () => true);
+  assert.equal(reduce(output([op]), [], supplied).operations[0].evidence[0].quote, 'Prefer npm.');
+  assert.throws(() => normalizeOutput(JSON.parse(output([op])), [], supplied, reportOptions));
+});
+
+test('unrelated run boundaries are distinguishable without exposing run IDs or provenance', async () => {
+  const { modelInput } = await import('../../../src/core/dreaming/reflection.js');
+  const build = (assignment) => modelInput([], collectInput({ signals: assignment.map((run, i) => ({
+    ...signal(), id: 'item-' + i, runId: digest('run-' + run), role: ['user', 'assistant', 'outcome'][i]
+  })), limitations: [] }, () => true)).user;
+  const a = build([1, 1, 2]), b = build([1, 2, 2]);
+  assert.notEqual(a, b);
+  assert.deepEqual(JSON.parse(a).signals.map((s) => s.run ?? null), [1, null, 2]);
+  assert.deepEqual(JSON.parse(b).signals.map((s) => s.run ?? null), [1, 2, null]);
+  for (const id of ['run-1', 'run-2', 'source']) assert.ok(!a.includes(digest(id)));
+});
+
+test('under storage pressure a neutral add and remove pair cannot become a deletion', () => {
+  const mem = applyOperations([], reduce(output()));
+  const ops = [removeNotes(mem[0].id), add()];
+  const partial = reduceOutputReport(output(ops), mem, input(), { ...reportOptions, room: { full: 1500, partial: 1400 } });
+  assert.equal(partial.proposal, null);
+});

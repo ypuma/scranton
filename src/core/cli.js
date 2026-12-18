@@ -11,9 +11,12 @@ import { saveAgent } from './agents-config.js';
 import { agentCatalog } from './prompts.js';
 import { Orchestrator } from './orchestrator.js';
 import * as agentRuntime from './agent/index.js';
+import { parseAgentIdentity, inAgentScope } from './agent/identity.js';
+import { runInterrupted, submitApproval } from './agent-control.js';
+import { terminal } from './durable/shared.js';
 import { createDurableClient } from './durable/index.js';
 import { startCliLive, streamAnswer, pendingApproval, safeTerminal } from './cli-live.js';
-import { acquireRunLease, readRunLease, releaseRunLease, startRunHeartbeat, guardParent, registerParentStartup, cliRecoveryStatus, runOwnerStatus } from './run-lease.js';
+import { acquireRunLease, ownerRevision, readRunLease, releaseRunLease, startRunHeartbeat, guardParent, registerParentStartup, cliRecoveryStatus } from './run-lease.js';
 import { orphanSnapshot, recoverOrphan } from './run-recovery.js';
 import { formatRunSummary, quotePathArgument, formatCommandScope, formatCost } from './run-summary.js';
 import { listRestorePoints, undoRun, workspaceState } from './restore-points.js';
@@ -22,7 +25,7 @@ import { AGENT_IDS, ASSISTANT_ID, BUILTIN_AGENT_IDS } from './state.js';
 import { ROLE_NAMES, roleWithId } from './workflow.js';
 import { isLoopbackAddress } from './network.js';
 import { createAuthService } from './auth.js';
-import { teamDreamingContext } from './dreaming-sources.js';
+import { interruptReflection, teamDreamingContext } from './dreaming-sources.js';
 import { createProjectRegistry, defaultDataDir, derivedChatTitle, TASKS } from './projects.js';
 import { resolveReflectionModel } from './dreaming-reflection-sources.js';
 import { LIMITS as REPLAY_LIMITS } from './dreaming/consolidate.js';
@@ -36,7 +39,7 @@ import { sameFileIdentity } from './context/file-identity.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { routeDecision } from '../../visualizer/public/js/engine-selection.js';
 import { probePipeline } from './pipeline-command.js';
-import { pipelinePending } from './pipeline-supervisor.js';
+import { pipelinePending } from './pipeline-listing.js';
 import { cmdPipeline, workspaceProject, PipelineUsageError } from './pipeline-cli.js';
 import { projectGit } from './project-git.js';
 import { cmdGoal } from './goal-cli.js';
@@ -89,12 +92,13 @@ Usage:
                                            Tester settings unless --model is given. --patch keeps the result as a patch.
   scranton recover [--hive DIR | --data DIR [--project ID] --chat ID] [--confirm-stopped]
                                            Inspect ownership; recover gone runs (confirm stopped for unknown/cleanup warnings)
-  scranton git [status|init|stage <path>...|unstage <path>...|diff [staged]|commit "<message>"]
-  scranton git log [offset]|show [commit]|ask <commit> "<question>"
+  scranton git [status|init|stage <path>...|unstage <path>...|commit "<message>" [snapshot]]
+  scranton git diff [staged|unstaged|untracked] [path]
+  scranton git log [offset [commit-id]]|show [commit]|ask <commit> "<question>"
                                            Project repository (current folder, --workspace DIR or --project ID)
   scranton undo [--hive DIR | --data DIR --project ID --chat ID] [--run ID] [--force] [--list]
                                            Restore pre-run files; --force overwrites later edits; --list inspects points
-  scranton approve <workflowId> <callId> --yes|--no [scope flags]
+  scranton approve <workflowId> <callId> [--step tool:T:I] --yes|--no [scope flags]
   scranton watch <workflowId> [scope flags]  Stream until the workflow ends
   Scope flags: --hive DIR | --data DIR --project ID --chat ID (a task chat: --data DIR --chat ID)
   scranton demo [--scenario S] [--delay MS] [options]
@@ -148,6 +152,7 @@ Options:
   --sandbox MODE       scranton (default) | docker | host (requires --trusted-host)
   --sandbox-image IMG  Docker image (config execution.sandbox.image; default ${DEFAULT_DOCKER_IMAGE})
   --sandbox-network N  allow (default) | none (bridge is an alias for allow)
+  --step tool:T:I      approve: bind an answer to a tool step (required when a call ID repeats)
   --grant MODE         approve: narrow an access request to read (or retain requested write)
   --permissions MODE   ask (default) | auto | bypass; independent of sandbox mode
   --approve TOOLS      Comma-separated tools requiring human approval
@@ -245,6 +250,7 @@ const OPTIONS = {
   quiet: { type: 'boolean' },
   verbose: { type: 'boolean' },
   grant: { type: 'string' },
+  step: { type: 'string' },
   permissions: { type: 'string' },
   approve: { type: 'string' },
   'approval-timeout': { type: 'string' },
@@ -407,6 +413,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (values.list !== undefined && command !== 'undo' && command !== 'task') throw new UsageError('--list is only valid for undo and task');
     if ((values.patch !== undefined || values.check !== undefined) && command !== 'pipeline') throw new UsageError('--patch and --check are only valid for pipeline');
     if (((values.yes !== undefined && !['pipeline', 'auto'].includes(command)) || values.no !== undefined) && command !== 'approve') throw new UsageError('--yes and --no are only valid for approve');
+    if (values.step !== undefined && (command !== 'approve' || !agentRuntime.validApprovalStep(values.step))) throw new UsageError('--step tool:T:I requires approve and a numeric turn and index');
     if (values.grant !== undefined && (command !== 'approve' || !values.yes || !['read', 'write'].includes(values.grant))) throw new UsageError('--grant read|write requires approve --yes');
     if (command === 'approve' || command === 'watch') return await cmdDurable(command, rest, values, { stdout, stderr, stdin, env, cwd });
     if (command === 'git') return await cmdGit(rest, values, { cwd, env, stdout, stderr });
@@ -535,7 +542,7 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
   const dispose = guardParent({ hiveDir, env, abort: (reason) => orchestrator.abort(reason) });
   let lease;
   let clean = false;
-  let stopHeartbeat;
+  let stopHeartbeat, approvalOwner;
   let cleanupReason = 'Run ended without verified cleanup';
   try {
     if (env.SCRANTON_PARENT_GUARD !== '1') {
@@ -551,7 +558,13 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
         lease = acquire(hiveDir, info);
       }
     }
-    stopHeartbeat = startRunHeartbeat(hiveDir, lease?.token ?? env.SCRANTON_RUN_LEASE);
+    const owner = lease ?? readRunLease(hiveDir);
+    const token = lease?.token ?? env.SCRANTON_RUN_LEASE;
+    if (!token || owner?.token !== token || owner.runId !== orchestrator.runId) {
+      throw Object.assign(Error('Run ownership cannot be verified. No work was started.'), { status: 409 });
+    }
+    stopHeartbeat = startRunHeartbeat(hiveDir, token);
+    approvalOwner = ownerRevision(owner);
   } catch (err) {
     dispose();
     if (lease) releaseRunLease(hiveDir, lease.token);
@@ -568,13 +581,17 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
     orchestrator.abort();
   }, () => stderr.write('Still stopping - waiting for agent process-tree cleanup before exiting.\n'));
   const started = Date.now();
+  const livePrefix = agentRuntime.agentHiveScopePrefix(hiveDir);
   const live = startCliLive({ openClient: () => createDurableClient({ hiveDir, env }),
     workflows: async client => {
-      const prefix = agentRuntime.agentHiveScopePrefix(hiveDir);
-      const rows = (await client.listWorkflows({ executorId: `run:${orchestrator.runId}` })).filter(row => row.name === 'scranton.agent.v1' && row.workflowId.startsWith(prefix));
-      return rows.map(row => ({ ...row, agent: Object.keys(orchestrator.rec.state.instances ?? {}).find(instanceId => row.workflowId.startsWith(agentRuntime.agentWorkflowId({ hiveDir, runId: orchestrator.runId, instanceId, invocationKey: '' }))) ?? 'agent' }));
+      const rows = await client.listWorkflows({ executorId: `run:${orchestrator.runId}` });
+      return rows.flatMap(row => {
+        if (!row.workflowId.startsWith(livePrefix)) return [];
+        const ids = parseAgentIdentity(row);
+        return ids?.runId === orchestrator.runId ? [{ ...row, agent: ids.instanceId }] : [];
+      });
     },
-    stdout, stderr, stdin, quiet, scope: formatCommandScope(hiveDir, scope) });
+    stdout, stderr, stdin, quiet, hiveDir, scope: formatCommandScope(hiveDir, scope) });
   try {
     if (env.SCRANTON_PARENT_GUARD !== '1') {
       const shared = orchestrator.config.execution?.isolation !== 'worktree';
@@ -584,7 +601,7 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
         stderr.write(`Starting from the current files${state.git ? ' (Git repository; Git is not touched)' : ''}; scranton undo restores pre-run files (limits apply).\n`);
       }
     }
-    const result = await orchestrator.run(request);
+    const result = await orchestrator.run(request, { approvalOwner });
     clean = result.cleanupComplete !== false && orchestrator.cleanupComplete !== false;
     cleanupReason = result.summary || cleanupReason;
     onResult?.(result, orchestrator.goalVerification?.text);
@@ -598,15 +615,15 @@ async function execute(orchestrator, request, { stderr, stdout = orchestrator.st
   } finally {
     await live.stop();
     off();
-    stopHeartbeat(clean ? undefined : orchestrator.cleanupReason ?? cleanupReason);
-    dispose({ clean });
+    try { stopHeartbeat(clean ? undefined : orchestrator.cleanupReason ?? cleanupReason); }
+    finally { dispose({ clean }); }
     if (clean && lease) releaseRunLease(hiveDir, lease.token);
   }
 }
 
 function maintenanceHive(command, values, { env, cwd }, siblings = []) {
   const registryMode = Boolean(values.project || values.chat || values.data || env.SCRANTON_DATA) && !values.hive;
-  let hiveDir, scope;
+  let hiveDir, scope, demoWorkspace;
   if (registryMode) {
     if (!values.chat) throw new UsageError(`Registry ${command} requires --project ID --chat ID (or --chat ID for a task chat)`);
     // --chat without --project names a task chat.
@@ -617,12 +634,13 @@ function maintenanceHive(command, values, { env, cwd }, siblings = []) {
     if (command !== 'recover' && chat.engine === 'pipeline' && !chat.mixed) throw new UsageError('This chat uses the pipeline engine');
     hiveDir = chat.hiveDir;
     scope = { dataDir: registry.dataDir, projectId, chatId: chat.id };
+    if (command === 'undo') demoWorkspace = id => registry.demoWorkspace(projectId, chat.id, id);
     if (projectId !== TASKS) siblings.push(...registry.listChats(projectId).filter((c) => c.id !== chat.id).map((c) => c.hiveDir));
   } else {
     if (values.hive && (values.data || values.project || values.chat)) throw new UsageError(`Use --hive or registry ${command} options, not both`);
     hiveDir = loadConfig({ cwd, env, flags: { ...toFlags(values), singleHive: true }, validateWorkflow: false }).hiveDir;
   }
-  return { hiveDir, scope };
+  return { hiveDir, scope, demoWorkspace };
 }
 
 async function cmdGit([action = 'status', ...args], values, { cwd, env, stdout, stderr }) {
@@ -658,36 +676,34 @@ async function cmdGit([action = 'status', ...args], values, { cwd, env, stdout, 
 async function cmdDurable(command, args, values, io) {
   if (args.length !== (command === 'approve' ? 2 : 1)) throw new UsageError(`${command} requires ${command === 'approve' ? '<workflowId> <callId> --yes|--no' : '<workflowId>'}`);
   if (command === 'approve' && Boolean(values.yes) === Boolean(values.no)) throw new UsageError('approve requires exactly one of --yes or --no');
-  const { hiveDir } = maintenanceHive(command, values, io);
+  const { hiveDir, scope } = maintenanceHive(command, values, io);
   const client = await createDurableClient({ hiveDir, env: io.env });
   let off = () => {}, watchdog;
   try {
     const workflowId = args[0];
-    const workflows = await client.listWorkflows();
+    const workflows = await client.listWorkflows({ workflowId });
     const workflow = workflows.find(row => row.workflowId === workflowId && row.name === 'scranton.agent.v1');
-    if (!workflow || !workflowId.startsWith(agentRuntime.agentHiveScopePrefix(hiveDir))) throw Error('Unknown workflow in this Hive');
+    const agent = workflow && inAgentScope(workflow, agentRuntime.agentHiveScopePrefix(hiveDir), scope);
+    if (!agent) throw Error('Unknown workflow in this Hive');
     if (command === 'approve') {
-      const detail = await pendingApproval(client, workflowId, args[1]);
-      await agentRuntime.approveToolCall(client, workflowId, { ...detail, grant: values.grant }, Boolean(values.yes), 'human-cli');
-      io.stdout.write(`${values.yes ? 'Approved' : 'Denied'} tool call ${safeTerminal(args[1])}.\n`);
+      const detail = await pendingApproval(client, workflowId, args[1], values.step, hiveDir);
+      const confirmed = await submitApproval(client, workflowId, { ...detail, grant: values.grant }, Boolean(values.yes), 'human-cli');
+      if (!confirmed) {
+        io.stdout.write('Answer submitted. The recorded decision is unconfirmed. Check the tool result.\n');
+        return 0;
+      }
+      io.stdout.write(`${values.yes ? 'Approval' : 'Denial'} sent for tool call ${safeTerminal(args[1])} (${detail.step}).\n`);
       return 0;
     }
     let interrupted = false, deadRun = false, checking = false;
     off = onInterrupt(() => { interrupted = true; void client.shutdown(); });
-    const runId = decodeURIComponent(workflowId.slice(4).split('/')[2]);
     watchdog = setInterval(async () => {
       if (checking || interrupted || deadRun) return;
       checking = true;
       try {
-        const lease = readRunLease(hiveDir);
-        let gone = lease?.runId === runId && runOwnerStatus(hiveDir, lease) === 'gone';
-        try {
-          const state = JSON.parse(readFileSync(path.join(hiveDir, 'state.json'), 'utf8'));
-          gone ||= state.runId !== runId || ['finished', 'aborted', 'failed'].includes(state.status);
-        } catch { /* Missing state is not evidence of interruption. */ }
-        if (gone) {
+        if (runInterrupted(hiveDir, agent.runId)) {
           const current = await client.retrieveWorkflow(workflowId).getStatus();
-          if (!['SUCCESS', 'ERROR', 'CANCELLED'].includes(current?.status)) { deadRun = true; await client.shutdown(); }
+          if (!terminal(current?.status)) { deadRun = true; await client.shutdown(); }
         }
       } catch { /* The stream reader owns transport errors. */ }
       finally { checking = false; }
@@ -712,17 +728,17 @@ async function cmdUndo(args, values, io) {
   const scope = formatCommandScope(hiveDir, target.scope);
   try {
     if (values.list) {
-      const points = listRestorePoints(hiveDir);
+      const points = listRestorePoints(hiveDir, target);
       io.stdout.write(terminalText(points.length ? points.map((p) => {
         if (p.unreadable) return `${p.runId} | unreadable`;
         const missing = `no backup for ${p.unrestorable} file${p.unrestorable === 1 ? '' : 's'}`;
         const state = p.remaining ? p.undone ? `partly undone (${p.undone} of ${p.files})` : 'files still to undo' : p.undone ? 'undone' : `nothing can be undone (${missing})`;
         const backup = p.unrestorable && (p.remaining || p.undone) ? `; ${missing}` : '';
-        return `${p.runId} | ${p.createdAt} | ${p.files} files | ${p.remaining} remaining | ${state}${backup}`;
+        return `${p.runId} | ${p.createdAt} | ${p.files} files | ${p.remaining} remaining | ${state}${backup}${p.sample ? ' | private demo' : ''}`;
       }).join('\n') + '\n' : 'No restore points available.\n'));
       return 0;
     }
-    const result = await undoRun({ hiveDir, runId: values.run, force: values.force ?? false, siblings });
+    const result = await undoRun({ hiveDir, runId: values.run, force: values.force ?? false, siblings, demoWorkspace: target.demoWorkspace });
     io.stdout.write(terminalText(`Undo run: ${result.runId}\n${result.restored.map((p) => `Restored: ${p}\n`).join('')}${result.removed.map((p) => `Removed: ${p}\n`).join('')}`));
     if (!result.restored.length && !result.removed.length && result.conflicts.length && result.conflicts.every((c) => c.code === 'unrestorable')) io.stdout.write(`Nothing could be undone: no backup for ${result.conflicts.length} file${result.conflicts.length === 1 ? '' : 's'}.\n`);
     for (const warning of result.warnings) io.stderr.write(terminalText(`Warning: ${warning}\n`));
@@ -862,9 +878,11 @@ async function cmdAuth(command, args, values, { stdout, stderr, stdin, auth }) {
 function dreamingSummary(action, result, values) {
   const r = result.reflection, scope = `--data ${quotePathArgument(values.data)} --project ${values.project}`;
   const lines = [`Dreaming ${action}: ${result.state}`,
-    `  Automatic sweeps: ${result.enabled ? 'on' : 'off'}; learned policy is ${result.applyPolicy ? 'applied' : 'not applied'} to runs`,
+    `  Automatic sweeps: ${result.enabled ? 'on' : 'off'}; Pipeline retry recommendations are ${result.applyPolicy ? 'enabled' : 'off'}`,
     `  Notes: ${result.counts.promoted} from run history, ${r.memory.length} from model reflection`,
     `Reflection: ${r.state}${r.proposal ? `; proposalId: ${r.proposal.id}` : ''}.`];
+  if (result.cleanupWarning) lines.push('  ' + result.cleanupWarning);
+  if (result.cancelRequested) lines.push('  Cancellation requested. Waiting for the reflection process to stop.');
   if (r.error) lines.push(`  ${r.error}`);
   if (r.usage) lines.push(`  Last call: ${r.usage.inputTokens} input + ${r.usage.outputTokens} output tokens${r.usage.costUsd !== undefined ? `, ${formatCost(r.usage.costUsd)}` : ''}`);
   if (r.proposal) {
@@ -884,7 +902,8 @@ async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeRefle
     const action = args[0];
     if (['apply', 'reject'].includes(action) && !values.proposal) throw new UsageError('--proposal ID is required');
     if (!['apply', 'reject'].includes(action) && values.proposal) throw new UsageError('--proposal is only valid for apply/reject');
-    const selection = values.provider === undefined ? values.model ?? dream.status().reflectionModel : `${values.provider}/${values.model ?? ''}`;
+    const snapshot = action === 'propose' ? dream.schedule() : null;
+    const selection = values.provider === undefined ? values.model ?? snapshot?.reflectionModel : `${values.provider}/${values.model ?? ''}`;
     if (action === 'propose' && !selection) throw new UsageError('dreaming propose needs a model, e.g. --model openai/gpt-6-luna (any signed-in provider/model works)');
     let model = null;
     if (action === 'propose') {
@@ -897,7 +916,7 @@ async function cmdDreaming(args, values, { stdout, env, cwd, auth, completeRefle
     // In the interactive session a second Ctrl+C must not exit the process that hosts it.
     const off = action === 'propose' ? onInterrupt(() => { void dream.cancelReflection(); }, env.SCRANTON_SESSION === '1' ? () => {} : undefined) : () => {};
     let result;
-    try { result = action === 'propose' ? await dream.propose({ model })
+    try { result = action === 'propose' ? await dream.propose({ model }, snapshot.revision)
       : action === 'apply' ? dream.applyProposal(values.proposal)
       : action === 'reject' ? dream.rejectProposal(values.proposal)
       : action === 'cancel' ? dream.cancelReflection()
@@ -1002,7 +1021,7 @@ async function cmdContext(args, values, { stdout, env, cwd }) {
 }
 
 
-function cmdProjects(command, args, values, config, { stdout, env }) {
+function cmdProjects(command, args, values, config, { stdout, stderr, env }) {
   const registry = createProjectRegistry({ dataDir: config.dataDir ?? defaultDataDir(env) });
   if (command === 'chats') {
     if (args.length !== 1) throw new UsageError('chats needs a project ID');
@@ -1018,7 +1037,11 @@ function cmdProjects(command, args, values, config, { stdout, env }) {
     stdout.write(values.json ? JSON.stringify({ project }, null, 2) + '\n'
       : `Project added: ${project.id} (${terminalText(project.workspace)})\nRun in it: scranton run "<request>" --data ${quotePathArgument(registry.dataDir)} --project ${project.id}\n`);
   }
-  else if (args[0] === 'remove' && args.length === 2) { registry.removeProject(args[1], { deleteHistory: values['delete-history'], isRunning: chat => pipelinePending(registry.dataDir, chat) }); stdout.write('Project removed. Workspace files were not changed.\n'); }
+  else if (args[0] === 'remove' && args.length === 2) {
+    const result = registry.removeProject(args[1], { deleteHistory: values['delete-history'] });
+    stdout.write('Project removed. Workspace files were not changed.\n');
+    if (result?.cleanupWarning) stderr.write(result.cleanupWarning + '\n');
+  }
   else throw new UsageError('projects needs list|add <name>|remove <id>');
   return 0;
 }
@@ -1098,7 +1121,7 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
       let memory = '';
       try {
         const dream = registry.dreaming(project.id);
-        try { Promise.resolve(dream.cancelReflection?.()).catch(() => {}); } catch {}
+        interruptReflection(() => dream);
         let nextMemory;
         try {
           nextMemory = contextVersion >= 2 ? '' : dream.context();
@@ -1112,7 +1135,6 @@ async function cmdRun(request, values, config, { stdout, stderr, stdin, env, cwd
         threadContext = pack.text;
         developerContext = pack.developer;
       } else if (contextVersion === 1) threadContext = teamDreamingContext(threadContext, memory);
-      registry.updateChat(project.id, chat.id, {});
     }
   }
   let goalProgress;
@@ -1170,26 +1192,14 @@ function registryTarget(command, request, values, config, { stderr, env, continu
     ? `Project: ${project.id}; chat: ${chat.id}; continue: scranton ${continueCommand} "<request>" --data ${quotePathArgument(config.dataDir)} --project ${project.id} --chat ${chat.id}\n`
     : `Project: ${project.id}; chat: ${chat.id}\n`);
   const resolved = registryRunOptions(values, env, project.workspace, chat.hiveDir);
-  const acquire = (hive, info) => {
-    const lease = registry.locked(() => {
-      registry.getChat(project.id, chat.id);
-      if (pipelinePending(registry.dataDir, chat)) throw Object.assign(Error('Chat has a non-terminal Pipeline run'), { status: 409 });
-      if (readRunLease(hive)) throw Object.assign(Error('Chat is already owned'), { code: 'EEXIST' });
-      if (runningChats(registry) >= resolved.maxConcurrentRuns) throw Object.assign(Error('too_many_runs'), { status: 429 });
-      const lease = acquireRunLease(hive, info);
-      try {
-        if (goal) registry.claimGoal(project.id, chat.id, goal.runId, info.runId, goal);
-        return lease;
-      } catch (err) { releaseRunLease(hive, lease.token); throw err; }
-    });
-    try { registry.updateChat(project.id, chat.id, { engine: 'team' }); }
-    catch (err) { releaseRunLease(hive, lease.token); throw err; }
-    return lease;
-  };
+  const acquire = (hive, info) => registry.claimTeamChat(project.id, chat.id, info, current => {
+    if (current.hiveDir !== hive) throw Object.assign(Error('Chat location changed'), { status: 409 });
+    if (pipelinePending(registry.dataDir, current)) throw Object.assign(Error('Chat has a non-terminal Pipeline run'), { status: 409 });
+    if (readRunLease(hive)) throw Object.assign(Error('Chat is already owned'), { code: 'EEXIST' });
+    registry.checkCapacity(resolved.maxConcurrentRuns);
+  }, goal);
   return { registry, project, chat, scope, acquire, config: resolved };
 }
-
-const runningChats = (registry) => [...registry.listProjects().flatMap((p) => registry.listChats(p.id)), ...registry.listChats(TASKS)].filter((c) => readRunLease(c.hiveDir)).length;
 
 const TASK_REFUSED = ['project', 'workspace', 'hive', 'gates', 'parallel', 'lead', 'no-lead', 'no-plan', 'conversation', 'no-conversation', 'single-hive', 'max-cycles', 'max-stalled', 'milestone-tokens', 'on-breaker', 'request-file', 'thread-context'];
 
@@ -1230,12 +1240,10 @@ async function cmdTask(instruction, values, { stdout, stderr, stdin, env, cwd, b
   }
   const window = await createModelWindows().resolve(config.agents[ASSISTANT_ID].modelSetting.value);
   const pack = createContext({ dataDir: registry.dataDir, registry }).forTeam(TASKS, chat.id, { memory: '', recipients: { planner: window, developer: window } });
-  registry.updateChat(TASKS, chat.id, {});
-  const acquire = (hive, info) => registry.locked(() => {
-    registry.getChat(TASKS, chat.id);
+  const acquire = (hive, info) => registry.claimTeamChat(TASKS, chat.id, info, current => {
+    if (current.hiveDir !== hive) throw Object.assign(Error('Chat location changed'), { status: 409 });
     if (readRunLease(hive)) throw Object.assign(Error('Chat is already owned'), { code: 'EEXIST' });
-    if (runningChats(registry) >= config.maxConcurrentRuns) throw Object.assign(Error('too_many_runs'), { status: 429 });
-    return acquireRunLease(hive, info);
+    registry.checkCapacity(config.maxConcurrentRuns);
   });
   const orchestrator = new Orchestrator({ config, noPlan: true, threadContext: pack.text, extraEnv: env, stdin, stdout,
     listener: createTerminalLog({ stream: stdout, env, ascii: Boolean(values.ascii), verbose: !values.quiet, mail: Boolean(values.verbose) }) });

@@ -1,6 +1,7 @@
 // The chat header: project and chat title, the run picker (the live run or a read-only replay of an earlier one)
 // and the Follow up composer that starts the next run of the thread. It also holds what the Chat view shows of
 // the chat's earlier runs: the run list and the events of the runs that were opened.
+import { isToolEvent } from './tool-activity.js';
 import { CLIENT_HEADERS, REQUEST_MAX } from './control.js';
 import {
   findProject, findChat, parseRuns, runChoices, runEventsUrl, replayRun, replayError, detailError, composerGate, CHAT_STATUS, isTaskScope, TASKS_ID,
@@ -53,13 +54,14 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
   const drawComposer = () => {
     const route = !gateView.reason && !gateView.disabled && draft.trim() && hybrid() && projectRun.hint?.(draft);
     composerSnap = {
-      shown: !gateView.hidden, off: gateView.disabled && !submitting, label: gateView.label, text: draft, invalid,
+      scope: scope.gen(), shown: !gateView.hidden, off: gateView.disabled && !submitting, label: gateView.label, text: draft, invalid,
       count: !hybrid() && pipelineChat() ? `${byteLength(draft)} / ${TASK_MAX_BYTES} bytes` : `${draft.length} / ${REQUEST_MAX}`,
       maxLength: REQUEST_MAX, placeholder: PLACEHOLDER, textDisabled: gateView.disabled && !submitting, sendDisabled: gateView.disabled,
       optionsDisabled: gateView.disabled, sendLabel: submitting ? 'Starting...' : gateView.label,
       suggest: hybrid() && findChat(nav.doc(), scope.get())?.runs === 0 && !draft && !gateView.disabled,
       fix: Boolean(problem) && !(gateView.disabled && !submitting),
-      hint: route ? `${route} Options lets you choose. ${shortcut('Enter')} starts.` : hintText, status: line, focus: focusReq,
+      hint: route ? `${route} Options lets you choose. ${shortcut('Enter')} starts.` : hintText,
+      automatic: hybrid() && !gateView.reason && !route, status: line, focus: focusReq,
       // a task chat's switch: run its follow-ups on this computer
       host: taskChat() ? { shown: true, on: hostOn(), text: HOST_ON } : { shown: false, on: false, text: '' },
     };
@@ -147,11 +149,11 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     const missing = Boolean(accounts?.missing());
     // nothing to show yet on a server with task chats: an instruction for this computer first, or a project for a folder
     if (!doc?.projects.length && doc?.tasks && doc.mode !== 'single') {
-      emptyAction = () => nav.newTask();
+      emptyAction = (request) => nav.newTask(request);
       emptyAlt = () => nav.newProject();
       return head.set('empty', {
-        shown: true, title: 'Where would you like to start?',
-        detail: 'Start a task for this computer, or open a project to work with your agents in a folder.',
+        shown: true, draft: 'task', title: 'What would you like to do?',
+        detail: 'Start a task on this computer or choose a project folder.',
         action: '+ New task', alt: '+ New project', accounts: missing,
       });
     }
@@ -159,13 +161,13 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     if (!doc?.projects.length) {
       emptyAction = () => nav.newProject();
       return head.set('empty', {
-        shown: true, title: 'No project yet.', detail: doc?.mode === 'single' ? '' : 'Create one for a folder on this computer; every project keeps its own chats.',
+        shown: true, draft: null, title: 'No project yet.', detail: doc?.mode === 'single' ? '' : 'Create one for a folder on this computer; every project keeps its own chats.',
         action: doc?.mode === 'single' ? '' : '+ New project', alt: '', accounts: missing,
       });
     }
-    emptyAction = () => p && nav.newChat(p.id);
+    emptyAction = (request) => p && nav.newChat(p.id, request);
     head.set('empty', {
-      shown: true, title: `No chat in ${p?.name ?? 'this project'} yet.`, detail: 'Start one with a goal for the agents.',
+      shown: true, draft: doc.mode !== 'single' && p ? p.id : null, title: `No chat in ${p?.name ?? 'this project'} yet.`, detail: 'Start one with a goal for the agents.',
       action: doc.mode === 'single' || !p ? '' : '+ New chat', alt: '', accounts: missing,
     });
   }
@@ -254,7 +256,8 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
       render();
       return;
     }
-    replay = { runId, state: r.state, run: runs.find((x) => x.runId === runId) ?? null };
+    replay = { runId, state: r.state, run: runs.find((x) => x.runId === runId) ?? null,
+      toolEvents: doc.events.filter(e => e?.runId === runId && isToolEvent(e)) };
     headStatus('');
     onReplay(replay);
     render();
@@ -280,7 +283,7 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     const s = scope.get();
     if (s?.chat && head.snapshot().name.rename) nav.rename('chat', s);
   });
-  head.on('emptyAction', () => emptyAction?.());
+  head.on('emptyAction', (request) => emptyAction?.(request));
   head.on('emptyAlt', () => emptyAlt?.());
   head.on('accounts', () => accounts?.open());
 
@@ -425,6 +428,7 @@ export function createThread({ scope, nav, control, onReplay, view = () => 'dash
     loadRuns,
     runs: () => (runsGen === scope.gen() ? runs : []),
     details: () => [...details.values()].flat(),
+    archives: () => new Map(details),
     version: () => version,
     loadRun,
   };

@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AGENT_IDS, ASSISTANT_ID, BUILTIN_AGENT_IDS } from './state.js';
 import { KEYWORDS } from './keywords.js';
-import { THINKING_LEVELS } from './config.js';
+import { THINKING_LEVELS } from './llm/reasoning.js';
 import { writeFileAtomicSync } from './util.js';
 import { ROLE_NAMES, ROLE_TITLES, roleInSentence } from './workflow.js';
 
@@ -47,7 +47,7 @@ function validateEntry(id, input, entries) {
       if (typeof keyword !== 'string' || !/^[A-Z][A-Z0-9_]{2,39}$/.test(keyword) || used.has(keyword)) fail(400, `Invalid or colliding ${field}`);
       out[field] = keyword; used.add(keyword);
     }
-    const tools = input.tools ?? ['read', 'grep', 'find', 'ls', 'bash'];
+    const tools = input.tools === undefined ? ['read', 'grep', 'find', 'ls', 'bash'] : input.tools;
     if (!Array.isArray(tools) || !tools.length || tools.some((t) => !['read', 'grep', 'find', 'ls', 'bash'].includes(t))) fail(400, 'Invalid read-only tools');
     out.tools = [...new Set(tools)];
   }
@@ -62,12 +62,19 @@ function validateEntry(id, input, entries) {
   out.thinking = input.thinking ?? null;
   return out;
 }
-export function loadAgentsConfig(settingsDir) {
-  const file = path.join(settingsDir, 'agents.json'), agents = {}, warnings = [];
+function readDocument(settingsDir) {
+  const file = path.join(settingsDir, 'agents.json');
   let data;
   try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (err) { if (err.code !== 'ENOENT') warnings.push('agents.json could not be read or parsed; no settings loaded'); return { v: 1, agents, warnings }; }
-  if (!object(data) || data.v !== 1 || !object(data.agents)) return { v: 1, agents, warnings: ['agents.json has an invalid schema; no settings loaded'] };
+  catch (err) {
+    if (err.code === 'ENOENT') return { data: { v: 1, agents: {} } };
+    return { warning: 'agents.json could not be read or parsed; no settings loaded' };
+  }
+  if (!object(data) || data.v !== 1 || !object(data.agents)) return { warning: 'agents.json has an invalid schema; no settings loaded' };
+  return { data };
+}
+function validated(data) {
+  const agents = {}, warnings = [];
   let customCount = 0;
   for (const [id, value] of Object.entries(data.agents)) {
     try {
@@ -79,29 +86,78 @@ export function loadAgentsConfig(settingsDir) {
   }
   return { v: 1, agents, warnings };
 }
-export function saveAgent(config, id, patch, { create = false } = {}) {
+export function loadAgentsConfig(settingsDir, preview) {
+  const { data, warning } = preview === undefined ? readDocument(settingsDir) : { data: preview };
+  return data ? validated(data) : { v: 1, agents: {}, warnings: [warning] };
+}
+
+// Preserve skipped definitions for repair. Replacing just the requested row must
+// never silently activate a different one (e.g. by freeing a keyword or slot).
+function editableStore(settingsDir) {
+  const { data } = readDocument(settingsDir);
+  if (!data) fail(409, 'Repair agents.json before saving. Existing settings have been preserved.');
+  const { agents, warnings } = validated(data);
+  function write(id, entry, preview) {
+    if (entry) {
+      if (!Object.hasOwn(agents, id)) delete data.agents[id];
+      data.agents[id] = agents[id] = entry;
+    } else {
+      delete data.agents[id];
+      delete agents[id];
+    }
+    if (warnings.length) {
+      const next = Object.keys(validated(data).agents);
+      if (next.length !== Object.keys(agents).length || next.some((key) => !Object.hasOwn(agents, key))) {
+        fail(409, 'Repair skipped entries in agents.json first. This change would activate a different agent.');
+      }
+    }
+    preview?.(data);
+    writeFileAtomicSync(path.join(settingsDir, 'agents.json'), JSON.stringify(data, null, 2) + '\n');
+  }
+  return { agents, write, skipped: id => Object.hasOwn(data.agents, id) && !Object.hasOwn(agents, id) };
+}
+
+// An old prompt must not become the system instructions of a new definition.
+// Quarantine it before publishing the settings and restore it if the write fails.
+function detachPrompt(config, id, save, keepBackup) {
+  const file = path.join(config.promptsDir, `${id}.md`);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return save();
+  if (!stat.isFile()) fail(409, `Repair prompts/${id}.md before changing this gate.`);
+  const backup = `${file}.${randomUUID()}.bak`;
+  fs.renameSync(file, backup);
+  try { save(); }
+  catch (err) {
+    fs.renameSync(backup, file);
+    throw err;
+  }
+  if (!keepBackup) fs.rmSync(backup, { force: true });
+}
+
+export function saveAgent(config, id, patch, { create = false, preview } = {}) {
   validateAgentId(id, create);
-  const store = loadAgentsConfig(config.settingsDir), builtin = BUILTIN_AGENT_IDS.includes(id);
+  const store = editableStore(config.settingsDir), builtin = BUILTIN_AGENT_IDS.includes(id);
   if (create && (builtin || Object.hasOwn(store.agents, id))) fail(409, 'Agent already exists');
   if (!create && !builtin && !Object.hasOwn(store.agents, id)) fail(404, 'Unknown agent');
   if (!object(patch)) fail(400, 'Expected agent object');
   if (!create && Object.hasOwn(patch, 'id')) fail(400, 'Agent ID is immutable');
-  const candidate = { ...(store.agents[id] ?? {}), ...patch };
+  if (builtin && store.skipped(id)) fail(409, `Repair the skipped ${id} entry in agents.json before editing it.`);
+  const candidate = { ...(Object.hasOwn(store.agents, id) ? store.agents[id] : {}), ...patch };
   const entry = validateEntry(id, candidate, store.agents);
   if (create && Object.keys(store.agents).filter((key) => !BUILTIN_AGENT_IDS.includes(key)).length >= 12) fail(409, 'At most 12 custom agents are allowed');
   for (const field of ['model', 'thinking']) if (Object.hasOwn(patch, field) && config.agents[id]?.[`${field}Setting`]?.pinned) fail(409, `${field} is pinned by configuration`);
-  store.agents[id] = entry;
-  writeFileAtomicSync(path.join(config.settingsDir, 'agents.json'), JSON.stringify({ v: 1, agents: store.agents }, null, 2) + '\n');
+  if (Object.hasOwn(patch, 'tools') && config.agents[id]?.toolsPinned) fail(409, 'Tools are pinned by configuration');
+  const save = () => store.write(id, entry, preview);
+  if (create) detachPrompt(config, id, save, true);
+  else save();
   return entry;
 }
 export function deleteAgent(config, id) {
   validateAgentId(id);
   if (BUILTIN_AGENT_IDS.includes(id)) fail(400, 'Built-in agents cannot be deleted');
-  const store = loadAgentsConfig(config.settingsDir);
+  const store = editableStore(config.settingsDir);
   if (!Object.hasOwn(store.agents, id)) fail(404, 'Unknown agent');
-  delete store.agents[id];
-  writeFileAtomicSync(path.join(config.settingsDir, 'agents.json'), JSON.stringify({ v: 1, agents: store.agents }, null, 2) + '\n');
-  fs.rmSync(path.join(config.promptsDir, `${id}.md`), { force: true });
+  detachPrompt(config, id, () => store.write(id), false);
 }
 export function roleDefinitions(store) {
   return [...BUILTIN_ROLES.map((r) => ({ ...r, ...(store.agents[r.id]?.instruction ? { instruction: store.agents[r.id].instruction } : {}) })), ...Object.entries(store.agents).filter(([id]) => !BUILTIN_AGENT_IDS.includes(id)).map(([id, a]) => ({ id, name: a.name, title: a.title, kind: 'gate', builtin: false, passKeyword: a.passKeyword, failKeyword: a.failKeyword, keywords: [a.passKeyword, a.failKeyword, 'BLOCKED'], instruction: a.instruction, tools: a.tools }))];

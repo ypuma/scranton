@@ -61,3 +61,13 @@ The user reported "Request stop does nothing". Evidence from the desktop app's "
     - Requests for other chats never wait for a recovery in progress; recovery runs in the background per chat.
     - If the first heartbeat write fails, the CLI releases the lease it just took.
 14. **Old servers in the web UI.** Offer "Release chat" only when the server reports `orphan.owner` (a new server). With an old server, keep the previous panel (Request stop only). Show `recoveryError` in every owner state when present.
+
+## Current worker ownership
+
+These additions supersede the November assumptions about a heartbeat alone.
+
+- New owners have a public instance ID and a private token. Only a matching instance can acknowledge a stop request or supply a heartbeat. Legacy records without an instance keep their older behavior.
+- The owner holds `control/.running.sqlite` through execution and cleanup. An occupied lock prevents release even when a suspended worker has stopped updating its heartbeat. A failed lock probe or unresolved cleanup leaves ownership unknown. A local owner with a proven missing PID and a free lock can be recovered. An empty heartbeat alone cannot authorize release.
+- Control exposes a revision over the public owner and observed state. The dashboard supplies it as a quoted `If-Match` on stop, release, chat and human answers. A changed revision can return 412. A changed or unavailable run can return 409. Recovery rechecks ownership before retiring the lease. A stopped process cannot transfer a queued decision to a replacement with the same run ID.
+- A recoverable read or cleanup failure can be retried. The controller retains the last error while it waits. A manual release is conditional on the owner the user actually reviewed. Interrupted cleanup and ambiguous liveness require independent verification that the worker stopped.
+- The CLI and dashboard also check managed tool approvals against the public lease revision. See [the agent routes](../src/server/AGENT-ROUTES.md) for stale calls, deadlines and competing answers.

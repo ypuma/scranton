@@ -5,45 +5,41 @@
 @layer reset, legacy, astryx-base, astryx-theme;
 @layer legacy {
 
-/* The typefaces ship with the page (fonts/, SIL Open Font License): the content security policy loads nothing
-   from elsewhere. Geist sets the interface and what the agents write; it is variable in weight. */
-@font-face { font-family: "Geist"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("fonts/geist-latin-wght-normal.woff2") format("woff2"); unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD; }
-@font-face { font-family: "Geist"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("fonts/geist-latin-ext-wght-normal.woff2") format("woff2"); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
-
 :root {
-  --bg: #141525;
-  --panel: #1b1d32;
-  --panel-2: #23253c;
-  --fill: #292b46;      /* resting fill of a secondary control */
-  --fill-hover: #343752;
-  --row-line: #292b40;
-  --flash: #34304b;
-  --line: #34364e;
-  --line-strong: #565972;
-  --text: #f5f1fc;
-  --text-2: #c5c2d7;
-  --text-3: #a6a4bf; /* smallest readable tone: >= 4.5:1 on --bg, --panel and --panel-2 */
-  --text-4: #76768e; /* decoration only (glyphs, hairline marks) */
-  --bar: rgba(23, 24, 42, 0.96);
-  --brand: #ffbd99;
-  --brand-hover: #ffd2b8;
-  --on-brand: #322032;
-  --selection: #383152;
-  --lilac: #cabaff;
-  --hero-ink: #17172a;
-  --workspace-art: url("/workspace-folds.jpg");
+  --bg: #1b1b1c;
+  --panel: #242425;
+  --panel-2: #282829;
+  --fill: #323233;      /* resting fill of a secondary control */
+  --fill-hover: #3b3b3d;
+  --row-line: #303032;
+  --flash: #3c3c3d;
+  --line: #373738;
+  --line-strong: #515153;
+  --text: #f1f0ee;
+  --text-2: #c9c8c7;
+  --text-3: #a4a4a7; /* smallest readable tone: >= 4.5:1 on --bg, --panel and --panel-2 */
+  --text-4: #828284; /* decoration only (glyphs, hairline marks) */
+  --bar: #101011;
+  --brand: #eeede9;
+  --brand-hover: #ffffff;
+  --on-brand: #202021;
+  --selection: #39393a;
+  --lilac: #cdcdce;
+  --sidebar-width: 252px;
+  --composer: #29292b;
+  --soft-shadow: rgb(0 0 0 / 15%);
   --scrim: rgba(0, 0, 0, 0.6);
   --shadow: rgba(0, 0, 0, 0.55);
   --scroll-thumb: var(--line-strong);
   --scroll-thumb-hover: var(--text-4);
-  --sans: "Geist", system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, monospace;
-  /* type: 12 / 13 / 14 / 15 / 19 px at the default text size */
+  --sans: var(--mono);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* type: 12 / 13 / 14 / 16 px at the default text size */
   --fs-xs: 0.75rem;
   --fs-s: 0.8125rem;
   --fs: 0.875rem;
-  --fs-m: 0.9375rem;
-  --fs-l: 1.1875rem;
+  --fs-m: 0.875rem;
+  --fs-l: 1rem;
   /* space: a 4 px scale */
   --s1: 0.25rem;
   --s2: 0.5rem;
@@ -52,10 +48,10 @@
   --s5: 1.5rem;
   --s6: 2rem;
   --gutter: var(--s6);
-  --radius: 0.875rem;
-  --radius-s: 0.4375rem;
-  --topbar-h: 3.5rem;
-  --read: none; /* the Chat view uses the whole main column: the transcript and what is docked under it */
+  --radius: 0.625rem;
+  --radius-s: 0.375rem;
+  --topbar-h: 3rem;
+  --read: 45rem; /* transcript and composer share a reading measure */
   --rail-w: 22rem; /* the run rail beside it */
   --win-control-w: 2.875rem; /* 46 px, a Windows caption button */
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
@@ -398,7 +394,7 @@ body[data-shell="desktop"] .main { position: relative; }
 
 /* ------------------------------------------------------------ shell */
 .shell { flex: 1 1 auto; min-width: 0; display: flex; align-items: flex-start; }
-.main { background: linear-gradient(155deg, var(--panel) 0, var(--bg) 26rem); flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; padding-bottom: var(--s6); }
+.main { background: var(--bg); flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; padding-bottom: var(--s6); }
 /* where an island's panel sits in the column; empty while it draws nothing */
 .island-slot { flex: none; min-width: 0; }
 /* an island that draws a part of the shell itself (the top bar): its host and theme wrapper take no box */
@@ -510,7 +506,7 @@ body[data-scope="none"] .conn { display: none; }
   box-shadow: inset 0 0 0 1px var(--bad-line);
   min-width: 0;
 }
-.alert-title { font-size: var(--fs); font-weight: 700; color: var(--bad); flex: none; }
+.alert-title { font-size: var(--fs); font-weight: 700; color: var(--bad); flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
 /* the most critical text on screen is read in full: it wraps, and a long reason scrolls after four lines */
 .alert-detail { flex: 1 1 17.5rem; max-height: 6em; overflow-y: auto; overscroll-behavior: contain; font: var(--fs-s)/1.5 var(--sans); white-space: pre-line; overflow-wrap: anywhere; min-width: 0; }
 .alert[data-tone="info"] { background: var(--panel-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
@@ -528,7 +524,9 @@ body[data-scope="none"] .conn { display: none; }
 .hitl-head h2:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
 .hitl-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
 /* The answer card owns the reason and actions; terminal-only and exited alerts stay visible. */
-.main:has(#hitl) > .alert[data-kind="human"] { display: none; }
+.main:has(#hitl) .chat-entry[data-docked] { display: none; }
+.main:has(#hitl) #alert-island .alert[data-kind="human"] { display: none; }
+.main:has(#hitl) #run-live-line[data-notice] { display: none; }
 .main:has(#hitl) .fig[data-critical="true"] { padding: 0; background: transparent; }
 .main:has(#hitl) .fig[data-critical="true"] dt,
 .main:has(#hitl) .fig[data-critical="true"] .fig-sub { color: var(--text-3); }
@@ -1290,8 +1288,8 @@ body[data-view="dashboard"][data-run="yes"] .followup:focus-within #followup-cou
 .sidebar {
   position: sticky;
   top: var(--topbar-h);
-  flex: 0 0 16.25rem;
-  width: 16.25rem;
+  flex: 0 0 var(--sidebar-width);
+  width: var(--sidebar-width);
   height: calc(100vh - var(--topbar-h));
   display: flex;
   flex-direction: column;
@@ -1378,14 +1376,8 @@ body[data-engine="pipeline"] :is(#runline, #alert, #hitl-island, #approvals, #ex
 .pv-step[data-state="failed"] { background: var(--bad-bg); color: var(--bad); font-weight: 600; }
 .pv-step[data-state="stopped"] { border-color: var(--text-3); border-style: dashed; color: var(--text); }
 
-.pv-body { display: grid; gap: var(--s6); align-items: start; min-width: 0; }
-.pv-sections, .pv-side { display: grid; gap: var(--s6); min-width: 0; }
+.pv-body, .pv-sections, .pv-side { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 0; }
 .pv-sections:empty { display: none; }
-@media (min-width: 1100px) {
-  .pv-body { grid-template-columns: minmax(0, 1fr) minmax(20rem, 34%); }
-  .pv-body:has(> .pv-side[hidden]) { grid-template-columns: minmax(0, 1fr); }
-  .pv-body:has(> .pv-sections:empty) .pv-side { grid-column: 1 / -1; }
-}
 .pv-section { display: grid; gap: var(--s3); padding-top: var(--s4); border-top: 1px solid var(--line); min-width: 0; }
 .pv-h { flex: none; font-size: var(--fs-m); font-weight: 600; color: var(--text); }
 .pv-h:focus { outline: none; }
@@ -1492,42 +1484,18 @@ body[data-engine="pipeline"] :is(#runline, #alert, #hitl-island, #approvals, #ex
 }
 
 /* ------------------------------------------------------------ view bar and side panel */
-/* The bar on the right edge picks what is on screen: the view of the chat (Chat or Dashboard), a side panel
-   beside it (Browser or Changes), the setup drawers and, at its foot, Settings. The switch in the chat header
-   and the two setup buttons of the top bar stay in the page as the controls the bar presses; they are not drawn. */
-.viewbar {
-  position: sticky;
-  top: var(--topbar-h);
-  z-index: 16;
-  flex: 0 0 5rem;
-  width: 5rem;
-  height: calc(100vh - var(--topbar-h));
-  height: calc(100dvh - var(--topbar-h));
-  align-self: flex-start;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: var(--s2) 0 var(--s3);
-  border-left: 1px solid var(--line);
-  background: var(--bg);
-}
-.viewbar-group { display: grid; gap: var(--s1); }
-.viewbar-group + .viewbar-group { margin-top: var(--s3); padding-top: var(--s3); border-top: 1px solid var(--line); }
+/* A toolbar on desktop, a tab bar at the phone's bottom edge. */
+.viewbar { display: flex; align-items: center; flex: none; width: auto; height: 100%; }
+.viewbar-group { display: flex; align-items: center; }
 .viewbar-group:not(:has(> :not([hidden]))) { display: none; }
-.viewbar-group:not(:has(> :not([hidden]))) + .viewbar-group { margin-top: 0; padding-top: 0; border-top: 0; }
-/* every icon says what it is: the name under it, so nothing has to be hovered to be found. The button is wide
-   enough for the longest name to keep its distance from the edges. */
-.bar-btn { width: 4.75rem; height: auto; min-height: 3rem; gap: var(--s1); padding: var(--s2); align-content: center; }
 .bar-label { font-size: 0.6875rem; line-height: 1; font-weight: 500; white-space: nowrap; }
-/* the mark of what is open, on the bar's inner edge */
-.bar-btn[aria-pressed="true"]::before { content: ""; position: absolute; left: -0.125rem; top: 0.5rem; bottom: 0.5rem; width: 2px; border-radius: 1px; background: var(--text); }
-.bar-end { margin-top: auto; }
 /* a phone has no width to give to a column: the bar is a tab bar along the bottom edge */
 @media (max-width: 600px) {
   body { padding-bottom: 3.5rem; }
   body[data-view="dashboard"] .main { height: calc(100dvh - var(--topbar-h) - 3.5rem); }
   .viewbar {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; width: auto; height: 3.5rem;
+    z-index: 16; background: var(--panel);
     flex-direction: row; align-items: stretch; padding: 0 var(--s1); border-left: 0; border-top: 1px solid var(--line);
   }
   .viewbar-group, .viewbar-group + .viewbar-group { display: contents; }
@@ -1539,56 +1507,24 @@ body[data-engine="pipeline"] :is(#runline, #alert, #hitl-island, #approvals, #ex
     overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
   }
   .bar-end { margin-top: 0; }
-  .bar-btn[aria-pressed="true"]::before { left: 25%; right: 25%; top: 0; bottom: auto; width: auto; height: 2px; }
+  .bar-btn[aria-pressed="true"]::before { content: ""; position: absolute; background: var(--text); left: 25%; right: 25%; top: 0; bottom: auto; width: auto; height: 2px; }
 }
 #bar-accounts[data-login="active"] .btn-mark { color: var(--run); }
 
 /* ------------------------------------------------------------ thinking view */
-/* The third view, beside Chat and Dashboard: a column per agent with what it reasoned, wrote and did. It takes the
-   place of the main column while it is open. */
-.think { --think-col: 32rem; flex: 1 1 0; min-width: 0; height: calc(100vh - var(--topbar-h)); height: calc(100dvh - var(--topbar-h)); display: flex; flex-direction: column; }
+.think { flex: 1 1 0; min-width: 0; height: calc(100vh - var(--topbar-h)); height: calc(100dvh - var(--topbar-h)); display: flex; flex-direction: column; }
 .think[hidden] { display: none; }
 body[data-think="open"] :is(.main, .rail, .side) { display: none; }
 /* Chat and Dashboard are not on screen while it is: their buttons do not read as pressed */
 body[data-think="open"] :is(#bar-chat, #bar-dash)[aria-pressed="true"] { background: transparent; color: var(--text-2); }
 body[data-think="open"] :is(#bar-chat, #bar-dash)[aria-pressed="true"]::before { display: none; }
-.think-top { flex: none; display: flex; align-items: baseline; gap: var(--s3); padding: var(--s4) var(--gutter) var(--s2); min-width: 0; }
-.think-top h2 { flex: none; font-size: var(--fs-l); font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
-.think-close { margin-left: auto; align-self: center; }
-/* who is in the run, a chip each: it brings that agent's column into view, or picks who is read alone */
-.think-strip { flex: none; display: flex; flex-wrap: wrap; gap: var(--s2); padding: 0 var(--gutter) var(--s2); min-width: 0; }
-.think-chip { display: inline-flex; align-items: center; gap: var(--s2); max-width: 100%; height: 1.75rem; padding: 0 var(--s3); border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text-2); font-size: var(--fs-s); cursor: pointer; min-width: 0; }
-.think-chip:hover { background: var(--fill); color: var(--text); }
-.think-chip-glyph { flex: none; font-size: var(--fs-xs); color: var(--text-3); }
-.think-chip-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.think-chip[data-live="true"] { border-color: var(--line-strong); color: var(--text); }
-.think-chip[data-live="true"] .think-chip-glyph { color: var(--run); }
-.think-chip[data-status="done"] .think-chip-glyph { color: var(--ok); }
-.think-chip[data-status="failed"] .think-chip-glyph { color: var(--bad); }
-.think-chip[data-status="stopped"] .think-chip-glyph { color: var(--warn); }
-.think-chip[aria-current="true"] { background: var(--fill); border-color: var(--text-3); color: var(--text); font-weight: 600; }
-.think-chip-all { border-style: dashed; }
-.think-note { flex: none; margin: 0; padding: 0 var(--gutter) var(--s2); font-size: var(--fs-s); color: var(--text-3); }
-/* A column is wide enough to read prose in: two share a window, more scroll sideways and snap into place, and
-   the edge that has more behind it fades (data-more, thinking-view.js). */
-.think-cols { flex: 1 1 auto; min-height: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(min(var(--think-col), 100%), 1fr); gap: var(--s3); padding: var(--s2) var(--gutter) var(--s4); overflow-x: auto; overscroll-behavior: contain; scroll-snap-type: x proximity; scroll-padding-inline: var(--gutter); }
-.think-cols[hidden] { display: none; }
-.think-cols[data-more="end"] { -webkit-mask-image: linear-gradient(to left, transparent, #000 4rem); mask-image: linear-gradient(to left, transparent, #000 4rem); }
-.think-cols[data-more="start"] { -webkit-mask-image: linear-gradient(to right, transparent, #000 4rem); mask-image: linear-gradient(to right, transparent, #000 4rem); }
-.think-cols[data-more="both"] { -webkit-mask-image: linear-gradient(to right, transparent, #000 4rem, #000 calc(100% - 4rem), transparent); mask-image: linear-gradient(to right, transparent, #000 4rem, #000 calc(100% - 4rem), transparent); }
-/* one agent has the width, by choice or because it is the only one: a reading column in the middle, a size up */
-.think-cols[data-mode="one"] { grid-auto-columns: minmax(0, 44rem); justify-content: center; }
-.think-cols[data-mode="one"] .think-col { font-size: var(--fs-m); }
-.think-col { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); scroll-snap-align: start; }
 .think-col[data-live="true"] { border-color: var(--line-strong); }
 .think-col[data-live="true"] :is(.act-glyph, .act-status) { color: var(--run); }
 .think-col[data-status="done"] .act-glyph { color: var(--ok); }
 .think-col[data-status="failed"] :is(.act-glyph, .act-status) { color: var(--bad); }
 .think-col[data-status="stopped"] :is(.act-glyph, .act-status) { color: var(--warn); }
-.think-head { flex: none; display: grid; gap: var(--s1); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); min-width: 0; }
 .think-name { flex: 0 1 auto; margin: 0; font-size: var(--fs); font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* what the agent is doing, on two lines at most (the whole of it in its title), and the column's own actions */
-.think-sub { display: flex; align-items: flex-start; gap: var(--s3); min-width: 0; }
 .think-line { flex: 1 1 auto; margin: 0 0 0 calc(0.875rem + var(--s2)); font-size: var(--fs-s); line-height: 1.5; color: var(--text-3); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; min-width: 0; }
 .think-line:empty { display: none; }
 .think-col-tools { flex: none; display: flex; align-items: center; gap: var(--s2); margin-left: auto; }
@@ -1620,7 +1556,6 @@ body[data-think="open"] :is(#bar-chat, #bar-dash)[aria-pressed="true"]::before {
 .think-tool-text { color: var(--text-2); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .think { height: calc(100dvh - var(--topbar-h) - 3.5rem); }
-  .think-cols { grid-auto-columns: 86vw; }
 }
 
 .side {
@@ -1653,27 +1588,7 @@ body[data-side] .rail { display: none; }
 /* a page that sets no background of its own expects a white one */
 .browser-frame { width: 100%; height: 100%; border: 0; background: #ffffff; }
 
-/* The plan, to be read: every milestone in order, its description and its acceptance criteria in full, in a
-   column of reading width. The same list stands in the planner's message of the Chat view. */
-.plan-view { overflow: hidden auto; overscroll-behavior: contain; }
-.plan { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s5); max-width: 46rem; min-width: 0; }
-.plan-item { display: grid; gap: var(--s2); min-width: 0; }
-.plan-item + .plan-item { padding-top: var(--s5); border-top: 1px solid var(--line); }
-.plan-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); min-width: 0; }
 .plan-id { flex: none; padding: 0 var(--s2); border-radius: 999px; background: var(--fill); font-size: var(--fs-s); font-weight: 600; line-height: 1.375rem; color: var(--text-2); }
-.plan-title { flex: 1 1 12rem; margin: 0; font-size: var(--fs-l); font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; color: var(--text); overflow-wrap: anywhere; min-width: 0; }
-.plan-state { flex: none; font-size: var(--fs-s); color: var(--text-2); }
-.plan-state::first-letter { text-transform: uppercase; }
-.plan-item[data-column="done"] .plan-state { color: var(--ok); }
-.plan-item[data-column="blocked"] .plan-state { color: var(--bad); }
-.plan-item:is([data-column="in_progress"], [data-column="in_review"]) .plan-state { color: var(--run); }
-.plan-desc { margin: 0; max-width: 72ch; font-size: var(--fs-m); line-height: 1.65; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
-.plan-sub { margin: var(--s2) 0 0; font-size: var(--fs-s); font-weight: 600; color: var(--text-3); }
-.plan-criteria { margin: 0; padding: 0; max-width: 72ch; list-style: none; display: grid; gap: var(--s2); }
-.plan-criteria li { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); font-size: var(--fs); line-height: 1.6; color: var(--text-2); overflow-wrap: anywhere; }
-.plan-criteria li::before { content: "○"; font-size: var(--fs-xs); line-height: 1.375rem; color: var(--text-3); }
-.plan-item[data-column="done"] .plan-criteria li::before { content: "✓"; color: var(--ok); }
-.plan-note { margin: 0; font-size: var(--fs-s); color: var(--text-3); }
 /* a section's own action sits at the end of its header */
 .section-action { margin-left: auto; }
 
@@ -1688,7 +1603,7 @@ body[data-side] .rail { display: none; }
 
 /* too narrow for a third column: the side panel lies over the page, up to the bar */
 @media (max-width: 1099px) {
-  .side { position: fixed; top: var(--topbar-h); right: 5rem; bottom: 0; left: 0; z-index: 15; height: auto; border-left: 0; }
+  .side { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; left: 0; z-index: 15; height: auto; border-left: 0; }
 }
 @media (max-width: 600px) {
   .side { right: 0; bottom: 3.5rem; }
@@ -1919,7 +1834,7 @@ body[data-side] .rail { display: none; }
 #board-dialog-body .card { background: var(--panel-2); }
 
 /* a pipeline chat's Details: the board and the usage above its sections */
-.pv-live { display: grid; gap: var(--s6); padding-top: var(--s4); border-top: 1px solid var(--line); min-width: 0; }
+.pv-live { min-width: 0; }
 
 /* ------------------------------------------------------------ chat view */
 /* the switch between the conversation and the dashboard of a chat */
@@ -2065,10 +1980,6 @@ body[data-scope="none"] #chat-view { display: none; }
 /* a long line of code wraps (one line of JSON would otherwise scroll sideways for screens) */
 .md pre code { padding: 0; background: none; font-size: var(--fs-s); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* the planner's plan inside its message: the list of plan.js, a size down, and the way to the Plan panel */
-.chat-body .plan { gap: var(--s4); }
-.chat-body .plan-item + .plan-item { padding-top: var(--s4); }
-.chat-body .plan-title { font-size: var(--fs-m); }
-.chat-body .plan-desc { font-size: var(--fs); }
 .chat-body .plan-brief { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); min-width: 0; }
 .chat-body .plan-brief-head { margin: 0; font-size: var(--fs-s); font-weight: 600; color: var(--text-3); }
 .chat-body .plan-brief-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
@@ -2164,7 +2075,7 @@ body[data-view="chat"][data-run="none"] .followup:not([data-off="true"]) { margi
   .tab[aria-selected="true"]::after { transform: none; }
   /* new rows and new messages rise into place */
   .log tr.fresh td { animation: fresh 1.2s ease-out, row-in 240ms var(--ease-out); }
-  .chat-entry, .msg { animation: rise 260ms var(--ease-out) backwards; }
+  .msg { animation: rise 260ms var(--ease-out) backwards; }
   /* a side panel comes in from the bar that opened it */
   .side { animation: side-in var(--dur-slow) var(--ease-out) backwards; }
   .side-view { animation: fade-in var(--dur) var(--ease-out) backwards; }
@@ -2295,8 +2206,6 @@ body[data-view="chat"][data-run="none"] .followup:not([data-off="true"]) { margi
    Thinking view glide to the agent that was picked. Nothing of it for a reader who asked for less motion. */
 @media (prefers-reduced-motion: no-preference) {
   .think, .pview { animation: fade-in var(--dur) var(--ease-out) backwards; }
-  .think-cols { scroll-behavior: smooth; }
-  .think-chip { transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out); }
 }
 
 } /* @layer legacy */

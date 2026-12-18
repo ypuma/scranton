@@ -40,7 +40,7 @@ test('approval state exposes its checkpointed timeout and ISO deadline unchanged
   };
   const input = {
     sessionId: 'stable', messages: [], model: getModel('openai', 'gpt-4o'),
-    definitions: [], allow: [], maxTurns: 2, keywords: ['TASK_COMPLETE'],
+    definitions: [], allow: ['write'], maxTurns: 2, keywords: ['TASK_COMPLETE'],
     approvals: { tools: ['write'], timeoutSeconds: 60 },
   };
   const llm = createScriptedProvider([
@@ -60,4 +60,30 @@ test('approval state exposes its checkpointed timeout and ISO deadline unchanged
   assert.equal(waiting.length, 2);
   assert.deepEqual(waiting[1], waiting[0]);
   assert.equal(llm.calls.length, 2, 'completed model steps are not rerun');
+});
+
+test('missing tool permissions deny the call without disabling workflow reporting', async () => {
+  for (const allow of [undefined, 'read', null]) {
+    const receipts = [];
+    const wf = {
+      now: async () => 0, runStep: body => body(1), setEvent: async () => {}, recv: async () => null,
+      writeStream: async (stream, event) => {
+        if (stream === 'history' && event.message?.role === 'toolResult') receipts.push(event.message);
+      },
+      closeStream: async () => {},
+    };
+    const input = {
+      sessionId: 'legacy', messages: [], allow, maxTurns: 2, definitions: [], fileReviewVersion: 2,
+      model: getModel('openai', 'gpt-4o'),
+    };
+    const llm = createScriptedProvider([
+      { toolCalls: [{ id: 'check', name: 'read', arguments: { path: 'example.txt' } }] },
+      { text: 'Permission denied.' },
+    ]);
+    const result = await runAgentWorkflow(wf, input, { controller: new AbortController(), llm });
+    assert.equal(result.text, 'Permission denied.');
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].isError, true);
+    assert.match(JSON.stringify(receipts[0].content), /not allowed/);
+  }
 });

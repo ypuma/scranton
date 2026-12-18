@@ -206,3 +206,59 @@ test('diagnostic tail keeps the final eight lines and masks the last credential'
   assert.match(result, /401 last diagnostic token=\[redacted\]/);
   assert.doesNotMatch(result, /old-error|diagnostic-0\b|sk-lastfixture/);
 });
+
+test('provider diagnostics and tool activity mask labelled secrets before presentation', async () => {
+  const { errorText } = await import('../../src/core/redact.js');
+  const { cleanActivity } = await import('../../src/core/live-activity.js');
+  const input = 'GITHUB_TOKEN=fixture-token DB_PASSWORD="dev \\"fixture\\"" "oauth_token":"secret\\"value" Authorization: Basic Zml4dHVyZQ== ok=false';
+  for (const text of [errorText(input, {}), cleanActivity(input)]) {
+    assert.doesNotMatch(text, /fixture|secret|value|Zml4dHVyZQ/);
+    assert.match(text, /ok=false/);
+  }
+  const env = { DB_PASSWORD: 'shared-part', TEST_TOKEN: 'shared-part-long-tail', TOKENIZERS_PARALLELISM: 'false' };
+  const msg = errorText('shared-part-long-tail shared-\u001b[0mpart-long-tail ok=false', env);
+  assert.doesNotMatch(msg, /shared-part|long-tail/);
+  assert.match(msg, /ok=false/);
+});
+
+test('ordinary speech remains readable and quote-delimited auth tokens do not escape', async () => {
+  const { cleanActivity } = await import('../../src/core/live-activity.js');
+  const label = 'Basic arithmetic is done. Tests of basic tools passed.';
+  assert.equal(cleanActivity(label), label);
+  for (const token of ['Bearer "quoted value"', 'Authorization: Basic "quoted value"', 'password="unfinished quoted value\\']) {
+    assert.doesNotMatch(cleanActivity(token), /quoted|value/);
+  }
+});
+
+test('numeric token limits are ordinary settings but numeric passwords stay hidden', async () => {
+  const { errorText } = await import('../../src/core/redact.js');
+  const message = errorText('Listen on port 8000, skip 12345678', { MAX_THINKING_TOKENS: '8000', DB_PASSWORD: '12345678' });
+  assert.equal(message, 'Listen on port 8000, skip [redacted]');
+});
+
+test('known credentials sharing part of a value leave no tail in either order', async () => {
+  const { errorText } = await import('../../src/core/redact.js');
+  const values = ['fixture-head', 'head-end', 'end-again'];
+  for (const order of [values, [...values].reverse()]) {
+    const env = Object.fromEntries(order.map((value, i) => ['SECRET_' + i, value]));
+    assert.equal(errorText('begin fixture-head-end-again done', env), 'begin [redacted] done');
+  }
+  assert.equal(errorText('x '.repeat(2) + 'abababa', { TEST_TOKEN: 'ababa' }), 'x x [redacted]');
+});
+
+for (const [label, text, key] of [
+  ['label', '403 password=visible-part', 'password'],
+  ['quote', '403 password="known,visible-part"', '"known'],
+  ['URL', '403 https://bob:visible-part@example.test', 'part@ex'],
+  ['prefix', '403 sk-visible-part-key-87654321', 'sk-vis'],
+  ['header', '403 set-cookie: id=visible-part;', 'cookie'],
+  ['separator', '403 token=visible-part', '403 token='],
+  ['CRLF', '403 multi\r\nvisible-part\n', 'multi\r\nvisible-part'],
+  ['control', '403 known\u009cvisible-part', 'known\u009cvisible-part'],
+]) test('diagnostics combine an overlapping ' + label + ' with ordinary masks', async () => {
+  const { maskDiagnostic } = await import('../../src/core/diagnostic-secrets.js');
+  const safe = maskDiagnostic(text, [key]);
+  assert.doesNotMatch(safe, /visible|ible-part/);
+  assert.match(safe, /\[redacted\]/);
+  if (!key.includes('403')) assert.match(safe, /403/);
+});

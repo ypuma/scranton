@@ -1,9 +1,10 @@
 // The event log of the activity panel: a WAI-ARIA data grid with one tab stop (a roving tabindex on one cell, kept
 // by row seq and column so it survives new rows, filters and the trim), the APG grid keys, rows that open on Enter,
 // Space or a click, and tail-follow that pauses while the reader is on an older row. Drawn from public/js/log.js.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { DETAIL, FOLLOW_SLACK_PX, KEYS, logRow } from '/js/log.js';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { DETAIL, FOLLOW_SLACK_PX, KEYS, logCounts, logRow, matchingRows } from '/js/log.js';
 import { useStore } from '../use-store.js';
+import { FilterField } from '../shared/filter-field.jsx';
 import { CopyButton } from '../shared/text.jsx';
 
 const FILTERS = [
@@ -13,13 +14,13 @@ const FILTERS = [
 ];
 const shownBy = (filter) => (row) => filter === 'all' || (filter === 'main' ? row.cat !== 'ticks' : row.cat === filter);
 
-function Row({ row, open, stop, fresh }) {
+const Row = memo(function Row({ row, open, stop, fresh }) {
   const cell = (c, className, children) => (
     <td className={className} tabIndex={stop === c ? 0 : -1} aria-expanded={open}>{children}</td>
   );
   return (
     <tr data-cat={row.cat} data-tone={row.tone} data-seq={String(row.seq)} data-expanded={open ? '' : undefined} className={fresh ? 'fresh' : undefined}>
-      {cell(0, 't-time', row.when)}
+      {cell(0, 't-time', <time dateTime={row.entry.ts ?? undefined} title={row.entry.ts ?? ''}>{row.when}</time>)}
       {cell(1, 't-source', row.source)}
       {cell(2, 't-type', <span>{row.type}</span>)}
       {/* the text has a box of its own: a table cell cannot cut after two lines */}
@@ -38,10 +39,12 @@ function Row({ row, open, stop, fresh }) {
       </>)}
     </tr>
   );
-}
+});
 
-export function EventLog({ store }) {
-  const { s, counts, reveal } = useStore(store);
+export function EventLog({ store, active = true }) {
+  const { s, counts: totals, reveal, inspection } = useStore(store, active);
+  const source = inspection?.source;
+  const [query, setQuery] = useState('');
   const scroller = useRef(null);
   const table = useRef(null);
   const body = useRef(null);
@@ -61,6 +64,7 @@ export function EventLog({ store }) {
   if (id !== runId) {
     // another run: a clean grid (state set while rendering, so React draws the new run at once)
     setRunId(id);
+    setQuery('');
     setOpen(new Set());
     setAt({ current: null, col: DETAIL });
     r.lastSeq = 0;
@@ -69,11 +73,21 @@ export function EventLog({ store }) {
     r.views = new Map();
   }
   const entries = s?.log ?? [];
-  const rows = entries.map((e) => {
+  // The cache follows the reducer's bounded log, including a long-lived run with many open rows.
+  const oldest = entries[0]?.seq ?? Infinity;
+  for (const seq of r.views.keys()) {
+    if (seq >= oldest) break;
+    r.views.delete(seq);
+    r.freshSeqs.delete(seq);
+  }
+  if ([...open].some(seq => seq < oldest)) setOpen(new Set([...open].filter(seq => seq >= oldest)));
+  const all = entries.map((e) => {
     let v = r.views.get(e.seq);
     if (v?.entry !== e) r.views.set(e.seq, (v = logRow(e, s)));
     return v;
   });
+  const rows = matchingRows(all, source, query);
+  const counts = rows === all ? totals : logCounts({ log: rows.map(r => r.entry) });
   const visible = rows.filter(shownBy(filter));
   // a row the filter hides cannot take focus, so the stop moves to the next newer row, else to the newest
   const stopRow = (at.current === null ? null : visible.find((v) => v.seq >= at.current)) ?? visible.at(-1);
@@ -86,13 +100,13 @@ export function EventLog({ store }) {
     return el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_SLACK_PX;
   };
   // before the page changes: whether the reader followed the newest row, and whether the focus was in the log
-  const fresh = entries.filter((e) => e.seq > r.lastSeq);
-  if (fresh.length && entries.at(-1).seq !== r.lastSeq) {
+  const fresh = visible.filter((e) => e.seq > r.lastSeq);
+  if (fresh.length) {
     r.wasFollowing = r.newRun || r.follow || (!r.held && laidOut() && atBottom());
     r.fresh = fresh.length;
     if (fresh.length <= 3) for (const e of fresh) r.freshSeqs.add(e.seq);
-    r.lastSeq = entries.at(-1).seq;
   }
+  r.lastSeq = entries.at(-1)?.seq ?? 0;
   r.focused = Boolean(table.current?.contains(document.activeElement));
 
   function toBottom() {
@@ -108,7 +122,6 @@ export function EventLog({ store }) {
   }
 
   useLayoutEffect(() => {
-    const changed = r.newRun || r.fresh > 0;
     if (r.newRun) {
       r.newRun = false;
       r.follow = true;
@@ -126,7 +139,7 @@ export function EventLog({ store }) {
       }
     }
     // the focused row went (trim, new run): the stop takes the focus, else the grid, never the page
-    if (changed && r.focused && !body.current.contains(document.activeElement)) {
+    if (r.focused && !body.current.contains(document.activeElement)) {
       (body.current.querySelector('td[tabindex="0"]') ?? table.current).focus({ preventScroll: true });
     }
   });
@@ -244,6 +257,19 @@ export function EventLog({ store }) {
     if (!body.current.contains(ev.relatedTarget) && stopRow && stopRow === visible.at(-1)) setAt((prev) => ({ ...prev, current: null }));
   };
 
+  function clearSource() {
+    store.inspect(null);
+    const lane = [...document.querySelectorAll('button[data-events]')].find(el => el.dataset.events === source);
+    (lane ?? document.getElementById('log-search'))?.focus();
+  }
+  useLayoutEffect(() => {
+    if (!inspection) return;
+    setFilter('all');
+    setQuery('');
+    const input = document.getElementById('log-search');
+    input?.focus({ preventScroll: true });
+    input?.scrollIntoView?.({ block: 'nearest' });
+  }, [inspection]);
   const pick = (name) => setFilter(name);
   // once the filter took effect: the newest row of what it shows
   const firstFilter = useRef(true);
@@ -253,11 +279,18 @@ export function EventLog({ store }) {
       return;
     }
     toBottom();
-  }, [filter]);
+  }, [filter, inspection, query]);
   // a row of another day says its date, and the column makes room for it
   const dated = rows.some((v) => v.when.length > 8);
   return (
     <>
+      <FilterField id="log-search" label="Filter events by text" placeholder="Find events, tools or agents"
+        value={query} onChange={setQuery} onKeyDown={event => {
+          if (source && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); clearSource(); }
+        }}>
+        {source && <button className="log-source" type="button" onClick={clearSource} title="Return to lane"
+          aria-label={`Clear lane filter for ${source}`}>{source} ×</button>}
+      </FilterField>
       <div className="panel-tools">
         <div className="segmented" role="group" aria-label="Filter events" id="log-filters">
           {FILTERS.map((f) => (
@@ -276,7 +309,9 @@ export function EventLog({ store }) {
             {rows.map((v) => <Row key={`${id}:${v.seq}`} row={v} open={open.has(v.seq)} stop={v === stopRow ? at.col : -1} fresh={r.freshSeqs.has(v.seq)} />)}
           </tbody>
         </table>
-        <p className="log-empty" id="log-empty" hidden={rows.length > 0}>No events yet</p>
+        <p className="log-empty" id="log-empty" role="status" hidden={visible.length > 0}>
+          {entries.length ? 'No matching events' : 'No events yet'}
+        </p>
       </div>
       <button type="button" className="jump" id="log-jump" hidden={jump.hidden} onClick={toBottom}>{jump.unseen ? `${jump.unseen} new · Jump to latest` : 'Jump to latest'}</button>
     </>

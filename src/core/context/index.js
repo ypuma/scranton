@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createInstructionCache } from '../instructions.js';
 import { loadAgentsMd, PACKAGE_ROOT } from '../config.js';
 import { createContextStore } from './store.js';
+import { commitContext } from './writer.js';
 import { readTurns } from './turns.js';
 import { buildTeamPack, buildPipelineContext, pipelineSections, safeText } from './pack.js';
 import { LIMITS as L, DEFAULT_BUDGET, UNKNOWN_RECIPIENT, budgetFor, briefFor, pipelineAllowance } from './limits.js';
@@ -25,13 +26,17 @@ export function createContext({ dataDir, registry, redact = defaultRedact, now =
     try { exclude = registry.listChats(p).map(chat => chat.hiveDir).filter(dir => typeof dir === 'string'); } catch { /* Instructions remain available when chat history is degraded. */ }
     return cachedInstructions(project.workspace, { enabled, scratchDir: path.join(dataDir, '.scratch'), exclude });
   };
-  const store = (p, c) => createContextStore(dataDir, p, c);
+  const store = (p, c) => createContextStore(dataDir, p, c, { retryReplacement: true });
   const scope = (p, c) => { scopeOf(p); return registry.getChat(p, c); };
   function gather(p, c, options = {}) {
     const chat = scope(p, c), project = store(p), state = store(p, c);
     if (project.degraded || state.degraded) throw Error('Unavailable context storage');
     const tasks = Boolean(scopeOf(p).tasks);
-    const settings = tasks ? { ...project.settings(), crossChat: false } : project.settings(), notes = tasks ? { text: '' } : project.notes(), resetAt = state.state().resetAt;
+    const settings = project.settings();
+    // Missing settings use the initial preference. An unreadable preference
+    // must not quietly turn sharing back on, even for one run.
+    if (tasks || project.degraded) settings.crossChat = false;
+    const notes = tasks ? { text: '' } : project.notes(), resetAt = state.state().resetAt;
     const budget = { bytes: L.readBytes - Buffer.byteLength(notes.text), cache: new Map() };
     const own = readTurns({ dataDir, projectId: p, chat, activeRunId: options.activeRunId, inspect: options.inspect, since: resetAt, redact: options.redact ?? redact, budget });
     own.degraded ||= project.degraded || state.degraded;
@@ -77,11 +82,29 @@ export function createContext({ dataDir, registry, redact = defaultRedact, now =
     registry.getProject(p);
     return instructions(p).then(value => statusDocument(p, value));
   }
-  function statusDocument(p, instructionStatus) {
+  // A later CLI edit can land while the instruction scan awaits I/O. The
+  // response must carry our committed field and its revision as a pair.
+  function save(p, mutate) {
+    return commitContext(() => {
+      registry.getProject(p);
+      const committed = mutate(store(p));
+      return Promise.resolve().then(() => instructions(p)).then(
+        value => statusDocument(p, value, committed),
+        () => ({ ...statusDocument(p, null, committed), degraded: true }),
+      );
+    });
+  }
+  function statusDocument(p, instructionStatus, committed = {}) {
     const project = store(p);
-    let degraded = false;
-    const result = { v: 2, instructions: instructionStatus, settings: project.settings(), defaults: { budget: { ...DEFAULT_BUDGET }, window: L.window, percent: [L.percentMin, L.percentMax], tokens: [L.tokensMin, L.tokensMax], models: L.overrides,
-      pipeline: [Math.floor((L.pipelineHistoryFloor + L.pipelineContextFloor) / 4), Math.floor((Math.floor(L.enginePromptBytes / 4) + Math.floor(L.enginePromptBytes / 8)) / 4)], pipelineBytes: { history: [L.pipelineHistoryFloor, Math.floor(L.enginePromptBytes / 4)], context: [L.pipelineContextFloor, Math.floor(L.enginePromptBytes / 8)] } }, notes: project.notes(), chats: registry.listChats(p).filter((c) => c.projectId === p).map((chat) => {
+    let degraded = false, chats;
+    try { chats = registry.listChats(p); }
+    catch (error) {
+      if (!committed.notes && !committed.settings) throw error;
+      chats = [];
+      degraded = true;
+    }
+    const result = { v: 2, instructions: instructionStatus, settings: committed.settings ?? project.settings(), defaults: { budget: { ...DEFAULT_BUDGET }, window: L.window, percent: [L.percentMin, L.percentMax], tokens: [L.tokensMin, L.tokensMax], models: L.overrides,
+      pipeline: [Math.floor((L.pipelineHistoryFloor + L.pipelineContextFloor) / 4), Math.floor((Math.floor(L.enginePromptBytes / 4) + Math.floor(L.enginePromptBytes / 8)) / 4)], pipelineBytes: { history: [L.pipelineHistoryFloor, Math.floor(L.enginePromptBytes / 4)], context: [L.pipelineContextFloor, Math.floor(L.enginePromptBytes / 8)] } }, notes: committed.notes ?? project.notes(), chats: chats.filter((c) => c.projectId === p).map((chat) => {
       const state = store(p, chat.id), resetAt = state.state().resetAt;
       degraded ||= state.degraded;
       let turns = 0;
@@ -135,8 +158,8 @@ export function createContext({ dataDir, registry, redact = defaultRedact, now =
       sections, developer: engine === 'team' ? { model: recipients.developer, budget: { tokens: briefFor(g.settings, recipients.developer), used: tokens(pack.developer) }, chars: pack.developer.length, tokens: tokens(pack.developer), text: pack.developer } : null };
   }
   return { status, inspect,
-    configure(p, value) { registry.getProject(p); store(p).configure(value); return status(p); },
-    setNotes(p, text) { registry.getProject(p); store(p).setNotes(text); return status(p); },
+    configure(p, value, expected) { return save(p, s => ({ settings: s.configure(value, expected) })); },
+    setNotes(p, text, expected) { return save(p, s => ({ notes: s.setNotes(text, expected) })); },
     reset(p, c) { scope(p, c); store(p, c).setReset(new Date(now()).toISOString()); return inspect(p, c); },
     restore(p, c) { scope(p, c); store(p, c).setReset(null); return inspect(p, c); },
     forTeam(p, c, options = {}) {

@@ -1,5 +1,5 @@
 import { tailLines } from './util.js';
-import { cleanActivity } from './live-activity.js';
+import { knownSecrets, maskDiagnostic } from './diagnostic-secrets.js';
 
 export function errorText(value, env, cut = false) {
   let text = String(value ?? '');
@@ -27,16 +27,7 @@ export function errorText(value, env, cut = false) {
       marked = true;
     }
   }
-  for (const [key, secret] of Object.entries(env)) {
-    if (/KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(key) && typeof secret === 'string' && secret.length >= 4) text = text.split(secret).join('[redacted]');
-  }
-  text = text.replace(/\b(?:set-cookie|cookie)\s*:[^\r\n]*/gi, (header) => header.slice(0, header.indexOf(':') + 1) + ' [redacted]')
-    .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@')
-    .replace(/([?&](?:key|signature|credential)=)[^&#\s"']*/gi, '$1[redacted]')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/\b(api[_-]?key|(?:access[_-]?|refresh[_-]?|id[_-]?)?token|(?:client[_-]?)?secret|password|authorization)\s*(?:["']\s*)?[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]')
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted]');
-  return (marked ? '[cut] ' : '') + cleanActivity(text).slice(marked ? -2042 : -2048);
+  return (marked ? '[cut] ' : '') + maskDiagnostic(text, knownSecrets(env)).slice(marked ? -2042 : -2048);
 }
 
 export function errorTail(value, env, cut = false) {

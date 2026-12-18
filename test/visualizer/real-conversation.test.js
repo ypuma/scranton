@@ -94,6 +94,13 @@ function parity(name) {
   return { s, events, snapshot, entries: teamChatAdapter({ events, state: s, runs: [] }) };
 }
 
+// Replay identical usage events without the demo marker to check both display paths.
+function billableReply(events) {
+  const [started, ...tail] = events;
+  const ordinary = [{ ...started, execution: { ...started.execution, fake: false, simulated: false } }, ...tail];
+  return teamChatAdapter({ events: ordinary, state: reduceAll(ordinary) }).at(-1).context;
+}
+
 test('a conversation run with milestones: reply, totals and statuses as state.json, and the adapter yields the report', () => {
   const { s, events, snapshot, entries } = parity('report');
   assert.equal(events[0].execution.conversation, true, 'the run recorded the switch');
@@ -108,7 +115,8 @@ test('a conversation run with milestones: reply, totals and statuses as state.js
   assert.equal(replies.length, 1, 'exactly one reply entry');
   assert.equal(entries.at(-1), replies[0], 'and it is the last entry');
   assert.deepEqual([replies[0].replyKind, replies[0].text, replies[0].tone, replies[0].who.name], ['report', snapshot.reply.text, 'ok', 'Planner']);
-  assert.match(replies[0].context, /^Success · 3\/3 milestones · \d+ files? written · [\d.]+k tokens · \$\d+\.\d+ · \d+s$/);
+  assert.match(replies[0].context, /^Demo · Success · 3\/3 milestones · \d+ files? integrated · \d+s$/);
+  assert.match(billableReply(events), /^Success · 3\/3 milestones · \d+ files? integrated · [\d.]+k tokens · \$\d+\.\d+ · \d+s$/);
 
   // every agent message of the run is an agent entry, and no mailbox summary doubles one
   const messages = events.filter((e) => e.type === 'agent_message');
@@ -138,7 +146,8 @@ test('a question: the Planner answers directly, without a plan, and the reply is
   assert.equal(events.some((e) => e.type === 'plan_ready' || e.type === 'milestone_started'), false);
   assert.deepEqual(entries.filter((x) => x.kind === 'reply').map((x) => [x.replyKind, x.text, x.tone]), [['answer', snapshot.reply.text, 'ok']]);
   assert.equal(entries.at(-1).kind, 'reply');
-  assert.match(entries.at(-1).context, /^Success · [\d.]+k tokens · \$\d+\.\d+ · \d+s$/, 'no milestones to count');
+  assert.match(entries.at(-1).context, /^Demo · Success · \d+s$/, 'no milestones or charges to count');
+  assert.match(billableReply(events), /^Success · [\d.]+k tokens · \$\d+\.\d+ · \d+s$/, 'no milestones to count');
   // the answer is published as the reply only, not a second time as an agent message
   assert.equal(entries.some((x) => x.kind === 'agent' && x.text.includes(snapshot.reply.text)), false);
 });

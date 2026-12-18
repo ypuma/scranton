@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import { entries, historyBudget, historyRuns, journal, json, validName as id } from './dreaming/history.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readRunLease } from './run-lease.js';
@@ -7,51 +7,19 @@ import { promptAudit } from './prompts.js';
 import { ADAPTER_LIMITATIONS, OBSERVATION_TEXT } from './dreaming/index.js';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
-const id = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+// Run launchers need to signal a transport, not render an entire status view.
+export function interruptReflection(dreaming, projectId) {
+  try {
+    const dream = dreaming?.(projectId);
+    if (dream?.interruptForRun) dream.interruptForRun();
+    else Promise.resolve(dream?.cancelReflection?.()).catch(() => {});
+  } catch { /* Optional reflection must never block a launch. */ }
+}
+
 const terminal = new Set(['succeeded', 'failed', 'rejected', 'cancelled']);
 const fail = () => { throw Object.assign(Error('Dreaming history is unavailable or unsafe'), { status: 409 }); };
 const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 
-// No realpath fallback: even an in-root redirected history is not a source.
-function safe(base, rel) {
-  let current = path.resolve(base);
-  for (const part of ['', ...rel.split('/')]) {
-    if (part) { if (part === '..' || part === '.' || part.includes('\\')) fail(); current = path.join(current, part); }
-    const stat = fs.lstatSync(current);
-    if (stat.isSymbolicLink() || fs.realpathSync(current) !== current) fail();
-  }
-  return current;
-}
-function entries(base, rel, cap = 128) {
-  try {
-    const result = [];
-    const dir = fs.opendirSync(safe(base, rel));
-    try { let row; while ((row = dir.readSync())) { if (result.length >= cap) fail(); result.push(row.name); } }
-    finally { dir.closeSync(); }
-    return result.filter(id).sort();
-  } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
-}
-function read(base, rel, budget, max = 2 * 1024 * 1024) {
-  const file = safe(base, rel), stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.size > max || budget.bytes < stat.size) fail();
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const bytes = Buffer.alloc(stat.size + 1); let length = 0, n;
-    while (length < bytes.length && (n = fs.readSync(fd, bytes, length, bytes.length - length, null))) length += n;
-    if (length !== stat.size || fs.fstatSync(fd).size !== length) fail();
-    budget.bytes -= length;
-    const data = bytes.subarray(0, length);
-    return { text: new TextDecoder('utf-8', { fatal: true }).decode(data), source: { path: rel, sha256: hash(data) } };
-  } finally { fs.closeSync(fd); }
-}
-function json(base, rel, budget) { const r = read(base, rel, budget, 256 * 1024); return { ...r, value: JSON.parse(r.text) }; }
-function journal(base, rel, budget, engine) {
-  const r = read(base, rel, budget);
-  if (!r.text.endsWith('\n')) fail();
-  const rows = r.text.trimEnd().split('\n').map((line) => JSON.parse(line));
-  if (!rows.length || rows.length > 10000 || rows.some((e, i) => !e || e.seq !== i + 1 || e[engine === 'team' ? 'v' : 'schema'] === 0)) fail();
-  return { ...r, rows };
-}
 function chainComplete(attempts, ceiling) {
   return Number.isInteger(ceiling) && ceiling >= 1 && ceiling <= 100 && attempts.length > 0 && attempts.length <= ceiling &&
     attempts.every((a, i) => a.ordinal === i + 1 && ['passed', 'failed'].includes(a.result) && a.quality === (a.result === 'passed' ? 1 : 0) && (i === attempts.length - 1 || a.result === 'failed')) &&
@@ -75,18 +43,14 @@ function pipelineAttemptScope(d) {
 export function createDreamingSources({ dataDir, projectId }) {
   if (!id(projectId)) fail();
   const base = path.resolve(dataDir), project = `projects/${projectId}`;
-  function chats(cap = 128) {
-    return entries(base, `${project}/chats`, cap).map((chatId) => {
-      const rel = `${project}/chats/${chatId}`, meta = json(base, `${rel}/chat.json`, { bytes: 256 * 1024 }).value;
-      if (meta.id !== chatId || meta.projectId !== projectId) fail();
-      return { chatId, rel, meta };
-    });
-  }
   function isBusy() {
     try {
-      for (const { rel, meta } of chats(10000)) {
+      for (const chatId of entries(base, project + '/chats')) {
+        const rel = project + '/chats/' + chatId;
+        const meta = json(base, rel + '/chat.json', { bytes: 256 * 1024 }).value;
+        if (meta.id !== chatId || meta.projectId !== projectId) fail();
         if (meta.mixed || meta.engine === 'pipeline') {
-          for (const run of entries(base, rel + '/pipeline/runs', 10000)) {
+          for (const run of entries(base, rel + '/pipeline/runs')) {
             const s = json(base, rel + '/pipeline/runs/' + run + '/status.json', { bytes: 256 * 1024 }).value;
             if (!terminal.has(s.status)) return true;
           }
@@ -108,7 +72,7 @@ export function createDreamingSources({ dataDir, projectId }) {
   }
 
   function collect() {
-    const episodes = [], reasons = new Map(), seen = new Set(), budget = { bytes: 16 * 1024 * 1024 };
+    const episodes = [], reasons = new Map(), seen = new Set(), budget = historyBudget();
     const note = (reason) => {
       const code = /legacy/.test(reason) ? 'legacy-attempts' : /external/.test(reason) ? 'external-sources' : /human/.test(reason) ? 'intervened-chain' : /truncat/.test(reason) ? 'truncated-history' : /incomplete/.test(reason) ? 'incomplete-chain' : /ambiguous|cohort|ceiling/.test(reason) ? 'ambiguous-chain' : /metadata/.test(reason) ? 'missing-attempts' : 'unavailable-sources';
       reasons.set(code, (reasons.get(code) ?? 0) + 1);
@@ -125,10 +89,10 @@ export function createDreamingSources({ dataDir, projectId }) {
         complete: attempts.length ? complete : true, intervened, retryCeiling: ceiling, cohort, sources, attempts,
         observations: intervened ? [] : observations.map((o) => ({ ...o, text: OBSERVATION_TEXT[o.key] ?? '' })) });
     }
-    function team(chatId, rel) {
-      const r = journal(base, `${rel}/events.jsonl`, budget, 'team'), es = r.rows, start = es[0], end = es.at(-1);
-      if (start.type !== 'run_started' || end.type !== 'run_finished' || !['success', 'partial', 'aborted', 'failed'].includes(end.status) || es.some((e) => e.runId !== start.runId || e.v !== 1)) fail();
-      if (start.execution?.simulated) { note('simulated Team run'); return; }
+    function team(chatId, rel, runId) {
+      const r = journal(base, rel + '/events.jsonl', budget, 'team', runId), es = r.rows, start = es[0], end = es.at(-1);
+      if (!['success', 'partial', 'aborted', 'failed'].includes(end.status)) fail();
+      if (start.execution?.simulated || start.demo || start.internal) { note('simulated Team run'); return; }
       const intervened = es.some((e) => ['hitl_request', 'hitl_response', 'circuit_breaker', 'chat_command_rejected'].includes(e.type) || e.type === 'chat_message' && e.from === 'human');
       if (es.some((e) => e.truncated === true)) { note('truncated Team run'); return; }
       const scopes = [...new Set(es.filter((e) => e.type === 'cycle_result').map((e) => e.milestoneId))];
@@ -156,12 +120,14 @@ export function createDreamingSources({ dataDir, projectId }) {
           attempts, [r.source], [{ key: `terminal:${end.status}`, text: '', verified: Boolean(autonomous) }], intervened || !autonomous, teamRecordedCohort(start));
       }
     }
-    function pipeline(chatId, rel, runId) {
-      const root = `${rel}/pipeline/runs/${runId}`, s = json(base, `${root}/status.json`, budget);
+    function pipeline(chatId, root, runId) {
+      const s = json(base, root + '/status.json', budget);
       if (!terminal.has(s.value.status)) return;
-      const meta = json(base, `${root}/run.json`, budget), cfg = json(base, `${root}/config.json`, budget), r = journal(base, `${root}/events.jsonl`, budget, 'pipeline');
-      if (s.value.run_id !== runId || r.rows.some((e) => e.run_id !== runId) || r.rows.at(-1)?.type !== 'run_finished') fail();
-      if (meta.value.demo === true) { note('simulated Pipeline run'); return; }
+      const meta = json(base, root + '/run.json', budget);
+      if (s.value.run_id !== runId || (meta.value.run_id !== undefined && meta.value.run_id !== runId)) fail();
+      if (meta.value.demo || meta.value.internal) { note('simulated Pipeline run'); return; }
+      const cfg = json(base, root + '/config.json', budget), r = journal(base, root + '/events.jsonl', budget, 'pipeline', runId);
+      if (r.rows.at(-1).data?.status !== s.value.status) fail();
       const intervened = r.rows.some((e) => e.type === 'run_suspended' ||
         e.type === 'run_resumed' && !(['plan', 'delivery'].includes(e.data?.gate) && e.data?.decision === 'approve' && e.data?.has_feedback === false) ||
         e.type === 'gate_decided' && (e.data?.decision !== 'approve' || e.data?.comment));
@@ -191,20 +157,11 @@ export function createDreamingSources({ dataDir, projectId }) {
       if (typeof applied === 'boolean') add('pipeline', chatId, runId, 'final-structure', meta.value.task, s.value.updated_at, s.value.status === 'succeeded' ? 'success' : s.value.status === 'failed' ? 'failed' : 'aborted', 1, [], sources,
         [{ key: `terminal:${s.value.status === 'succeeded' ? 'success' : s.value.status === 'failed' ? 'failed' : 'aborted'}`, text: '', verified: true }], intervened);
     }
-    let rows;
-    try { rows = chats(); } catch { note('unsafe, unavailable or over-limit chat inventory'); rows = []; }
-    for (const { chatId, rel, meta } of rows) {
+    for (const { chatId, engine, root, runId } of historyRuns(base, projectId, budget, note)) {
       try {
-        if (meta.mixed || meta.engine === 'pipeline') for (const runId of entries(base, `${rel}/pipeline/runs`)) {
-          try { pipeline(chatId, rel, runId); } catch { note('unsafe, malformed, truncated or over-limit Pipeline history'); }
-        }
-        if (meta.mixed || meta.engine !== 'pipeline') {
-          const hive = path.relative(base, path.resolve(meta.hiveDir ?? '')).split(path.sep).join('/');
-          if (!hive.startsWith(project + '/')) { note('external Team history excluded'); continue; }
-          for (const run of entries(base, `${hive}/runs`)) { try { team(chatId, `${hive}/runs/${run}`); } catch { note('unsafe, malformed, truncated or over-limit Team history'); } }
-          try { team(chatId, hive); } catch (e) { if (e.code !== 'ENOENT') note('unsafe, nonterminal or unavailable current Team history'); }
-        }
-      } catch { note('unsafe or over-limit run inventory'); }
+        if (engine === 'team') team(chatId, root, runId);
+        else pipeline(chatId, root, runId);
+      } catch { note('unavailable history'); }
     }
     return { episodes, limitations: [...reasons].flatMap(([code, count]) => Array.from({ length: Math.min(count, 256) }, () => ADAPTER_LIMITATIONS[code])) };
   }

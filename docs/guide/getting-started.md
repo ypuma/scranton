@@ -55,7 +55,9 @@ On failure, start with the terminal diagnostics, `.scranton-hive/state.json`, `.
 
 ## Try a scripted demo
 
-Choose a fresh workspace for each example. The demo writes a small project there. In the first example, QA rejects milestone `m2` once. The Developer retries it and all three milestones pass. Inspect the result with the dashboard, then run the generated tests directly.
+On a registered project in the desktop app or local dashboard, select **Demo** in the run form. Team writes to a new sample folder in the chat's data. Pipeline uses its bundled sample and asks you to review the plan and the patch. Both keep your project files unchanged. You can reopen the sample in history to inspect the work.
+
+The Team command line and a standalone dashboard with a single Hive use the workspace you give them. Choose a fresh workspace for each example. The demo writes a small project there. In the first example, QA rejects milestone `m2` once. The Developer retries it and all three milestones pass. Inspect the result with the dashboard, then run the generated tests directly.
 
 ```sh
 node bin/scranton.js demo --scenario flaky --delay 0 --workspace .scratch/quick-start/work --hive .scratch/quick-start/hive

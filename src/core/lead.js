@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_STALLED_CYCLES, DEFAULT_MILESTONE_TOKEN_BUDGET } from './config.js';
-import { dwightMessage, handoffBody, leadNudgeBody, leadRequestBody, runCheckBody, summaryLine } from './messages.js';
+import { breakerReason, dwightMessage, handoffBody, leadNudgeBody, leadRequestBody, runCheckBody, summaryLine } from './messages.js';
 import { MAX_MILESTONES, validatePlan } from './plan.js';
 import { normalizeFailure, sharedFingerprint, snapshotFingerprint } from './progress.js';
 import { ORCHESTRATION_TOOLS } from './tools/schema.js';
@@ -57,7 +57,8 @@ export function createCommandQueue() {
     },
     async drain(handler) {
       while (!closed) {
-        if (!waiting.length) {
+        // Only a delegate batch owns parallel work. Serialize commands that mutate the ledger.
+        if (!waiting.length || running.size) {
           await new Promise((resolve) => { wake = resolve; });
           wake = null;
           continue;
@@ -70,7 +71,7 @@ export function createCommandQueue() {
           if (pending.delete(command)) command.resolve(output);
         })();
         running.add(job);
-        void job.finally(() => running.delete(job));
+        void job.finally(() => { running.delete(job); wake?.(); });
       }
     },
     /** Answers every waiting command with `output`; the lead must never wait on a stopped host. */
@@ -85,18 +86,9 @@ export function createCommandQueue() {
   };
 }
 
-/** A history that can take a new user message: drops a trailing assistant turn whose tool calls have no results. */
-export function continuableHistory(messages) {
-  const list = [...messages];
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i].role !== 'assistant') continue;
-    const ids = (list[i].content ?? []).filter((block) => block.type === 'toolCall').map((block) => block.id);
-    const answered = new Set(list.slice(i + 1).filter((m) => m.role === 'toolResult').map((m) => m.toolCallId));
-    return ids.every((id) => answered.has(id)) ? list : list.slice(0, i);
-  }
-  return list;
-}
+export { continuableHistory } from './agent/history.js';
 
+const reviewable = led => led.delivery > 0 && led.deliveryCycle === led.cycle;
 const sameMilestone = (a, b) => JSON.stringify([a.title, a.description, a.acceptanceCriteria, a.dependsOn]) === JSON.stringify([b.title, b.description, b.acceptanceCriteria, b.dependsOn]);
 
 /** Runs a lead-mode run: the Planner is one long session that steers every other agent through orchestration tools. */
@@ -247,7 +239,9 @@ class LeadRun {
     this.ledger = ledger;
     this.plan = checked;
     this.revision = revision;
-    for (const m of checked.milestones) for (const role of ['dwight', ...this.gates]) host.register(role, m.id);
+    for (const { m, status } of ledger.values()) {
+      if (status === 'pending') for (const role of ['dwight', ...this.gates]) host.register(role, m.id, { reopen: true });
+    }
     host.publishPlan(checked, revision);
     return success({ revision, milestones: checked.milestones });
   }
@@ -269,7 +263,7 @@ class LeadRun {
         if (CLOSED.has(led.status)) return reject(`${where}: ${led.m.id} is already ${led.status}`);
         const missing = led.m.dependsOn.filter((id) => this.ledger.get(id)?.status !== 'passed');
         if (missing.length) return reject(`${where}: the prerequisites of ${led.m.id} have not passed (${missing.join(', ')}); finish them first or revise the plan`);
-        if (task.agent !== 'dwight' && led.delivery === 0) return reject(`${where}: ${led.m.id} has no Developer delivery yet; delegate it to dwight first`);
+        if (task.agent !== 'dwight' && !reviewable(led)) return reject(`${where}: ${led.m.id} has no Developer delivery yet; delegate it to dwight first`);
         (task.agent === 'dwight' ? developer : checked).add(led.m.id);
       }
       const instance = task.milestone ? `${task.agent}-${task.milestone}` : task.agent;
@@ -303,6 +297,8 @@ class LeadRun {
     const breaker = await this.breaker(led);
     if (breaker.skipped) return end({ skipped: true, error: `The human skipped ${m.id} when the circuit breaker tripped (${breaker.cause}); it is closed as skipped.` });
     led.cycle += 1;
+    // The Developer can mutate the checkout even when the run later fails or is blocked.
+    led.gatePasses.clear();
     led.changed = null;
     const feedback = breaker.feedback ?? null;
     const kind = feedback !== null ? 'feedback' : led.cycle === 1 ? 'task' : 'bug_report';
@@ -312,20 +308,29 @@ class LeadRun {
     host.deliver({ to: 'dwight', from: feedback !== null ? 'human' : 'michael', kind, milestone: m.id, cycle: led.cycle, body, summary: clip(feedback !== null ? `Human feedback: ${feedback}` : `${m.id}: ${oneLine(task.message)}`, 140) });
     const r = run.r = await host.runAgent('dwight', { milestone: m.id, cycle: led.cycle, session: task.session ?? 'continue' });
     Object.assign(run.out, { cycle: led.cycle, ok: r.ok && r.keyword === 'TASK_COMPLETE', keyword: r.keyword ?? null, report: clipReport(r.text), changed: null, ...(r.ok ? {} : { error: r.failure?.message ?? `${host.subject('dwight')} could not run` }), ...(feedback !== null ? { humanFeedback: feedback } : {}) });
-    if (!r.ok || r.keyword === 'BLOCKED') return run;
+    if (!run.out.ok) {
+      const reason = run.out.error ?? `${host.subject('dwight')} finished without [TASK_COMPLETE]`;
+      this.failCycle(led, reason, r.text || reason);
+      return run;
+    }
     try { await this.snapshot(led); }
-    catch (error) { return end({ ok: false, error: `The Developer's snapshot failed: ${error.message}` }); }
+    catch (error) {
+      const reason = `The Developer's snapshot failed: ${error.message}`;
+      this.failCycle(led, reason, reason);
+      return end({ ok: false, error: reason });
+    }
     run.out.changed = led.changed;
     led.delivery += 1;
-    led.gatePasses.clear();
+    led.deliveryCycle = led.cycle;
     led.devReport = r.text;
-    if (r.keyword !== 'TASK_COMPLETE') this.failCycle(led, `${host.subject('dwight')} finished without [TASK_COMPLETE]`, `${host.subject('dwight')} finished without [TASK_COMPLETE]`);
     return run;
   }
 
   async gateTask(task) {
     const { host } = this;
     const led = this.ledger.get(task.milestone), m = led.m, agent = task.agent;
+    // The most recent check owns this verdict, including a failure to verify.
+    led.gatePasses.delete(agent);
     const cycle = led.cycle, delivery = led.delivery, instanceId = `${agent}-${m.id}`;
     const run = { agent, instanceId, led, gate: true, out: { cycle, ok: false, keyword: null, report: '' }, r: null, result: 'error' };
     try {
@@ -455,7 +460,7 @@ class LeadRun {
     host.emit('circuit_breaker', { milestoneId: id, state: 'tripped', failedCycles: led.failed, maxFailedCycles, cause, stalledCycles: led.stalled, maxStalledCycles, tokens, tokenBudget: milestoneTokenBudget });
     const last = led.lastFailure ?? { reason: '', text: '' };
     const title = cause === 'stalled' ? `No progress on ${id}: ${last.progress ?? clip(oneLine(last.reason), 300)}` : cause === 'budget' ? `${id} used ${tokens} tokens without passing` : `${id} reached the cycle limit (${maxFailedCycles})`;
-    const choice = await host.askHuman({ milestoneId: id, title, reason: clip(`${clip(title, 180)}: ${summaryLine(last.text, 300)}`, 300), excerpt: last.text ? excerpt(last.text) : null, ...(last.gate ? { excerptLabel: 'Gate reports' } : {}) });
+    const choice = await host.askHuman({ milestoneId: id, title, reason: breakerReason(title, last.text), excerpt: last.text ? excerpt(last.text) : null, ...(last.gate ? { excerptLabel: 'Gate reports' } : {}) });
     if (choice.decision === 'abort') throw host.aborted(`Aborted by the human at ${id}`);
     this.resetWindow(led);
     if (choice.decision === 'skip') {
@@ -485,7 +490,7 @@ class LeadRun {
       this.close(led, status, why);
       return success({ milestone, status, reason: why, open: this.open().map((l) => l.m.id) });
     }
-    if (!led.delivery) return failure(`${milestone} has no Developer delivery yet; delegate it to dwight, then to the gates.`);
+    if (!reviewable(led)) return failure(`${milestone} has no Developer delivery yet; delegate it to dwight, then to the gates.`);
     const missing = this.gates.filter((gate) => led.gatePasses.get(gate) !== led.delivery);
     if (missing.length) return failure(`${milestone} cannot pass yet: ${missing.map((gate) => `${host.names[gate]} (${gate})`).join(', ')} ${missing.length === 1 ? 'has' : 'have'} not passed on the Developer's latest delivery (delivery ${led.delivery}). Delegate ${missing.length === 1 ? 'that gate' : 'those gates'} first.`);
     let files = null;
@@ -521,7 +526,7 @@ class LeadRun {
     return success({
       planRevision: this.plan ? this.revision : null,
       plan: this.plan?.milestones ?? [],
-      milestones: [...this.ledger.values()].map((led) => ({ id: led.m.id, status: led.status, cycle: led.cycle, failedCycles: led.failed, stalledCycles: led.stalled, delivery: led.delivery, gatesPassedOnLatest: led.delivery ? this.gates.filter((gate) => led.gatePasses.get(gate) === led.delivery) : [], tokens: host.milestoneTokens.get(led.m.id) ?? 0 })),
+      milestones: [...this.ledger.values()].map((led) => ({ id: led.m.id, status: led.status, cycle: led.cycle, failedCycles: led.failed, stalledCycles: led.stalled, delivery: led.delivery, reviewable: reviewable(led), gatesPassedOnLatest: reviewable(led) ? this.gates.filter((gate) => led.gatePasses.get(gate) === led.delivery) : [], tokens: host.milestoneTokens.get(led.m.id) ?? 0 })),
       sessions: [...host.sessions].map(([instance, s]) => ({ instance, agent: host.instances.get(instance)?.agent ?? instance, milestone: host.instances.get(instance)?.milestoneId ?? null, invocations: s.invocations, sessionId: s.sessionId, contextTokens: s.contextTokens, contextWindow: s.contextWindow, lastKeyword: s.lastKeyword, running: s.running })),
       limits: this.limits
     });

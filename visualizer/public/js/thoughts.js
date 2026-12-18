@@ -3,9 +3,11 @@
 // from it: its reasoning, its answers and its tool calls in the order they happened, with the block it is writing
 // now at the end. No DOM in the model part, so Node can test it.
 import { CLIENT_HEADERS } from './control.js';
+import { tracked, toolHistory, resultLabel } from './tool-results.js';
 import { toolLine } from './activity-model.js';
 import { instanceLabel, aboutAgent } from './state.js';
 import { stripBidi } from './format.js';
+import { cleanText } from './chat-entries.js';
 
 export const THOUGHTS_POLL_MS = 1500;
 export const THOUGHTS_RETRY_MS = 5000;
@@ -120,7 +122,7 @@ export function createThoughtLog({ url, onChange = null, fetch: ask = (...a) => 
 
 // The stream of every agent of the run on screen, in the order of the run view's agents; an instance the view no
 // longer lists (it only left thoughts) follows.
-// agents: the run view's. thoughts: createThoughtLog().get().thoughts. tools: the run's agent_tool events.
+// agents: the run view's. thoughts: createThoughtLog().get().thoughts. tools: the run's calls and status events.
 // tails: the /live instances (activity-model liveTails) or null. saved: the server keeps thoughts for this run.
 // state: the reducer state, for what an instance the view does not list is called (a custom agent by its name).
 // -> [{ id, name, short, role, about, status, live, line, items: [{ id, kind: 'reasoning' | 'answer' | 'tool', ts, text, cut }],
@@ -139,10 +141,13 @@ export function thoughtColumns({ agents = [], thoughts = [], tools = [], tails =
   };
   for (const a of agents) column(a.id, a);
   for (const t of thoughts) column(t.instanceId).items.push({ id: `t${t.n}`, kind: t.kind, ts: t.ts, text: t.text, cut: t.cut, order: t.n });
-  tools.forEach((e, i) => {
-    const text = toolLine(e);
-    if (text) column(e.instanceId ?? e.agent).items.push({ id: `e${e.seq ?? i}`, kind: 'tool', ts: e.ts ?? null, text, cut: false, order: i });
-  });
+  let order = 0;
+  for (const [e, result] of toolHistory(tools, state?.status === 'exited')) {
+    const text = stripBidi(toolLine(e));
+    if (text) column(e.instanceId ?? e.agent).items.push({ id: `e${e.seq ?? order}`, kind: 'tool', ts: e.ts ?? null,
+      text: tracked(e) ? `${text} · ${resultLabel(result)}` : text, cut: false, order });
+    order++;
+  }
   for (const c of byId.values()) {
     // by time; what shares a time stamp keeps the order it came in, a thought before the tool it led to
     c.items = c.items.map((x, i) => ({ x, i })).sort((a, b) => String(a.x.ts ?? '').localeCompare(String(b.x.ts ?? '')) || (a.x.kind === 'tool') - (b.x.kind === 'tool') || a.i - b.i)
@@ -158,6 +163,33 @@ export function thoughtColumns({ agents = [], thoughts = [], tools = [], tails =
   return [...byId.values()];
 }
 
+// Pipeline records agent messages, not a reasoning log. Its latest-message
+// fallback is history, even while the next block is being written.
+export function pipelineThoughtColumns(agents, events) {
+  const columns = thoughtColumns({ agents });
+  const byId = new Map(columns.map(c => [c.id, c]));
+  const fallback = new Map();
+  for (const agent of agents) {
+    const col = byId.get(agent.id);
+    col.live = agent.busy;
+    if (agent.text?.kind === 'message') fallback.set(agent.id, agent.text);
+    else if (col.live && agent.text) col.open = agent.text;
+  }
+  for (const e of events) {
+    if (e.type !== 'agent_message' || !e.data?.role) continue;
+    const { role, text, truncated } = e.data;
+    const col = byId.get(role + ':' + e.lane) ?? byId.get(role);
+    if (!col) continue;
+    const body = cleanText(text);
+    if (body.text.trim()) col.items.push({ id: 'm' + e.seq, kind: 'message', ts: e.ts, text: body.text, cut: body.truncated || truncated === true });
+  }
+  for (const [id, part] of fallback) {
+    const col = byId.get(id);
+    if (!col.items.length) col.items.push({ id: 'latest', kind: 'message', ts: null, text: part.body, cut: part.cut });
+  }
+  return columns;
+}
+
 // The stream of a column as it is laid out: a run of consecutive tool calls is one entry, named by its first call
 // (a run that grows stays the same entry).
 // -> [{ id, kind: 'reasoning' | 'answer', ts, text, cut } | { id, kind: 'tools', ts, calls: [{ id, ts, text }] }]
@@ -171,7 +203,7 @@ export function groupTools(items) {
   return out;
 }
 
-const KIND_WORD = { reasoning: 'Reasoning', answer: 'Answer', tools: 'Tools' };
+export const KIND_WORD = { reasoning: 'Reasoning', answer: 'Answer', message: 'Message', tools: 'Tools' };
 
 // One entry of groupTools as plain text, for the clipboard.
 export function entryText(x) {

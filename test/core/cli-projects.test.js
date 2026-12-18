@@ -72,3 +72,20 @@ test('projects and chats print readable text by default and JSON with --json', a
   assert.ok(output.text.startsWith(`${id}  Readable  `)); assert.throws(() => JSON.parse(output.text));
   output = io(dir); assert.equal(await runCli(['chats', id, '--data', data], output), 0); assert.equal(output.text, 'No chats yet.\n');
 });
+
+test('the CLI distinguishes a completed removal with leftover private storage from a refusal', async t => {
+  const dir = fixture(t), dataDir = path.join(dir, 'data');
+  const registry = createProjectRegistry({ dataDir });
+  const project = registry.addProject({ name: 'One', workspace: path.join(dir, 'ws'), create: true });
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === path.join(dataDir, 'projects', project.id)) throw Error('folder in use');
+    return rename(from, to);
+  });
+  const output = io(dir);
+  assert.equal(await runCli(['projects', 'remove', project.id, '--data', dataDir, '--delete-history'], output), 0);
+  assert.deepEqual(registry.listProjects(), []);
+  assert.match(output.text, /private files may remain/);
+  assert.match(output.text, /\.removals\/[a-f0-9-]+\.json/);
+  assert.ok(!output.text.includes(dataDir));
+});

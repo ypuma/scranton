@@ -3,10 +3,10 @@
 import {
   CLIENT_HEADERS, CONTROL_HEADERS, DECISION_LABEL, CONFIRM_DECISIONS, FEEDBACK_MAX,
   parseControl, buildRunRequest, buildHitlRequest, responseError, answeredInState, sentOutcome, hitlPhase,
-  hitlAnnouncement, hitlTitle, openPending, exitToShow, exitSettleLeft, exitKey, runInterrupted, notificationFor, documentTitle, humanWhere,
+  hitlAnnouncement, hitlTitle, openPending, exitToShow, exitSettleLeft, exitKey, runInterrupted, documentTitle, humanWhere,
   errorField, modelErrorRoles, controlGates, clip, exitHint, runModeOf,
   buildWorkflow,
-  roleIds, customNames, canReleaseOrphan, releaseOffered, recoveryText, recoveryTimes, startBlock,
+  roleIds, customNames, canReleaseOrphan, releaseOffered, stopOffered, recoveryText, recoveryTimes, startBlock, ownerKey, sameRequest,
 } from './control.js';
 import { trustKey, isTrusted, rememberTrust } from './trust.js';
 import { formatClock, stripBidi } from './format.js';
@@ -14,11 +14,11 @@ import { scopedUrl, runStartError, buildFollowUp, buildTaskRun } from './scope.j
 import { createConfirmStore } from './confirm-store.js';
 import { createRunFormStore } from './run-form-store.js';
 import { createRunPanelsStore } from './run-panels-store.js';
+import { createRunAlerts } from './run-alerts.js';
 import { createTopbarStore } from './topbar-store.js';
 
 const POLL_ALIVE_MS = 1000;
 const POLL_IDLE_MS = 5000;
-const NOTIFY_KEY = 'scranton.notify';
 const DISMISS_KEY = 'scranton.exitDismissed';
 const REFRESH_ON = new Set(['run_started', 'run_finished', 'hitl_request', 'hitl_response']);
 const MOVED = 'Another chat is on screen now. Nothing was sent.';
@@ -34,15 +34,16 @@ export const store = {
   },
 };
 
-export function postJson(url, body = {}) {
-  return sendJson('POST', url, body);
+export function postJson(url, body = {}, revision = null) {
+  return sendJson('POST', url, body, revision);
 }
 
 // Every control mutation is JSON with the client header (the server answers 415 without the content type).
-export async function sendJson(method, url, body = {}) {
+export async function sendJson(method, url, body = {}, revision = null) {
+  const headers = revision ? { ...CONTROL_HEADERS, 'If-Match': '"' + revision + '"' } : CONTROL_HEADERS;
   let res;
   try {
-    res = await fetch(url, { method, headers: CONTROL_HEADERS, body: JSON.stringify(body), cache: 'no-store' });
+    res = await fetch(url, { method, headers, body: JSON.stringify(body), cache: 'no-store' });
   } catch {
     return { ok: false, status: 0, error: 'The server did not answer. Is it still running?' };
   }
@@ -71,19 +72,17 @@ export function createControlPanel({
   const e = {
     announcer: $('control-announcer'),
   };
-  const tauriNotify = () => globalThis.__TAURI__?.notification ?? null;
-  const canBell = !tauriNotify() && typeof Notification === 'function';
 
   let control = parseControl(null);
   let mode = 'connecting';
-  let fetched = false;
+  let fetched = false, unavailable = false;
   let pollTimer = 0;
   let inflight = null;
   let again = false;
   let sent = null;
-  let sending = false;
+  let sending = null;
   let submitting = false;
-  let stopping = false;
+  let stopping = false, stopRetryAt = 0;
   let releasing = false;
   // what the last release could not check; shown until the next run or chat switch
   let releaseNote = '';
@@ -108,18 +107,22 @@ export function createControlPanel({
     },
   });
   const confirm = (question) => confirmStore.ask(question);
-  const notified = new Set();
   // bumped on every scope change: an answer that left for another chat is dropped
   let gen = 0;
   // viewing an archived run: nothing on screen can be answered or stopped
   let readOnly = false;
   // the New run drawer starts somewhere else than the chat on screen (+ New chat): { title, start(body) }
   let runTarget = null;
+  let drawerVersion = 0, followUpVersion = 0;
+  function followUpGuard() {
+    const operation = ++followUpVersion, version = drawerVersion;
+    return () => version !== drawerVersion || operation !== followUpVersion;
+  }
   let onStarted = null;
   // the target is the chat on screen (a pipeline chat's own drawer), not a chat made for the run
   let targetHere = false;
 
-  const gates = () => controlGates({ control, mode, submitting, sending, stopping, releasing });
+  const gates = () => controlGates({ control, mode, submitting, sending: Boolean(sending), stopping, releasing });
 
   // The team part of the drawer (run-form-store.js): the gate choice lasts across runs and reloads, like the model
   // choice; without one the drawer follows the server's configured workflow, else WORKFLOW_DEFAULT.
@@ -127,7 +130,15 @@ export function createControlPanel({
   const panels = createRunPanelsStore();
   const runForm = createRunFormStore({ getControl: () => control, models, onClose: () => closeRun(),
     onRequest: (text) => { if (pipelineForm?.snapshot().choice) pipelineForm.setTask(text); } });
+  let drawerEngine = pipelineForm?.snapshot().engine;
+  pipelineForm?.subscribe?.(() => {
+    const next = pipelineForm.snapshot().engine;
+    if (drawerEngine === next) return;
+    drawerEngine = next;
+    if (runForm.isOpen()) runForm.clearError();
+  });
   const say = (text) => { e.announcer.textContent = text; };
+  const alerts = createRunAlerts({ topbar, store, say });
 
   // A request for the chat on screen, fixed before anything is awaited: once another chat is on screen it is stale
   // and must not be sent, because url() would already point at the other chat.
@@ -153,29 +164,40 @@ export function createControlPanel({
     clearTimeout(pollTimer);
     const mine = gen;
     inflight = fetch(where, { cache: 'no-store', headers: CLIENT_HEADERS })
-      .then((r) => (r.ok ? r.json().catch(() => null) : null), () => undefined)
+      .then(r => r.ok ? r.json().catch(() => undefined) : r.status === 404 ? { enabled: false } : undefined, () => undefined)
       .then((doc) => {
         if (mine !== gen) return undefined;
         inflight = null;
         fetched = true;
-        // undefined = network error: keep what we know and try again
-        if (doc !== undefined) {
-          control = parseControl(doc);
+        // A failed check is not evidence that the previous run ended.
+        if (unavailable && typeof doc?.enabled === 'boolean') recoveryStatus = '';
+        unavailable = typeof doc?.enabled !== 'boolean';
+        if (!unavailable) {
+          const next = parseControl(doc);
+          if (ownerKey(control.run ?? control.orphan) !== ownerKey(next.run ?? next.orphan)) {
+            stopping = releasing = false;
+            stopRetryAt = 0;
+            recoveryStatus = '';
+            if (next.run && control.run) sent = null;
+          }
+          if (stopRetryAt && Date.now() >= stopRetryAt) stopping = false;
+          control = next;
           runForm.adopt(control);
         }
-        if (!control.run) stopping = false;
         render();
         if (again) {
           again = false;
           return refresh();
         }
-        if (control.enabled) schedule(control.run ? POLL_ALIVE_MS : POLL_IDLE_MS);
+        if (mode !== 'demo' && (control.enabled || unavailable)) schedule(control.run ? POLL_ALIVE_MS : POLL_IDLE_MS);
+        return !unavailable;
       });
     return inflight;
   }
 
   function setMode(next) {
     const prev = mode;
+    if (prev !== next) alerts.invalidate();
     mode = next;
     if (next === 'demo') {
       clearTimeout(pollTimer);
@@ -194,9 +216,11 @@ export function createControlPanel({
     inflight = null;
     again = false;
     control = parseControl(null);
-    fetched = false;
-    sent = null;
-    sending = false;
+    fetched = unavailable = false;
+    sent = sending = null;
+    feedback = blankFeedback();
+    stopRetryAt = 0;
+    recoveryStatus = '';
     stopping = false;
     releasing = false;
     releaseNote = '';
@@ -215,7 +239,9 @@ export function createControlPanel({
 
   function setReadOnly(next) {
     if (readOnly === next) return;
+    alerts.invalidate();
     readOnly = next;
+    if (readOnly) confirmStore.dropScoped();
     render();
   }
 
@@ -257,17 +283,22 @@ export function createControlPanel({
     const o = control.orphan ?? {};
     const text = recoveryText(o);
     const times = recoveryTimes(o);
+    const stop = stopOffered(o), release = releaseOffered(o);
+    const focused = document.activeElement?.id;
+    const move = focused === 'recovery-stop' && !stop || focused === 'recovery-release' && !release;
     panels.set({
       recovery: {
         title: text.title, meta: times.meta, detail: text.detail, error: o.recoveryError ?? '', times: times.times, status: recoveryStatus,
-        stop: { shown: Boolean(o.runId) && o.owner !== 'gone', disabled: !g.canStopOrphan, label: stopping ? 'Stop requested...' : 'Request stop' },
-        release: { shown: releaseOffered(o), disabled: !canReleaseOrphan(g, control, releasing), label: releasing ? 'Releasing...' : 'Release chat' },
+        owner: o.owner, runId: o.runId, host: o.host, mode: o.mode,
+        stop: { shown: stop, disabled: !g.canStopOrphan, label: stopping ? 'Stop requested...' : 'Request stop' },
+        release: { shown: release, disabled: !canReleaseOrphan(g, control, releasing), label: releasing ? 'Releasing...' : 'Release chat' },
       },
     });
-    const key = JSON.stringify([o.runId, o.owner, o.recoveryError, times]);
+    if (move) panels.want('recovery-title');
+    const key = JSON.stringify([ownerKey(o), o.recoveryError, times]);
     if (key === recoveryKey) return;
     recoveryKey = key;
-    const news = JSON.stringify([o.runId, o.startedAt, o.owner, o.recoveryError]);
+    const news = JSON.stringify([ownerKey(o), o.recoveryError]);
     if (news === recoveryNews) return;
     recoveryNews = news;
     say(`${text.title}${o.runId ? `: run ${o.runId}` : ''}. New runs are disabled.`);
@@ -283,11 +314,15 @@ export function createControlPanel({
 
   function renderEmpty(enabled, s) {
     // 'chat': the follow-up composer above says the same, so the page shows only one of them
-    const kind = enabled && !control.run && !gates().recovery && workspace() ? 'chat' : '';
+    const kind = unavailable ? 'offline' : !fetched && mode !== 'demo' && url('control') ? 'checking'
+      : enabled && !control.run && !gates().recovery && workspace() ? 'chat' : '';
     let words = { title: 'No run yet', detail: null };
-    if (!enabled) words = { title: 'No run yet', detail: null };
+    if (kind === 'offline') words = { title: 'Cannot reach Scranton', detail: 'Check the connection to see the current run.' };
+    else if (kind === 'checking') words = { title: 'Checking for an active run', detail: null };
+    else if (!enabled) words = { title: 'No run yet', detail: null };
+    else if (control.run?.starting) words = { title: 'Starting the run', detail: 'Preparing the workspace' };
     else if (control.run && !s?.runId) words = { title: 'Starting the run', detail: `process ${control.run.pid ?? '?'} is up, waiting for its first event` };
-    else if (gates().recovery) words = { title: 'Recovery required', detail: 'an earlier run still holds this chat; see the panel above' };
+    else if (gates().recovery) words = { title: 'Recovery required', detail: 'check the earlier run above' };
     else if (workspace()) words = { title: 'No run in this chat yet', detail: 'describe the goal above and start the first run' };
     panels.set({ empty: { enabled, kind, ...words } });
   }
@@ -304,24 +339,13 @@ export function createControlPanel({
     });
     if (!alive && document.activeElement?.id === 'stop-run') topbar.want('new-run');
     topbar.set('stop', {
-      shown: alive && !readOnly, disabled: stopping, label: stopping ? 'Stopping...' : 'Stop run',
-      title: stopping ? 'Stop requested - waiting for the run to exit' : 'Stop the run (finishes it as aborted)',
+      shown: alive && !readOnly, disabled: !g.canStop, label: stopping ? 'Stopping…' : stopRetryAt ? 'Retry stop' : 'Stop run',
+      title: control.run?.starting ? 'Waiting for the run to start' : stopping ? 'Waiting for the run to exit' : 'Stop this run',
     });
     // a Start that cannot be pressed says why, beside it
     const why = startBlock({ control, mode, target: Boolean(runTarget), replaying: replay, submitting });
     runForm.setFoot({ block: why || '', submitDisabled: runTarget ? !g.on || submitting : !g.canStart || replay, submitting });
-    renderBell();
-  }
-
-  function renderBell() {
-    if (!canBell) return topbar.set('bell', { shown: false });
-    const denied = Notification.permission === 'denied';
-    const pressed = !denied && Notification.permission === 'granted' && store.get(NOTIFY_KEY) === 'on';
-    topbar.set('bell', {
-      shown: true, pressed, disabled: denied,
-      title: denied ? 'Notifications are blocked for this page in the browser settings'
-        : pressed ? 'Notifications on - click to turn them off' : 'Notify me when a human is needed or a run finishes',
-    });
+    alerts.render();
   }
 
   // where focus goes when a panel that held it goes away; skipRecovery: the recovery panel is the one going
@@ -334,11 +358,12 @@ export function createControlPanel({
   // ------------------------------------------------------------ the answer panel
   // the request on screen (title, meta, reason, decisions), the feedback form, and the status line under them
   let hitlView = null;
-  let feedback = { open: false, text: '', invalid: false };
+  const blankFeedback = () => ({ open: false, text: '', invalid: false });
+  let feedback = blankFeedback();
   let hitlLine = { text: '', tone: '', again: false };
   function drawHitl() {
     panels.set({
-      hitl: hitlView && { ...hitlView, disabled: sending, feedback: { ...feedback, count: `${feedback.text.length} / ${FEEDBACK_MAX}` }, status: hitlLine },
+      hitl: hitlView && { ...hitlView, key: hitlKey, disabled: Boolean(sending), feedback: { ...feedback, count: `${feedback.text.length} / ${FEEDBACK_MAX}` }, status: hitlLine },
     });
   }
   // unchanged text is not drawn again, so the live region does not repeat itself every poll
@@ -355,11 +380,12 @@ export function createControlPanel({
     const next = enabled ? hitlPhase({ pending, sent }) : 'none';
     const prev = phase;
     phase = next;
-    const key = next === 'answer' ? `${pending.runId}:${pending.requestSeq}` : '';
+    const key = next === 'answer' ? JSON.stringify([ownerKey(control.run), pending.runId, pending.requestSeq]) : '';
     const news = hitlAnnouncement({ prev, next, fresh: key !== hitlKey, pending, outcome, decision, result: s?.result ?? null });
     if (news) say(news.text);
 
     if (next === 'none') {
+      sending = null;
       if (hitlView && inPanel('hitl')) park(fallbackFocus());
       hitlView = null;
       drawHitl();
@@ -379,7 +405,8 @@ export function createControlPanel({
           // the feedback box is labelled like its button
           feedbackLabel: DECISION_LABEL.feedback,
         };
-        feedback = { ...feedback, open: false };
+        feedback = blankFeedback();
+        sending = null;
         hitlLine = { text: '', tone: '', again: false };
         const active = document.activeElement;
         // never pull focus away from something the human is using elsewhere
@@ -418,45 +445,49 @@ export function createControlPanel({
     shownExit = exitKey(le);
     panels.set({
       exit: {
-        key: shownExit, title: `Run process exited with code ${le.exitCode}`,
+        key: shownExit, title: le.signal ? `Run ended with ${le.signal}` : `Run process exited with code ${le.exitCode}`,
+        signal: le.signal, stopRequested: le.stopRequested, code: le.exitCode,
         aside: [le.mode, formatClock(le.finishedAt), le.request && clip(le.request, 90)].filter(Boolean).join(' · '), asideTitle: le.request ?? '',
-        hint: exitHint(le), tail: le.outputTail ?? '',
+        hint: exitHint(le), tail: le.outputTail?.trim() ? le.outputTail : '',
       },
     });
   }
 
   // ------------------------------------------------------------ human answer
   // to: pin('hitl') and pending: the request it answers, both taken when the human chose (a confirm may sit between)
-  async function sendDecision(decision, text, to = pin('hitl'), pending = control.pendingHuman) {
+  async function sendDecision(decision, text, to = pinOwner('hitl', false), pending = control.pendingHuman) {
     if (to.stale()) return { error: MOVED };
+    if (!to.same() || !gates().canAnswer || phase !== 'answer' || !sameRequest(pending, openPending(control, getState()))) {
+      return { error: 'The question changed. Review the current request before answering.' };
+    }
     const built = buildHitlRequest({ decision, feedback: text }, pending);
     if (built.error) return built;
-    sending = true;
-    hitlStatus('Sending the answer...', 'busy');
+    const ticket = {};
+    sending = ticket;
+    hitlStatus('Sending your answer…', 'busy');
     render();
-    const r = await postJson(to.url, built.body);
-    // reset() already forgot this chat's busy flags
-    if (to.stale()) return {};
-    sending = false;
+    const r = await postJson(to.url, { ...built.body, runId: pending.runId, requestSeq: pending.requestSeq }, to.owner.revision);
+    if (to.stale() || sending !== ticket) return {};
+    sending = null;
     if (!r.ok) {
       hitlStatus(r.error, 'error');
       render();
-      if (r.status === 409) refresh();
+      if (r.status === 409 || r.status === 412) refresh();
       return { error: r.error };
     }
     sent = { runId: pending.runId, requestSeq: pending.requestSeq, decision, at: Date.now() };
-    feedback = { ...feedback, text: '' };
+    feedback = blankFeedback();
     render();
     refresh();
     return { focus: panels.target('hitl-status', 'hitl') };
   }
 
   function decide(d) {
-    if (!gates().canAnswer) return;
+    if (!gates().canAnswer || readOnly || phase !== 'answer') return;
     const ms = control.pendingHuman?.milestoneId;
     if (d === 'feedback') return toggleFeedback();
     if (CONFIRM_DECISIONS.has(d)) {
-      const to = pin('hitl');
+      const to = pinOwner('hitl', false);
       const pending = control.pendingHuman;
       confirm(d === 'skip'
         ? { title: `Skip milestone${ms ? ` ${ms}` : ''}?`, detail: 'It is marked as skipped and the run moves on to the next milestone. The work so far stays in the workspace.', ok: 'Skip milestone', scoped: to, action: () => sendDecision('skip', undefined, to, pending) }
@@ -469,21 +500,24 @@ export function createControlPanel({
   }
 
   function toggleFeedback() {
+    if (sending || readOnly || phase !== 'answer') return;
     const open = !feedback.open;
-    feedback = { ...feedback, open };
+    feedback = { ...feedback, open, invalid: false };
     if (open && hitlLine.tone === 'error') hitlLine = { text: '', tone: '', again: false };
     drawHitl();
     if (open) panels.want('hitl-text');
   }
 
   function cancelFeedback() {
-    feedback = { ...feedback, open: false };
+    if (sending) return;
+    feedback = { ...feedback, open: false, invalid: false };
+    hitlLine = { text: '', tone: '', again: false };
     drawHitl();
     panels.want('hitl-decision-feedback');
   }
 
   async function sendFeedback() {
-    if (!gates().canAnswer) return;
+    if (!gates().canAnswer || !feedback.open || readOnly || phase !== 'answer') return;
     const r = await sendDecision('feedback', feedback.text);
     if (r.focus) {
       r.focus.focus();
@@ -497,6 +531,8 @@ export function createControlPanel({
   panels.setActions({
     decide, toggleFeedback, cancelFeedback, sendFeedback,
     setFeedback(text) {
+      if (sending || readOnly || phase !== 'answer') return;
+      if (feedback.invalid) hitlLine = { text: '', tone: '', again: false };
       feedback = { ...feedback, text, invalid: false };
       drawHitl();
     },
@@ -511,96 +547,87 @@ export function createControlPanel({
       store.set(DISMISS_KEY, dismissed ?? '');
       render();
     },
-    checkRecovery, stopOrphan, release,
+    checkRecovery, stopOrphan, release, retryControl: refresh,
   });
 
-  // ------------------------------------------------------------ stop
-  topbar.on('stop', () => {
-    if (!gates().canStop) return;
-    const to = pin('stop');
+  // A confirmation can outlive a poll, a run or the entire chat. The
+  // revision also guards against a handoff while the POST is in flight.
+  function pinOwner(action, orphan) {
+    const target = pin(action);
+    const current = () => orphan ? control.orphan : control.run;
+    const owner = current(), identity = ownerKey(owner);
+    const same = () => !target.stale() && !readOnly && !replaying() && ownerKey(current()) === identity;
+    return {
+      ...target, owner, same,
+      send: () => postJson(target.url, owner.runId ? { runId: owner.runId } : {}, owner.revision),
+    };
+  }
+
+  const changedOwner = () => ({ error: 'The run changed. Check its current status before trying again.' });
+  function stop(orphan) {
+    const allowed = () => orphan ? gates().canStopOrphan : gates().canStop;
+    if (readOnly || !allowed()) return;
+    const to = pinOwner('stop', orphan);
     confirm({
-      title: 'Stop the run?',
-      detail: 'The orchestrator ends the active agent and finishes the run as aborted. Nothing is undone: what already reached the project folder stays there. If the process has not exited 15 s later, the server kills it.',
-      ok: 'Stop run',
+      title: orphan ? `Request a stop of run ${to.owner.runId}?` : 'Stop the run?',
+      detail: orphan ? recoveryText(to.owner).stopConfirm
+        : 'Changes already saved in the project stay in place. If the run still has not exited after 15 seconds, Scranton will force it to stop.',
+      ok: orphan ? 'Request stop' : 'Stop run',
       scoped: to,
       action: async () => {
-        if (to.stale()) return { error: MOVED };
-        const r = await postJson(to.url);
-        if (to.stale()) return {};
+        if (!to.same() || !allowed()) return changedOwner();
+        const r = await to.send();
+        if (!to.same()) return {};
         if (!r.ok) {
           refresh();
           return { error: r.error };
         }
         stopping = true;
+        stopRetryAt = Date.now() + (orphan ? 5000 : 16000);
+        if (orphan) setRecoveryStatus('Stop requested. Waiting for the other process to finish.');
         say('Stop requested');
         render();
         refresh();
-        return { focus: topbar.target('stop') };
+        return { focus: orphan ? panels.target('recovery-check', 'recovery') : topbar.target('stop') };
       },
     });
-  });
+  }
+  topbar.on('stop', () => stop(false));
+  function stopOrphan() { stop(true); }
 
-  // ------------------------------------------------------------ recovery
   async function checkRecovery() {
-    const at = pin('control');
-    setRecoveryStatus('Checking...');
-    await refresh();
-    if (at.stale()) return;
-    setRecoveryStatus(gates().recovery ? 'Still held by the other run.' : 'The chat is free again.');
+    const at = pinOwner('control', true);
+    setRecoveryStatus('Checking…');
+    const checked = await refresh();
+    if (!at.same()) return;
+    setRecoveryStatus(checked ? 'Still held by the other run.' : 'Could not verify the run. Check the connection and try again.');
   }
-  function stopOrphan() {
-    if (!gates().canStopOrphan) return;
-    const id = control.orphan?.runId;
-    const to = pin('stop');
-    confirm({
-      title: `Request a stop of run ${id}?`,
-      detail: recoveryText(control.orphan).stopConfirm,
-      ok: 'Request stop',
-      scoped: to,
-      action: async () => {
-        if (to.stale()) return { error: MOVED };
-        const r = await postJson(to.url);
-        if (to.stale()) return {};
-        if (!r.ok) {
-          refresh();
-          return { error: r.error };
-        }
-        stopping = true;
-        setRecoveryStatus('Stop requested - waiting for the run to end and free the chat.');
-        render();
-        refresh();
-        return { focus: panels.target('recovery-check', 'recovery') };
-      },
-    });
-  }
+
   function release() {
-    if (readOnly || !canReleaseOrphan(gates(), control, releasing)) return;
-    // the run asked about, not whatever owns the chat once the human confirms
-    const id = control.orphan.runId;
-    const to = pin('release');
+    const allowed = () => canReleaseOrphan(gates(), control, releasing);
+    if (readOnly || !allowed()) return;
+    const to = pinOwner('release', true);
     confirm({
       title: 'Release this chat?',
-      detail: recoveryText(control.orphan).releaseConfirm,
+      detail: recoveryText(to.owner).releaseConfirm,
       ok: 'Release chat',
       scoped: to,
       action: async () => {
-        if (to.stale()) return { error: MOVED };
+        if (!to.same() || !allowed()) return changedOwner();
         releasing = true;
         render();
-        const r = await postJson(to.url, { runId: id });
-        // reset() already forgot this chat's busy flag
+        const r = await to.send();
         if (to.stale()) return {};
         releasing = false;
         if (!r.ok) {
           render();
           refresh();
-          return { error: r.error };
+          return to.same() ? { error: r.error } : {};
         }
-        const warnings = (Array.isArray(r.data?.warnings) ? r.data.warnings : []).filter((w) => typeof w === 'string' && w.trim());
-        setRecoveryStatus('');
+        const warnings = (Array.isArray(r.data?.warnings) ? r.data.warnings : []).filter(w => typeof w === 'string' && w.trim());
         await refresh();
-        if (to.stale()) return {};
-        releaseNote = warnings.length ? `Chat released. ${warnings.map((w) => clip(stripBidi(w), 300)).join(' ')}` : '';
+        if (to.stale() || readOnly || control.run || control.orphan && !to.same()) return {};
+        releaseNote = warnings.length ? `Chat released. ${warnings.map(w => clip(stripBidi(w), 300)).join(' ')}` : '';
         render();
         say(releaseNote || 'Chat released');
         return { focus: gates().recovery ? panels.target('recovery-check', 'recovery') : topbar.target('newRun') };
@@ -628,6 +655,7 @@ export function createControlPanel({
       if (!onNewRun()) say('Open a chat or start a new one first: a run belongs to a chat.');
       return;
     }
+    drawerVersion++;
     runForm.open({ target: runTarget, workspace: workspace(), request: opts.request ?? '', chatKey: chatKey(), taskRun: opts.taskRun ?? null, sameChat: targetHere });
     renderButtons();
     models?.shown?.(true);
@@ -645,6 +673,7 @@ export function createControlPanel({
 
   function closeRun() {
     if (!runForm.isOpen()) return;
+    drawerVersion++;
     runForm.hide();
     models?.shown?.(false);
     pipelineForm?.close?.();
@@ -669,8 +698,24 @@ export function createControlPanel({
   const startError = (r) => (r.status === 429 || r.status === 409 ? runStartError(r.status, r.data, limits()) : r.error);
   const errorFields = (message) => modelErrorRoles(message, roleIds(control)).map((role) => `models.${role}`);
 
+  // All six launch paths share one lock. A lost response can mean a run
+  // actually started, so release the UI and never retry it automatically.
+  async function launch(send) {
+    if (submitting) return { ok: false, error: 'A run is already starting.' };
+    submitting = true;
+    renderButtons();
+    try { return await send(); }
+    catch {
+      return { ok: false, status: 0, error: 'Could not confirm the launch. Check the chat before starting again.' };
+    } finally {
+      submitting = false;
+      renderButtons();
+    }
+  }
+
   async function submitRun() {
-    if (pipelineForm?.snapshot().choice?.pending && pipelineForm.snapshot().choice.preference === 'auto') return;
+    const p = pipelineForm?.snapshot();
+    if (!runForm.isOpen() || runForm.snapshot().foot.submitDisabled || p?.checking || p?.probeError || p?.unavailable) return;
     if (runForm.isTask()) return submitTask();
     if (pipelineForm?.active()) return submitPipeline();
     const target = runTarget;
@@ -694,20 +739,16 @@ export function createControlPanel({
       demo: f.demo, scenario: f.scenario, delayMs: f.delay, models: picked.models,
     }, control);
     if (built.error) return runError(built.error, built.field);
-    submitting = true;
-    renderButtons();
-    const r = target ? await target.start(built.body) : await postJson(to.url, built.body);
-    submitting = false;
+    const version = drawerVersion;
+    const r = await launch(() => target ? target.start(built.body) : postJson(to.url, built.body));
     // the chat the run started in keeps the acknowledgement (r.chat: the chat that was made for it)
     if (r.ok && built.body.trustedHost === true) rememberTrust(store, r.chat ? trustKey(r.chat, { engine: 'team' }) : here);
     // the drawer was closed meanwhile (a chat switch closes it too): whatever happened belongs to that chat
-    if (!runForm.isOpen() || (to && to.stale())) {
-      renderButtons();
+    if (version !== drawerVersion || !runForm.isOpen() || (to && to.stale())) {
       if (r.ok) say(`Run started, process ${r.data?.pid ?? '?'}`);
       return;
     }
     if (!r.ok) {
-      renderButtons();
       runError(startError(r), r.status === 400 ? errorField(r.error, roleIds(control)) : null, r.status === 400 ? errorFields(r.error) : []);
       if (r.status === 409 && !target) refresh();
       return;
@@ -735,17 +776,13 @@ export function createControlPanel({
     if (picked.error) return runError(picked.error, picked.field);
     const built = buildTaskRun({ request: f.request, model: picked.models.pam ?? null, permissions: f.permissions, host: f.host, trusted: f.trusted });
     if (built.error) return runError(built.error, built.field);
-    submitting = true;
-    renderButtons();
-    const r = await target.start(built.body);
-    submitting = false;
-    if (!runForm.isOpen()) {
-      renderButtons();
+    const version = drawerVersion;
+    const r = await launch(() => target.start(built.body));
+    if (version !== drawerVersion || !runForm.isOpen()) {
       if (r.ok) say('Task started');
       return;
     }
     if (!r.ok) {
-      renderButtons();
       runError(startError(r), r.status === 400 && /\binstruction|request\b/i.test(r.error ?? '') ? 'request' : null);
       return;
     }
@@ -768,17 +805,15 @@ export function createControlPanel({
     if (!to.url) return { error: 'A run cannot be started here right now.' };
     // the permissions the drawer would start with: the human's last pick, else the server's default
     runForm.fillExecution(chatKey());
+    const changed = followUpGuard();
     await models?.open();
     if (to.stale()) return { error: MOVED };
+    if (changed()) return { error: 'Run options changed. Review them before sending again.' };
     const picked = models?.selection({ task: true }) ?? { models: {} };
     if (picked.error) return { error: picked.error, field: picked.field, options: true };
     const built = buildTaskRun({ request: goal, model: picked.models.pam ?? null, permissions: runForm.values().permissions, host, trusted: host });
     if (built.error) return built.field === 'request' ? built : { ...built, options: true };
-    submitting = true;
-    renderButtons();
-    const r = await postJson(to.url, built.body);
-    submitting = false;
-    renderButtons();
+    const r = await launch(() => postJson(to.url, built.body));
     if (to.stale()) return r.ok ? { ok: true } : { error: startError(r) };
     if (!r.ok) {
       if (r.status === 409) refresh();
@@ -800,18 +835,14 @@ export function createControlPanel({
       if (!pipelineForm.markInvalid(built.field, built.error)) runError(built.error);
       return;
     }
-    submitting = true;
-    renderButtons();
-    const r = await target.startPipeline(built.body);
-    submitting = false;
+    const version = drawerVersion;
+    const r = await launch(() => target.startPipeline(built.body));
     if (r.ok && built.body?.sandbox?.trustHost === true) rememberTrust(store, r.chat ? trustKey(r.chat, { engine: 'pipeline' }) : here);
-    if (!runForm.isOpen()) {
-      renderButtons();
+    if (version !== drawerVersion || !runForm.isOpen()) {
       if (r.ok) say('Pipeline run started');
       return;
     }
     if (!r.ok) {
-      renderButtons();
       // a 400 about one setup or check row is shown at that row, a 409 about the sandbox in the sandbox section
       const shown = (r.status === 400 && pipelineForm.markInvalid(pipelineForm.errorField(r.error), r.error, { fromServer: true })) || pipelineForm.sandboxRefused?.(r);
       if (!shown) runError(startError(r));
@@ -835,15 +866,13 @@ export function createControlPanel({
     if (!pipelineForm || !target?.startPipeline || !gates().on || submitting) return { error: 'A run cannot be started here right now.' };
     const to = pin('control');
     const here = chatKey('pipeline');
+    const changed = followUpGuard();
     await pipelineForm.open({ fixed: true, project: target.project ?? null, trusted: isTrusted(store, here), shown: runForm.isOpen() });
     if (to.stale()) return { error: MOVED };
+    if (changed()) return { error: 'Run options changed. Review them before sending again.' };
     const built = pipelineForm.build({ task, demo: false });
     if (built.error) return built.field === 'task' ? { error: built.error, field: 'request' } : { error: built.error, field: built.field ?? null, options: true };
-    submitting = true;
-    renderButtons();
-    const r = await target.startPipeline(built.body);
-    submitting = false;
-    renderButtons();
+    const r = await launch(() => target.startPipeline(built.body));
     if (r.ok && built.body?.sandbox?.trustHost === true) rememberTrust(store, here);
     if (!r.ok) {
       const field = r.status === 400 ? pipelineForm.errorField(r.error) : null;
@@ -864,8 +893,10 @@ export function createControlPanel({
     if (!to.url) return { error: 'A run cannot be started here right now.' };
     const here = chatKey();
     runForm.fillExecution(here);
+    const changed = followUpGuard();
     await models?.open();
     if (to.stale()) return { error: MOVED };
+    if (changed()) return { error: 'Run options changed. Review them before sending again.' };
     const execution = executionForm();
     const workflow = buildWorkflow(execution.workflow, runForm.gateOrder(), customNames(control));
     if (workflow.error) return { error: workflow.error, field: workflow.field, fields: [], options: true };
@@ -879,11 +910,7 @@ export function createControlPanel({
       if (built.field === 'request') return built;
       return { error: built.error, field: built.field ?? null, fields: built.fields ?? [], options: true };
     }
-    submitting = true;
-    renderButtons();
-    const r = await postJson(to.url, built.body);
-    submitting = false;
-    renderButtons();
+    const r = await launch(() => postJson(to.url, built.body));
     if (r.ok && built.body.trustedHost === true) rememberTrust(store, here);
     if (to.stale()) return r.ok ? { ok: true } : { error: startError(r) };
     if (!r.ok) {
@@ -897,44 +924,30 @@ export function createControlPanel({
     return { ok: true };
   }
 
-  // ------------------------------------------------------------ notifications
-  async function notify({ title, body, tag }) {
-    try {
-      const t = tauriNotify();
-      if (t) {
-        let granted = await t.isPermissionGranted();
-        if (!granted) granted = (await t.requestPermission()) === 'granted';
-        if (granted) t.sendNotification({ title, body });
-        return;
-      }
-      if (canBell && Notification.permission === 'granted' && store.get(NOTIFY_KEY) === 'on') new Notification(title, { body, tag });
-    } catch {
-      // notifications are best effort
-    }
+  // Events and the private approvals poll have independent lifetimes. Recheck the
+  // selected chat and its run after the desktop permission check as well.
+  function liveRun(id) {
+    if (!id || !fetched || readOnly || mode !== 'live' || !gates().on) return false;
+    const state = getState();
+    return state?.runId === id && !state.execution?.simulated && runModeOf(control, state) !== 'demo';
   }
 
-  topbar.on('bell', async () => {
-    if (Notification.permission === 'denied') return;
-    if (Notification.permission === 'granted' && store.get(NOTIFY_KEY) === 'on') {
-      store.set(NOTIFY_KEY, 'off');
-    } else {
-      const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
-      store.set(NOTIFY_KEY, p === 'granted' ? 'on' : 'off');
-    }
-    renderBell();
-    say(topbar.snapshot().bell.pressed ? 'Notifications on' : 'Notifications off');
-  });
+  function onToolApproval(pending) {
+    const mine = gen;
+    const id = control.run?.runId;
+    alerts.review('tool', () => gen === mine && control.run?.runId === id && !stopping && liveRun(id) && pending(id));
+  }
 
   // Called for every event the reducer applied.
   function onEvent(event, { instant }) {
     if (!fetched || mode === 'demo') return;
     if (REFRESH_ON.has(event.type) && control.enabled) refresh();
-    if (!gates().on) return;
-    const n = notificationFor(event, { live: mode === 'live', instant });
-    if (n && !notified.has(n.tag)) {
-      notified.add(n.tag);
-      notify(n);
-    }
+    if (event.type !== 'hitl_request' && event.type !== 'run_finished') return;
+    if (!liveRun(event.runId)) return;
+    const mine = gen;
+    const question = event.type === 'hitl_request' ? getState().hitl : null;
+    alerts.event(event, { live: true, instant }, () => gen === mine && liveRun(event.runId)
+      && (event.type === 'run_finished' || (question && getState().hitl === question)));
   }
 
   // gone: the run on screen lost its process without a run_finished (see runInterrupted)
@@ -944,7 +957,7 @@ export function createControlPanel({
   }
 
   return {
-    render, setMode, onEvent, refresh, snapshot, confirm, confirmStore, reset, setReadOnly, openRun, startFollowUp, startPipelineFollowUp, startTaskFollowUp,
+    render, setMode, onEvent, onToolApproval, onReview: alerts.review, refresh, snapshot, confirm, confirmStore, reset, setReadOnly, openRun, startFollowUp, startPipelineFollowUp, startTaskFollowUp,
     runForm, submitRun, closeRun, panels, topbar,
   };
 }

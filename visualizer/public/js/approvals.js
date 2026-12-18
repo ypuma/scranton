@@ -41,6 +41,7 @@ export function parseApprovals(doc) {
       agent: clean(a.agent) || null, tool: clean(a.tool), args: obj(a.args) ?? {},
       timeoutSeconds: Number.isFinite(a.timeoutSeconds) && a.timeoutSeconds > 0 ? a.timeoutSeconds : null,
       deadline: Number.isFinite(Date.parse(str(a.deadline))) ? a.deadline : null,
+      ...(a.limitedBy === 'agent_timeout' && { limitedBy: a.limitedBy }),
       protected: protectedOf(a.protected),
     };
     item.key = approvalKey(item);
@@ -61,7 +62,7 @@ export function callView(a) {
   const tool = a?.tool ?? '';
   const args = obj(a?.args) ?? {};
   if (tool === ACCESS_TOOL) return { title: accessTitle(args.mode), label: 'Path', text: clip(clean(args.path)) || '(no path given)' };
-  const title = TOOL_TEXT[tool] ?? `Use ${tool || 'a tool'}`;
+  const title = tool === 'write' && args.replaceUnread === true ? 'Allow replacing unread content' : TOOL_TEXT[tool] ?? `Use ${tool || 'a tool'}`;
   if (SHELL.has(tool)) return { title, label: 'Command', text: clip(clean(args.command) || clean(args.cmd)) || '(no command given)' };
   if (FILES.has(tool)) {
     const paths = pathsOf(args);
@@ -92,11 +93,12 @@ export function secondsLeft(a, now = Date.now()) {
 export function countdownText(a, now = Date.now()) {
   const s = secondsLeft(a, now);
   if (s === null) return '';
-  if (s === 0) return 'Time is up: the call is denied';
+  const limited = a.limitedBy === 'agent_timeout';
+  if (s === 0) return limited ? 'Agent time limit reached' : 'Time is up: the call is denied';
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const ss = String(s % 60).padStart(2, '0');
-  return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${ss} left`;
+  return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${ss} left${limited ? ' · Agent limit' : ''}`;
 }
 
 // The live region's sentence for a call that started waiting.
@@ -109,16 +111,23 @@ export function askedText(a, state = null) {
 // POST .../approvals -> { body }. grant: what an allowed request_access gets, 'read' | 'write'; write only when
 // write was asked, so anything else narrows to read. Other tools never send one.
 export function buildVerdict(a, approved, grant = null) {
-  const body = { workflowId: a.workflowId, callId: a.callId, approved: approved === true };
+  const body = { workflowId: a.workflowId, callId: a.callId, ...(a.step && { step: a.step }), approved: approved === true };
   if (body.approved && a.tool === ACCESS_TOOL) body.grant = grant === 'write' && a.args?.mode === 'write' ? 'write' : 'read';
   return { body };
 }
 
 // verdict: true / false, or the grant of an allowed request_access
 export function verdictText(verdict) {
-  if (verdict === 'read') return 'Read access allowed - the agent goes on';
-  if (verdict === 'write') return 'Write access allowed - the agent goes on';
-  return verdict ? 'Approved - the agent goes on' : 'Denied - the agent is told so';
+  if (verdict === 'read') return 'Read approval sent';
+  if (verdict === 'write') return 'Write approval sent';
+  return verdict ? 'Approval sent' : 'Denial sent';
+}
+
+export function decisionWarning({ ok, status, data }) {
+  if (ok && data?.confirmed === false) return 'Answer sent. The recorded decision is unconfirmed. Check the tool result.';
+  if (status !== 409 || data?.code !== 'approval_conflict') return '';
+  const action = { approve: 'approved the call', deny: 'denied the call', read: 'granted read access', write: 'granted write access' }[data.recorded];
+  return typeof action === 'string' ? 'Another answer already ' + action + '. Your answer did not replace it.' : 'Another answer was recorded first.';
 }
 
 export function verdictError(status, data) {

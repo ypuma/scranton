@@ -26,8 +26,9 @@ def test_resume_uses_current_completion_helper(case, monkeypatch, saved_helper, 
                for role, model in case["cfg"]["models"].items()}
     answers_path = case["tmp"] / "answers.json"
     answers_path.write_text(json.dumps(answers))
-    current.write_text('''import json, sys
+    current.write_text('''import json, os, sys
 from pathlib import Path
+assert os.environ.get("FIXTURE_API_KEY") == "fx-ok" and "OTHER_API_KEY" not in os.environ
 assert sys.argv[1:3] == ["--provider", "fixture"]
 request, response = map(Path, sys.argv[-2:])
 r = json.loads(request.read_text())
@@ -35,6 +36,9 @@ answers = json.loads(Path(sys.argv[3]).read_text())
 response.write_text(json.dumps({"text": json.dumps(answers[r["role"]]), "usage": None}))
 ''')
     monkeypatch.setenv("SCRANTON_PIPELINE_COMPLETION_COMMAND", json.dumps([sys.executable, str(current)]))
+    monkeypatch.setenv("SCRANTON_PIPELINE_BRIDGE_ENV", json.dumps({"fixture": ["FIXTURE_API_KEY"], "other": ["OTHER_API_KEY"]}))
+    monkeypatch.setenv("FIXTURE_API_KEY", "fx-ok")
+    monkeypatch.setenv("OTHER_API_KEY", "fx-other")
     for role in ("implementer", "reviewer"):
         case["cfg"]["models"][role] = {
             "provider": "command", "model": "fixture",
@@ -87,3 +91,45 @@ def test_resume_does_not_rebind_custom_commands(case, monkeypatch):
     cfg = EngineConfig.model_validate(case["cfg"])
     effective, roles = resume_completion_config(cfg)
     assert effective is cfg and roles == []
+
+
+def test_short_aliases_direct_roles_and_refiner_stay_masked_in_diagnostics(case, monkeypatch):
+    from scranton_pipeline.runner import request_redactor
+    from scranton_pipeline.tools import secrets
+
+    monkeypatch.setattr(secrets, "_KNOWN", set())
+    monkeypatch.setenv("SCRANTON_PIPELINE_BRIDGE_ENV", json.dumps({"fixture": ["FIXTURE_API_KEY"]}))
+    monkeypatch.setenv("FIXTURE_API_KEY", "alias8")
+    monkeypatch.setenv("REFINER_API_KEY", "ref5")
+    monkeypatch.setenv("SCRANTON_PIPELINE_KEY_REVIEWER", "tiny")
+    models = case["cfg"]["models"]
+    models["refiner"] = {**models["planner"], "api_key_env": "REFINER_API_KEY"}
+    cfg = EngineConfig.model_validate(case["cfg"])
+    assert request_redactor(cfg).redact("alias8 ref5 tiny") == "[REDACTED] [REDACTED] [REDACTED]"
+
+
+def test_learning_uses_only_the_current_planner_helper(case, monkeypatch):
+    from scranton_pipeline.agents import providers
+    from scranton_pipeline.skills import learn
+
+    current = case["tmp"] / "pipeline-complete.js"
+    current.write_text("")
+    monkeypatch.setenv("SCRANTON_PIPELINE_COMPLETION_COMMAND", json.dumps([sys.executable, str(current)]))
+    args = ["--provider", "fixture", "--model", "offline", "--route", "2" * 64]
+    case["cfg"]["models"]["planner"] = {
+        "provider": "command", "model": "offline",
+        "command": ["previous-node", "/removed/tools/pipeline-pi-complete.js", *args],
+    }
+    cfg = EngineConfig.model_validate(case["cfg"])
+    seen = []
+    build = providers.build_chat_model
+
+    def trace(model, *a, **kw):
+        seen.append((kw["role"], model.command))
+        return build(model, *a, **kw)
+
+    monkeypatch.setattr(providers, "build_chat_model", trace)
+    result = learn.run_learning(case["tmp"] / "library", cfg=cfg, learner="planner", real_calls=True, pack="none")
+    assert result["skipped"] == "no gap"
+    assert seen == [("refiner", [sys.executable, str(current), *args])]
+    assert cfg.models.planner.command[:2] == ["previous-node", "/removed/tools/pipeline-pi-complete.js"]

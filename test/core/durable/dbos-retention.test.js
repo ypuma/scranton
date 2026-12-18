@@ -100,3 +100,32 @@ test('DBOS guarded outcomes clean markers only after checkpoint success', async 
   });
   await registered();
 });
+
+test('DBOS status and retention queries do not fetch stored model inputs or outputs', async () => {
+  const calls = [];
+  const client = new DBOSClientAdapter({ listWorkflows: async options => {
+    calls.push(options);
+    return [];
+  } }, { name: 'scope' });
+  assert.deepEqual(await client.listWorkflows({ executorId: 'job' }), []);
+  assert.deepEqual(await client.prune({ olderThanMs: 1 }), { deletedWorkflows: 0 });
+  assert.equal(calls.length, 2);
+  for (const options of calls) {
+    assert.equal(options.loadInput, false);
+    assert.equal(options.loadOutput, false);
+    assert.equal(options.applicationName, 'scope');
+  }
+});
+
+test('DBOS fallback polling fits inside a waiting handshake even without notification delivery', async () => {
+  const calls = [];
+  const client = new DBOSClientAdapter({ getEvent: async (id, name, options) => {
+    calls.push(options);
+    return null;
+  } }, {});
+  await client.getEvent('job', 'ready', { timeoutSeconds: 5 });
+  await client.getEvent('job', 'ready', { timeoutSeconds: 0 });
+  assert.equal(calls[0].timeoutSeconds, 5);
+  assert.ok(calls[0].pollingIntervalMs > 0 && calls[0].pollingIntervalMs <= 500);
+  assert.deepEqual(calls[1], { timeoutSeconds: 0 });
+});

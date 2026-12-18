@@ -33,6 +33,24 @@ export function formatDuration(ms) {
   return `${s}s`;
 }
 
+// Provider time is a minimum delay. The attempt or run budget may already be exhausted.
+export function modelFailure(data) {
+  if (data.ok !== false) return '';
+  const delay = data.retry_after_ms;
+  const wait = Number.isSafeInteger(delay) && delay > 0
+    ? ' · provider wait ' + formatDuration(Math.ceil(delay / 1000) * 1000) : '';
+  switch (data.reason) {
+    case 'rate_limited': return 'rate limited' + wait;
+    case 'transport': return 'provider unavailable' + wait;
+    case 'limit_reached': return 'account limit reached';
+    case 'sign_in': return 'access denied';
+    case 'model_unavailable': return 'model unavailable';
+    case 'context_exceeded': return 'context limit reached';
+    case 'output_truncated': return 'response cut short';
+    default: return 'failed';
+  }
+}
+
 // Local HH:MM:SS of an ISO timestamp, the same clock the terminal dashboard shows.
 export function formatClock(ts) {
   const d = new Date(ts);

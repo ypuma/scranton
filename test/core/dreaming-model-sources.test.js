@@ -150,3 +150,72 @@ test('gate verdicts reach reflection as assistant claims: the last failure and t
     ['assistant', 'Gate report for m1 cycle 3: PASS: semicolon separator and UTF-8 BOM verified.']]);
   assert.ok(f.source.collectReflection().signals.every((s) => s.role !== 'outcome' || !s.text.includes('Gate report')));
 });
+
+test('large chat and archive inventories retain current Team and Pipeline history', (t) => {
+  const f = fixture(t), chats = path.dirname(path.dirname(f.chat.hiveDir));
+  for (let i = 0; i < 129; i++) {
+    const id = 'older' + i, dir = path.join(chats, id);
+    f.write(path.join(dir, 'chat.json'), { id, projectId: f.project.id, engine: 'team', hiveDir: path.join(dir, 'hive') });
+    f.team(id, [], '2026-01-02T03:04:05.000Z');
+  }
+  f.pipe();
+  const latest = f.team('latest', [], '2026-11-24T05:04:00.000Z');
+  fs.renameSync(latest, path.join(f.chat.hiveDir, 'events.jsonl'));
+  fs.rmdirSync(path.dirname(latest));
+  const { signals, limitations } = f.source.collectReflection();
+  assert.ok(signals.some((s) => s.sources[0].path.includes('/latest/')));
+  assert.ok(signals.some((s) => s.sources[0].path.endsWith('/status.json')));
+  assert.equal(new Set(signals.map((s) => s.runId)).size, 4);
+  assert.deepEqual(limitations, []);
+});
+
+test('each Team journal is read once per collection and actual timestamps decide when the budget fits', (t) => {
+  const f = fixture(t), reads = new Map(), open = fs.openSync;
+  for (let i = 0; i < 7; i++) {
+    const date = new Date(Date.parse(f.at) + i * 3600000);
+    const file = f.team('journal' + i, [{ type: 'agent_tool', detail: 'x'.repeat(1_930_000) }], date.toISOString());
+    fs.utimesSync(file, date, (8 - i) * 1000);
+  }
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (String(file).endsWith('/events.jsonl') || String(file).endsWith('\\events.jsonl')) reads.set(file, (reads.get(file) ?? 0) + 1);
+    return open.call(this, file, ...args);
+  });
+  const { signals, limitations } = f.source.collectReflection();
+  assert.deepEqual([...new Set(signals.map((s) => s.sources[0].path.split('/').at(-2)))], ['journal6', 'journal5', 'journal4', 'journal3']);
+  assert.equal(reads.size, 7);
+  assert.equal(Math.max(...reads.values()), 1);
+  assert.deepEqual(limitations, []);
+});
+
+test('when complete history will not fit, read recently changed artifacts first and report the gap', (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 10; i++) {
+    const date = new Date(Date.parse(f.at) + i * 3600000);
+    const file = f.team('archive' + i, [{ type: 'agent_tool', detail: 'x'.repeat(1_930_000) }], date.toISOString());
+    fs.utimesSync(file, date, date);
+  }
+  const { signals, limitations } = f.source.collectReflection();
+  assert.deepEqual([...new Set(signals.map((s) => s.sources[0].path.split('/').at(-2)))], ['archive9', 'archive8', 'archive7', 'archive6']);
+  assert.ok(limitations.length);
+});
+
+test('sort across UTC offsets and isolate malformed chats without hiding healthy ones', (t) => {
+  const f = fixture(t);
+  f.team('newer', [], '2026-10-01T04:30:00-03:00');
+  for (let i = 0; i < 4; i++) f.team('older' + i, [], '2026-10-01T09:30:00+05:00');
+  f.write(path.join(path.dirname(path.dirname(f.chat.hiveDir)), 'broken', 'chat.json'), '{');
+  const { signals, limitations } = f.source.collectReflection();
+  assert.equal(signals[0].at, '2026-10-01T07:30:00.000Z');
+  assert.ok(limitations.length);
+});
+
+test('prefixed, quoted, overlapping and terminal-styled secrets are removed without erasing boolean results', async (t) => {
+  const { createDreamingReflectionSources } = await import('../../src/core/dreaming-reflection-sources.js');
+  const f = fixture(t);
+  const env = { TEST_KEY: 'common-key', TEST_TOKEN: 'common-key-and-tail', TOKENIZERS_PARALLELISM: 'false' };
+  const secret = 'DB_PASSWORD=local-value {"password":"json value", "oauth_token":"escaped\\"value"} common-key-and-tail common-\u001b[0mkey-and-tail ok=false';
+  f.team('private', [{ type: 'hitl_response', decision: 'feedback', feedback: secret }]);
+  const { signals } = createDreamingReflectionSources({ dataDir: f.dataDir, projectId: f.project.id, env }).collectReflection();
+  assert.doesNotMatch(signals[0].text, /local-value|json value|escaped|value|common-key|and-tail/);
+  assert.match(signals[0].text, /ok=false/);
+});

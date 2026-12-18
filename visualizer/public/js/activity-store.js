@@ -14,6 +14,7 @@ export function createActivityStore() {
     },
     // rv: the run view; summary: the board's one line; engine: whose view is on screen
     set(rv, summary, engine, task = false) {
+      if (snap.rv === rv && snap.summary === summary && snap.engine === engine && snap.task === task) return;
       snap = { ...snap, rv, summary, engine, task };
       notify();
     },
@@ -33,6 +34,24 @@ export function createActivityStore() {
       if (snap.plan === plan) return;
       snap = { ...snap, plan };
       notify();
+    },
+  };
+}
+
+// A shared switch so both dashboard islands can suspend hidden subscriptions.
+export function createVisibility() {
+  const listeners = new Set();
+  let visible = false;
+  return {
+    snapshot: () => visible,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    set(next) {
+      if (next === visible) return;
+      visible = next;
+      for (const fn of listeners) fn();
     },
   };
 }

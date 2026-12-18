@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createCredentialStore, credentialsDirectory, failure, validateKey, validateCredential, validateProvider, validId } from './store.js';
 import { createOAuthProviders, isRefreshRejection, openAuthBrowser, validateAuthUrl } from './oauth.js';
 import { PROVIDER_ENV_NAMES } from './environment.js';
@@ -11,6 +11,16 @@ export const AUTH_PROVIDERS = Object.freeze([
   { id: 'google-antigravity', label: 'Google Antigravity', methods: ['oauth'] },
   { id: 'google-vertex', label: 'Google Vertex AI', methods: ['api_key'] }
 ]);
+// Bind a model selection to an operator-defined API and endpoint without
+// storing a URL or a key in the helper command. Key rotation stays independent.
+export function providerRoute(definition) {
+  return definition ? createHash('sha256').update(JSON.stringify([definition.api, definition.baseUrl])).digest('hex') : 'builtin';
+}
+function verifyRoute(saved, provider, route) {
+  if (route !== undefined && route !== providerRoute(saved.providers[provider])) {
+    throw failure('SCRANTON_PROVIDER_CHANGED', 'Provider endpoint changed. Check the selected account.');
+  }
+}
 export function credentialMode(provider, c) {
   return provider === 'openai' && (c.grantKind === 'codex' || c.accountId) ? { mode: 'chatgpt' }
     : ['direct', 'chatgpt'].includes(c.mode) ? { mode: c.mode } : {};
@@ -61,7 +71,7 @@ export async function createCredentials({ env = process.env, dir = credentialsDi
       ...(typeof c.projectId === 'string' ? { projectId: c.projectId } : {}),
       ...credentialMode(provider, c) };
   }
-  async function resolveAuth(provider, { minExpiryMs = minValidityMs, signal } = {}) {
+  async function resolveAuth(provider, { minExpiryMs = minValidityMs, signal, route } = {}) {
     if (!validId(provider)) throw failure('SCRANTON_CREDENTIAL_INVALID', 'Invalid provider ID');
     if (!Number.isFinite(minExpiryMs) || minExpiryMs < 0) throw httpFailure(400, 'Invalid token validity');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), renewalTimeoutMs);
@@ -69,6 +79,7 @@ export async function createCredentials({ env = process.env, dir = credentialsDi
     try {
       combined.throwIfAborted();
       const read = store.read();
+      verifyRoute(read, provider, route);
       if (!Object.hasOwn(read.credentials, provider)) {
         const name = (PROVIDER_ENV_NAMES[provider] ?? []).find((name) => env[name]);
         const key = name ? env[name] : undefined;
@@ -79,6 +90,7 @@ export async function createCredentials({ env = process.env, dir = credentialsDi
       const current = read.credentials[provider];
       if (current.type === 'api_key' || current.expires > now() + minExpiryMs) return clientAuth(provider, current);
       const result = await store.transaction(async (data) => {
+        verifyRoute(data, provider, route);
         let c = data.credentials[provider];
         validateCredential(c);
         // Re-read under the lock: a concurrent refresh, logout or key replacement may have won.

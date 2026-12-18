@@ -200,6 +200,7 @@ class CheckResult(StrictModel):
     output_tail: str
     log_path: str
     required: bool
+    log_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ContextItem(StrictModel):

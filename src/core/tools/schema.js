@@ -9,8 +9,14 @@ const shell = object({ command: string({ minLength: 1 }), timeout: { type: 'numb
 const replacement = object({ oldText: string({ description: 'Exact current text, with real line breaks (not \\n escapes); must occur once.' }), newText: string() }, ['oldText', 'newText']);
 const definitions = [
   ['request_access', 'Request run-wide access to an absolute outside path (or ~/path). Scranton verifies human orders and asks for approval when needed. Outside writes are not covered by undo.', object({ path: file, mode: string({ enum: ['read', 'write'] }), reason: string({ minLength: 1 }) }, ['path', 'mode', 'reason'])],
-  ['read', 'Read a text file. Offset is 1-based. Images and binary files are not supported.', object({ ...range, offset: integer() }, ['path'])],
-  ['write', 'Create or overwrite a file atomically. Parent directories are created.', object({ path: file, content: string() }, ['path', 'content'])],
+  ['read', 'Read text by line. offset starts at 1. For a very long line use byteOffset from the continuation notice. Images and binary files are unsupported.', object({
+    ...range, offset: integer(),
+    byteOffset: { ...integer(0), description: 'Read one line starting at this zero-based UTF-8 byte position within the line. Mid-character starts round down.' },
+    byteLimit: { ...integer(), description: 'Optional byte cap with byteOffset. The tool limit still applies.' },
+  }, ['path'])],
+  ['write', 'Create or replace a file atomically, creating missing directories. Read all pages of an existing file in earlier turns or use an exact edit to preserve unseen text.', object({
+    path: file, content: string(), replaceUnread: { type: 'boolean', description: 'Set true only when intentionally replacing unread content. This cannot override a changed revision.' },
+  }, ['path', 'content'])],
   ['edit', 'Replace exact, unique, non-overlapping text in the original file. Batch disjoint changes in edits.', object({ path: file, edits: { type: 'array', items: replacement } }, ['path', 'edits'])],
   ['grep', 'Search file contents, respecting .gitignore. Native fallback uses JavaScript regex, not Rust regex (no POSIX classes or inline flags; JS lookaround/backreferences are supported).', object({ ...listing, pattern: string(), glob: string(), ignoreCase: { type: 'boolean' }, literal: { type: 'boolean' }, context: integer(0) }, ['pattern'])],
   ['find', 'Find paths by glob, respecting .gitignore. Supports **, *, ?, character classes and brace alternatives.', object({ ...listing, pattern: string() }, ['pattern'])],
@@ -32,6 +38,46 @@ export function toolDefinitions(allow = []) {
   return structuredClone(definitions.filter(({ name }) => allow.includes(name)));
 }
 
+// Only audited observers can be retried freely. New effects default to a durable marker.
+export function toolPolicy(name) {
+  if (['read', 'ls', 'grep', 'find'].includes(name)) return 'pure';
+  return ['write', 'edit'].includes(name) ? 'guarded' : 'at-most-once';
+}
+
+// Some clients send milliseconds. Reject values that could be ambiguous.
+export function shellTimeout(timeout = 120) {
+  if (timeout <= 1800) return timeout;
+  if (timeout >= 10000 && timeout <= 1800000) return timeout / 1000;
+  throw new Error('arguments.timeout must be at most 1800 (seconds)');
+}
+
+/** Pure preflight shared by the human approval boundary and the executor. */
+export function prepareTool(name, args, allow) {
+  if (!Array.isArray(allow) || !allow.includes(name)) throw new Error(`Tool "${name}" is not allowed`);
+  const definition = definitions.find(tool => tool.name === name);
+  if (!definition) throw new Error(`Unknown tool: ${name}`);
+  if (name === 'edit' && args && typeof args === 'object' && !Array.isArray(args) && !Object.hasOwn(args, 'edits') && Object.hasOwn(args, 'oldText') && Object.hasOwn(args, 'newText')) {
+    const { oldText, newText, ...rest } = args;
+    args = { ...rest, edits: [{ oldText, newText }] };
+  }
+  validate(definition.parameters, args);
+  if (name === 'read') {
+    if (args.byteLimit !== undefined && args.byteOffset === undefined) throw new Error('byteLimit requires byteOffset. Use byteOffset=0 to start at the beginning of a line.');
+    if (args.byteOffset !== undefined && args.limit !== undefined && args.limit !== 1) throw new Error('byteOffset reads one line. Omit limit or use limit=1.');
+  }
+  if (name === 'bash' || name === 'powershell') {
+    if (!args.command.trim()) throw new Error('arguments.command must contain non-whitespace text');
+    shellTimeout(args.timeout);
+  }
+  if (name === 'edit') {
+    if (!args.edits.length) throw new Error('Edit tool input is invalid. edits must contain at least one replacement.');
+    const empty = args.edits.findIndex(edit => !edit.oldText);
+    if (empty >= 0) throw new Error(`edits[${empty}].oldText must not be empty in ${args.path}.`);
+  }
+  if (name === 'agent_chat' && !args.text.trim()) throw new Error('arguments.text must contain non-whitespace text');
+  return args;
+}
+
 export function validate(schema, value, at = 'arguments') {
   const fail = (message) => { throw new Error(`${at} ${message}`); };
   if (schema.type === 'object') {
@@ -46,10 +92,11 @@ export function validate(schema, value, at = 'arguments') {
     if (!Array.isArray(value)) fail('must be an array');
     value.forEach((item, i) => validate(schema.items, item, `${at}[${i}]`));
   } else if (schema.type === 'integer' ? !Number.isSafeInteger(value) : schema.type === 'number' ? typeof value !== 'number' || !Number.isFinite(value) : typeof value !== schema.type) fail(`must be ${schema.type}`);
+  if (typeof value === 'string' && !value.isWellFormed()) fail('must be valid Unicode');
   if (schema.enum && !schema.enum.includes(value)) fail(`must be one of ${schema.enum.join(', ')}`);
-  for (const [key, bad, message] of [
-    ['minimum', value < schema.minimum, 'must be at least'], ['maximum', value > schema.maximum, 'must be at most'],
-    ['exclusiveMinimum', value <= schema.exclusiveMinimum, 'must be greater than'],
-    ['minLength', value?.length < schema.minLength, 'length must be at least'], ['maxLength', value?.length > schema.maxLength, 'length must be at most'],
-  ]) if (schema[key] !== undefined && bad) fail(`${message} ${schema[key]}`);
+  if (schema.minimum !== undefined && value < schema.minimum) fail(`must be at least ${schema.minimum}`);
+  if (schema.maximum !== undefined && value > schema.maximum) fail(`must be at most ${schema.maximum}`);
+  if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) fail(`must be greater than ${schema.exclusiveMinimum}`);
+  if (schema.minLength !== undefined && value.length < schema.minLength) fail(`length must be at least ${schema.minLength}`);
+  if (schema.maxLength !== undefined && value.length > schema.maxLength) fail(`length must be at most ${schema.maxLength}`);
 }

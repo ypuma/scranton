@@ -1,0 +1,258 @@
+{
+  "known": [
+    "status",
+    "plan",
+    "test",
+    "true",
+    "0",
+    "abcd",
+    "delivery",
+    "gate",
+    "done",
+    "usage",
+    "1234",
+    "foo-cred",
+    "check",
+    "state",
+    "passed",
+    "probe",
+    "reason",
+    "control",
+    "checks",
+    "baseline",
+    "demonstrated",
+    "budget",
+    "blocking",
+    "review",
+    "timed_out",
+    "not_run",
+    "clean",
+    "repeat",
+    "batch",
+    "log"
+  ],
+  "input": {
+    "run_id": "control0",
+    "status": "awaiting_approval",
+    "phase": "approve_plan",
+    "task": "test / plan / foo-cred",
+    "checks": [
+      {
+        "id": "unit",
+        "status": "passed",
+        "kind": "test",
+        "required": true,
+        "output_tail": "foo-cred true",
+        "log_truncated": true,
+        "batch_modified_tracked": true,
+        "baseline_unchanged": true
+      }
+    ],
+    "pending": {
+      "gate": "plan",
+      "digest": "1234000000000000000000000000000000000000000000000000000000000000",
+      "context": {
+        "plan": "plan",
+        "password": "opaque-value",
+        "details": "foo-cred"
+      },
+      "revision": 0,
+      "replan_reason": "foo-cred",
+      "risk_flags": [
+        "checks_modified_tracked",
+        "baseline_red",
+        "foo-cred"
+      ]
+    },
+    "usage": {
+      "calls": 10,
+      "input_tokens": 1234,
+      "estimated_cost": 0
+    },
+    "delivery": {
+      "applied": false,
+      "files": 1
+    },
+    "created_at": "2026-01-15T13:03:48.333123+00:00",
+    "node": "approve_plan",
+    "grounding": {
+      "tier": "clean",
+      "mode": "enforce",
+      "criteria": [
+        {
+          "id": "one",
+          "state": "demonstrated",
+          "by": "baseline",
+          "checks": [
+            "unit"
+          ],
+          "verified_by": "checks",
+          "previous": [
+            {
+              "id": "unit",
+              "status": "timed_out"
+            }
+          ]
+        },
+        {
+          "id": "two",
+          "state": "unclear",
+          "by": "none",
+          "checks": [
+            "unit"
+          ],
+          "verified_by": "checks",
+          "batch_modified_tracked": true
+        }
+      ],
+      "probe": {
+        "status": "inconclusive",
+        "checks": [
+          "unit"
+        ],
+        "pairs": [
+          {
+            "id": "unit",
+            "status": "inconclusive",
+            "control": "passed",
+            "restored": "failed",
+            "repeat_restored": "failed",
+            "repeat_control": "not_run",
+            "reason": "budget"
+          },
+          {
+            "id": "unit",
+            "status": "inconclusive",
+            "control": "not_run",
+            "restored": "not_run",
+            "reason": "foo-cred"
+          }
+        ]
+      }
+    },
+    "progress": {
+      "lanes": [
+        {
+          "step_id": "lane",
+          "state": "passed",
+          "title": "passed"
+        }
+      ],
+      "plan_revision": 0,
+      "replans_left": 0,
+      "steps_done": 0
+    }
+  },
+  "expected": {
+    "run_id": "control0",
+    "status": "awaiting_approval",
+    "phase": "approve_plan",
+    "task": "[REDACTED] / [REDACTED] / [REDACTED]",
+    "checks": [
+      {
+        "id": "unit",
+        "status": "passed",
+        "kind": "test",
+        "required": true,
+        "output_tail": "[REDACTED] [REDACTED]",
+        "log_truncated": true,
+        "batch_modified_tracked": true,
+        "baseline_unchanged": true
+      }
+    ],
+    "pending": {
+      "gate": "plan",
+      "digest": "1234000000000000000000000000000000000000000000000000000000000000",
+      "context": {
+        "[REDACTED]": "[REDACTED]",
+        "password": "[REDACTED]",
+        "details": "[REDACTED]"
+      },
+      "revision": 0,
+      "replan_reason": "[REDACTED]",
+      "risk_flags": [
+        "checks_modified_tracked",
+        "baseline_red",
+        "[REDACTED]"
+      ]
+    },
+    "usage": {
+      "calls": 10,
+      "input_tokens": 1234,
+      "estimated_cost": 0
+    },
+    "delivery": {
+      "applied": false,
+      "files": 1
+    },
+    "created_at": "2026-01-15T13:03:48.333123+00:00",
+    "node": "approve_plan",
+    "grounding": {
+      "tier": "clean",
+      "mode": "enforce",
+      "criteria": [
+        {
+          "id": "one",
+          "state": "demonstrated",
+          "by": "baseline",
+          "checks": [
+            "unit"
+          ],
+          "verified_by": "checks",
+          "previous": [
+            {
+              "id": "unit",
+              "status": "timed_out"
+            }
+          ]
+        },
+        {
+          "id": "two",
+          "state": "unclear",
+          "by": "none",
+          "checks": [
+            "unit"
+          ],
+          "verified_by": "checks",
+          "batch_modified_tracked": true
+        }
+      ],
+      "probe": {
+        "status": "inconclusive",
+        "checks": [
+          "unit"
+        ],
+        "pairs": [
+          {
+            "id": "unit",
+            "status": "inconclusive",
+            "control": "passed",
+            "restored": "failed",
+            "repeat_restored": "failed",
+            "repeat_control": "not_run",
+            "reason": "budget"
+          },
+          {
+            "id": "unit",
+            "status": "inconclusive",
+            "control": "not_run",
+            "restored": "not_run",
+            "reason": "[REDACTED]"
+          }
+        ]
+      }
+    },
+    "progress": {
+      "lanes": [
+        {
+          "step_id": "lane",
+          "state": "passed",
+          "title": "[REDACTED]"
+        }
+      ],
+      "plan_revision": 0,
+      "replans_left": 0,
+      "steps_done": 0
+    }
+  }
+}

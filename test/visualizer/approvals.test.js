@@ -58,10 +58,14 @@ test('countdown: minutes and seconds to the deadline, hours when long, and what 
   assert.equal(countdownText(item({ deadline: at(-3) }), NOW), 'Time is up: the call is denied');
   assert.equal(secondsLeft(item({ deadline: null }), NOW), null);
   assert.equal(countdownText(item({ deadline: null }), NOW), '');
+  const [limited, plain] = parseApprovals({ approvals: [item({ limitedBy: 'agent_timeout' }), item({ callId: 'c2', limitedBy: 'other' })] });
+  assert.equal(countdownText(limited, NOW), '5:00 left · Agent limit');
+  assert.equal(countdownText(limited, NOW + 300_000), 'Agent time limit reached');
+  assert.equal(countdownText(plain, NOW), '5:00 left');
 });
 
 test('verdicts: exactly the contract body; 404 and 409 in words', () => {
-  assert.deepEqual(buildVerdict(item(), true), { body: { workflowId: item().workflowId, callId: 'call_1', approved: true } });
+  assert.deepEqual(buildVerdict(item(), true), { body: { workflowId: item().workflowId, step: item().step, callId: 'call_1', approved: true } });
   assert.deepEqual(buildVerdict(item(), 'yes').body.approved, false, 'only a real true approves');
   assert.equal(verdictError(404), 'This call is no longer waiting for an answer.');
   assert.equal(verdictError(409), 'Too late: the wait for this call ran out, so it was denied.');
@@ -88,13 +92,14 @@ function manualTimers() {
 
 const flush = () => new Promise((r) => setTimeout(r, 5));
 
-function harness({ list = [item()], verdict = null } = {}) {
+function harness({ list = [item()], verdict = null, onPending } = {}) {
   const page$ = installTree();
   const server = { list, gets: [], posts: [], hold: null };
   const fetch = async (url, opts = {}) => {
     if (opts.method === 'POST') {
       server.posts.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
       if (server.hold) await server.hold;
+      if (typeof verdict === 'object' && verdict) return { ok: verdict.status < 300, status: verdict.status, json: async () => verdict.data };
       const status = verdict ?? 202;
       return { ok: status < 300, status, json: async () => (status < 300 ? { ok: true } : { error: 'x' }) };
     }
@@ -105,7 +110,7 @@ function harness({ list = [item()], verdict = null } = {}) {
   const timers = manualTimers();
   const ctx = { url: APPROVALS_URL, alive: true, now: NOW };
   const panel = createApprovals({
-    url: () => ctx.url, wanted: () => ctx.alive, announce: (t) => said.push(t), fetch, timers, now: () => ctx.now,
+    url: () => ctx.url, wanted: () => ctx.alive, onPending, announce: (t) => said.push(t), fetch, timers, now: () => ctx.now,
   });
   // the cards are an island: their tests read the snapshot through the probe
   const $ = approvalsProbe(panel, page$);
@@ -170,12 +175,12 @@ test('Approve posts the contract body with the control headers once, a double cl
   await flush();
   assert.deepEqual(h.server.posts[0], {
     url: APPROVALS_URL, headers: { 'Content-Type': 'application/json', 'X-Scranton-Client': '1' },
-    body: { workflowId: item().workflowId, callId: 'call_1', approved: true },
+    body: { workflowId: item().workflowId, step: item().step, callId: 'call_1', approved: true },
   });
   const status = all(card).find((n) => / approval-status /.test(` ${n.className} `));
-  assert.equal(status.textContent, 'Approved - the agent goes on');
+  assert.equal(status.textContent, 'Approval sent');
   assert.equal(card.querySelector('.hitl-actions').hidden, true);
-  assert.ok(h.said.includes('Approved - the agent goes on'));
+  assert.ok(h.said.includes('Approval sent'));
   // the next reading no longer lists it: the card goes, and the panel with it
   h.server.list = [];
   h.timers.tick();
@@ -221,8 +226,8 @@ for (const [what, next] of [['step', { step: 'tool:1:0', deadline: at(330) }], [
     h.button(later, 'deny').click();
     await flush();
     assert.deepEqual(h.server.posts.map((p) => p.body), [
-      { workflowId: item().workflowId, callId: 'call_1', approved: true },
-      { workflowId: item().workflowId, callId: 'call_1', approved: false },
+      { workflowId: item().workflowId, ...(first.step && { step: first.step }), callId: 'call_1', approved: true },
+      { workflowId: item().workflowId, ...(next.step && { step: next.step }), callId: 'call_1', approved: false },
     ]);
   });
 }
@@ -286,8 +291,115 @@ test('page: the cards sit after the answer panel, keep the monochrome look, and 
   assert.ok(html.indexOf('id="approvals-island"') < html.indexOf('id="exit-island"'));
   // the cards are an island: the critical mark is an inversion of the theme's grays, and no hue is used
   const view = readFileSync(new URL('../../visualizer/src/approvals/approvals.jsx', import.meta.url), 'utf8');
-  assert.match(view, /const MARK = \{[^}]*background: 'var\(--color-text-primary\)', color: 'var\(--color-background-body\)'/, 'the critical mark is an inversion');
+  const styles = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.approval-mark \{[^}]*background: var\(--text\); color: var\(--bg\)/, 'the critical mark is an inversion');
   assert.doesNotMatch(view, /--color-(text|border|background)-(success|error|warning|info)|#[0-9a-f]{3,6}\b|rgba?\(/i, 'no hue in the approval cards');
   const js = readFileSync(new URL('../../visualizer/public/js/approval-panel.js', import.meta.url), 'utf8');
   assert.doesNotMatch(js, /innerHTML|insertAdjacentHTML/);
+});
+
+test('only an offered verdict can be sent and only to the route that supplied this card', async () => {
+  const h = harness();
+  h.panel.sync();
+  await flush();
+  const key = h.panel.items()[0].key;
+  for (const invalid of [undefined, 'unknown', 'write', true]) await h.panel.decide(key, invalid);
+  assert.equal(h.server.posts.length, 0);
+  h.ctx.url = '/different/approvals';
+  await h.panel.decide(key, 'approve');
+  assert.equal(h.server.posts.length, 0);
+  h.ctx.url = APPROVALS_URL;
+  h.ctx.alive = false;
+  await h.panel.decide(key, 'deny');
+  assert.equal(h.server.posts.length, 0);
+});
+
+for (const [status, data, message] of [
+  [409, { code: 'approval_conflict', recorded: 'approve' }, /already approved/],
+  [409, { code: 'approval_conflict', recorded: 'deny' }, /already denied/],
+  [409, { code: 'approval_conflict', recorded: 'read' }, /already granted read access/],
+  [409, { code: 'approval_conflict', recorded: 'write' }, /already granted write access/],
+  [202, { ok: true, confirmed: false }, /unconfirmed/],
+]) test('decision warning survives a disappearing card until dismissed or reset ' + message, async () => {
+  const h = harness({ verdict: { status, data } });
+  h.panel.sync();
+  await flush();
+  const button = h.button(h.cards()[0], 'deny');
+  button.click();
+  await flush();
+  const [answered] = h.panel.snapshot().cards;
+  assert.equal(answered.done, true);
+  assert.match(answered.status.text, message);
+  assert.match(h.said.at(-1), message);
+  button.click();
+  assert.equal(h.server.posts.length, 1);
+  h.server.list = [];
+  h.timers.tick();
+  await flush();
+  const [notice] = h.panel.snapshot().notices;
+  assert.match(notice.text, message);
+  assert.match(notice.label, /Run a shell command/);
+  if (status === 409) h.panel.dismiss(notice.key);
+  else h.panel.reset();
+  assert.deepEqual(h.panel.snapshot().notices, []);
+});
+
+test('tool alerts only cover new calls and remain bound to a live, unanswered card', async () => {
+  const alerts = [];
+  const h = harness({ onPending: pending => alerts.push(pending) });
+  h.panel.sync();
+  await flush();
+  assert.equal(alerts.length, 0, 'opening a chat with a previous request stays quiet');
+  h.ctx.now = NOW + 1000;
+  const fresh = item({ step: 'tool:3:0', deadline: at(601) });
+  const second = item({ step: 'tool:3:1', deadline: at(601) });
+  h.server.list = [fresh, second];
+  h.timers.tick();
+  await flush();
+  assert.equal(alerts.length, 1, 'one alert per batch');
+  assert.equal(alerts[0]('wrong-chat'), false);
+  assert.equal(alerts[0]('r1'), true);
+  h.timers.tick();
+  await flush();
+  assert.equal(alerts.length, 1);
+  await h.panel.decide(approvalKey(fresh), 'deny');
+  assert.ok(alerts[0]('r1'), 'second call still waits');
+  await h.panel.decide(approvalKey(second), 'approve');
+  assert.equal(alerts[0]('r1'), false);
+  await flush();
+  h.panel.reset();
+  assert.equal(alerts[0]('r1'), false);
+});
+
+test('a fresh first tool request can notify, with expiry, cancellation and reset checked again', async () => {
+  const alerts = [];
+  const h = harness({ list: [item({ timeoutSeconds: 0.5, deadline: at(0.5) })], onPending: f => alerts.push(f) });
+  h.panel.sync();
+  await flush();
+  assert.equal(alerts.length, 1);
+  const stillPending = alerts[0];
+  assert.ok(stillPending('r1'));
+  h.ctx.alive = false;
+  assert.equal(stillPending('r1'), false);
+  h.ctx.alive = true;
+  h.ctx.now = NOW + 500;
+  assert.equal(stillPending('r1'), false);
+  h.ctx.now = NOW;
+  h.panel.reset();
+  h.panel.sync();
+  await flush();
+  assert.equal(stillPending('r1'), false, 'a newly opened view cannot revive an earlier permission check');
+});
+
+test('missing, old, expired or future tool timestamps never produce an alert', async () => {
+  const alerts = [];
+  const h = harness({ list: [], onPending: f => alerts.push(f) });
+  h.panel.sync();
+  await flush();
+  h.ctx.now = NOW + 120000;
+  h.server.list = [at(600), at(740), null, at(120)].map((deadline, i) => item({ deadline, callId: 'clock-' + i }));
+  h.timers.tick();
+  await flush();
+  assert.deepEqual(alerts, []);
+  assert.equal(h.cards().length, 4, 'alerts are independent of the authoritative card list');
 });

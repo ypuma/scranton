@@ -199,3 +199,41 @@ def test_enforce_unsafe_context_repairs_or_fails(case, corrected):
     assert status["grounding"]["violations"] == {"protected_request": 1 if corrected else 3}
     rows = [json.loads(line) for line in (directory / "grounding.jsonl").read_text().splitlines()]
     assert all(not r["accepted"] for r in rows if r.get("violations"))
+
+def test_allowed_empty_checks_never_earn_a_passing_assessment(case):
+    case["cfg"].update(checks=[], allow_no_checks=True)
+    code, status = begin(case, delivery="apply")
+    assert code == 3, status
+    code, status = decision(case, status)
+    assert code == 3 and status["pending"]["gate"] == "delivery", status
+    assert "criteria_without_checks" in status["pending"]["risk_flags"]
+    assert status["pending"]["grounding"]["criteria"][0]["state"] == "undecided"
+    code, status = decision(case, status)
+    assert code == 0, status
+    assert status["grounding"]["answer"] == 0
+    report = json.loads(Path(status["artifacts"]["report_json"]).read_text())
+    assert report["assessments"][0]["status"] == "unclear"
+    assert "No required checks" in report["assessments"][0]["evidence"]
+
+def test_a_check_that_fixes_tracked_source_cannot_establish_the_delivered_result(case):
+    case["cfg"]["checks"][0]["argv"] = [
+        sys.executable, "-c", "from pathlib import Path; Path('calculator.py').write_text('pass\\n')"]
+    code, status = begin(case, delivery="apply")
+    assert code == 3
+    code, status = decision(case, status)
+    assert code == 3 and status["pending"]["gate"] == "delivery", status
+    assert status["checks"][0]["status"] == "passed"
+    assert status["checks"][0]["batch_modified_tracked"] is True
+    assert status["grounding"]["criteria"][0]["state"] == "unclear"
+    assert status["grounding"]["answer"] == 0
+    assert "checks_modified_tracked" in status["pending"]["risk_flags"]
+    run = case["root"] / "test0001"
+    assert "a + b" in (run / "workspace" / "calculator.py").read_text()
+    events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+    assert not any(e["type"] == "dream_attempt" for e in events)
+    code, status = decision(case, status)
+    assert code == 0
+    assert "a + b" in (case["source"] / "calculator.py").read_text()
+    report = json.loads(Path(status["artifacts"]["report_json"]).read_text())
+    assert report["assessments"][0]["status"] == "unclear"
+    assert report["checks"][0]["batch_modified_tracked"] is True

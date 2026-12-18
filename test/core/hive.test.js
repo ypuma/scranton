@@ -117,3 +117,77 @@ test('instance restart clears stale failure activity and tools', () => {
   assert.equal(restarted.tool, null);
   assert.equal(restarted.sessionId, 'session');
 });
+
+test('an interrupted journal removes only the unfinished UTF-8 suffix without rewriting the prefix', t => {
+  const hiveDir = tempDir(t), runId = 'repair';
+  const recorder = new EventRecorder({ hiveDir, runId });
+  recorder.start();
+  recorder.emit('run_started', { request: 'Résumé 📁', maxFailedCycles: 3 });
+  recorder.emit('agent_usage', { agent: 'dwight', usage: { input: 24, output: 13 } });
+  recorder.emit('hitl_request', { reason: 'One check needs help', options: ['retry'] });
+  const clean = fs.readFileSync(recorder.eventsFile);
+  fs.appendFileSync(recorder.eventsFile, Buffer.from('{"name":"📁').subarray(0, -1));
+  const original = fs.writeFileSync;
+  let rewrites = 0;
+  t.mock.method(fs, 'writeFileSync', function (file, ...args) {
+    if (file === recorder.eventsFile) rewrites++;
+    return original.call(fs, file, ...args);
+  });
+  const saved = new EventRecorder({ hiveDir, runId }).resume();
+  assert.equal(rewrites, 0);
+  assert.deepEqual(saved.state, recorder.state);
+  assert.ok(fs.readFileSync(recorder.eventsFile).equals(clean));
+  assert.equal(saved.emit('run_finished', { status: 'failed' }).seq, 4);
+  recorder.live.close();
+});
+
+test('a failed partial append cannot absorb or duplicate the next event', t => {
+  const hiveDir = tempDir(t), r = new EventRecorder({ hiveDir, runId: 'partial' });
+  r.start();
+  t.after(() => r.live.close());
+  r.emit('run_started', { request: 'Test' });
+  const append = fs.appendFileSync;
+  t.mock.method(fs, 'appendFileSync', function (file, data, ...args) {
+    append.call(fs, file, Buffer.from(data).subarray(0, 9), ...args);
+    throw Object.assign(Error('no space left'), { code: 'ENOSPC' });
+  }, { times: 1 });
+  assert.throws(() => r.emit('log', { message: 'lost' }), /no space/);
+  const end = r.emit('run_finished', { status: 'failed' });
+  const rows = fs.readFileSync(r.eventsFile, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(e => e.type), ['run_started', 'run_finished']);
+  assert.equal(r.state.lastSeq, end.seq);
+});
+
+for (const transient of [true, false]) {
+  test('a ' + (transient ? 'busy' : 'failed') + ' rollback cannot cause a retry over a partial record', t => {
+    const hiveDir = tempDir(t), runId = 'repair', r = new EventRecorder({ hiveDir, runId });
+    r.start();
+    t.after(() => r.live.close());
+    r.emit('run_started', { request: 'Test' });
+    const append = fs.appendFileSync;
+    t.mock.method(fs, 'appendFileSync', function (file, data, ...args) {
+      append.call(fs, file, Buffer.from(data).subarray(0, 7), ...args);
+      throw Object.assign(Error('append interrupted'), { code: 'EBUSY' });
+    }, { times: 1 });
+    const truncate = t.mock.method(fs, 'ftruncateSync', () => {
+      throw Object.assign(Error('rollback failed'), { code: transient ? 'EBUSY' : 'EIO' });
+    }, { times: 1 });
+    if (transient) {
+      assert.equal(r.emit('log', { message: 'ok' }).seq, 2);
+    } else {
+      assert.throws(() => r.emit('log', { message: 'lost' }), error =>
+        error.cause?.message === 'append interrupted' && /rollback failed/i.test(error.message));
+      assert.equal(r.state.lastSeq, 1);
+      const damaged = fs.readFileSync(r.eventsFile);
+      assert.throws(() => r.emit('log', { message: 'no retry' }), /rollback failed/i);
+      assert.deepEqual(fs.readFileSync(r.eventsFile), damaged);
+      truncate.mock.restore();
+      const recovered = new EventRecorder({ hiveDir, runId }).resume();
+      t.after(() => recovered.live.close());
+      assert.equal(recovered.emit('log', { message: 'ok' }).seq, 2);
+    }
+    const rows = fs.readFileSync(r.eventsFile, 'utf8').trimEnd().split('\n').map(JSON.parse);
+    assert.deepEqual(rows.map(e => [e.seq, e.type]), [[1, 'run_started'], [2, 'log']]);
+    assert.equal(rows[1].message, 'ok');
+  });
+}

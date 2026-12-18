@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { portableHistory, toolOutput } from './history.js';
 import { count, textContent } from './stream.js';
 import { protocolError, streamError, incompleteStream } from './errors.js';
 import { isChatGPT } from './catalogue.js';
@@ -6,12 +8,13 @@ export function responsesRequest(model, context, options, auth) {
   const legacy = isChatGPT(auth);
   const input = [];
   if (context.systemPrompt && !legacy) input.push({ role: model.reasoning ? 'developer' : 'system', content: context.systemPrompt });
-  for (const message of context.messages) {
-    if (message.role === 'toolResult') input.push({ type: 'function_call_output', call_id: message.toolCallId, output: textContent(message.content) });
+  for (const message of portableHistory(context.messages, model)) {
+    if (message.role === 'toolResult') input.push({ type: 'function_call_output', call_id: message.toolCallId, output: toolOutput(message) });
     else if (message.role === 'user') input.push({ role: 'user', content: [{ type: 'input_text', text: textContent(message.content) }] });
-    else for (const block of message.content) {
-      if (block.type === 'thinking' && block.providerItem && message.provider === model.provider && message.model === model.id) input.push(block.providerItem);
-      else if (block.type === 'text') input.push({ role: 'assistant', content: [{ type: 'output_text', text: block.text, annotations: [] }] });
+    else if (message.content.some(b => b.type === 'toolCall' || (b.type === 'text' && b.text))) for (const block of message.content) {
+      if (block.type === 'thinking' && block.providerItem?.type === 'reasoning' && block.providerItem.encrypted_content &&
+          message.provider === model.provider && message.model === model.id) input.push(block.providerItem);
+      else if (block.type === 'text' && block.text) input.push({ role: 'assistant', content: [{ type: 'output_text', text: block.text, annotations: [] }] });
       else if (block.type === 'toolCall') input.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: JSON.stringify(block.arguments) });
     }
   }
@@ -26,7 +29,7 @@ export function responsesRequest(model, context, options, auth) {
     const level = options.reasoning ?? 'off';
     const effort = model.thinkingLevelMap?.[level] ?? (level === 'off' ? 'none' : level === 'max' ? 'xhigh' : level);
     if (model.thinkingLevelMap?.[level] !== null) body.reasoning = { effort, ...(level !== 'off' ? { summary: 'auto' } : {}) };
-    if (level !== 'off') body.include = ['reasoning.encrypted_content'];
+    body.include = ['reasoning.encrypted_content'];
   }
   const headers = { Authorization: `Bearer ${auth.type === 'oauth' ? auth.access : auth.key}` };
   // Measured on OAuth: the body key alone never hit the cache; with this header 22.9k of 23k input tokens were cached.
@@ -41,23 +44,58 @@ export function responsesRequest(model, context, options, auth) {
   return { url, headers, body };
 }
 
+// Three events can each report the same argument string. Accept a final-only
+// payload or an equivalent serialization, never a conflicting second version.
+function* confirmCall(blocks, key, call, item) {
+  if (!call || item.type !== 'function_call' || (item.call_id !== undefined && item.call_id !== call.block.id) ||
+      (item.name !== undefined && item.name !== call.block.name) || (item.id && call.id && item.id !== call.id)) {
+    throw protocolError('Mismatched tool call');
+  }
+  if (item.status === 'incomplete') return blocks.reject('Incomplete tool call');
+  const state = blocks.open.get(key), raw = item.arguments;
+  if (raw === undefined) return;
+  if (typeof raw !== 'string' || !raw) return blocks.reject('Missing tool arguments');
+  if (state && !state.raw) yield blocks.delta(key, raw);
+  else if (state?.raw !== raw) {
+    try {
+      const expected = state ? JSON.parse(state.raw) : call.block.arguments;
+      if (!isDeepStrictEqual(expected, JSON.parse(raw))) blocks.reject('Inconsistent tool arguments');
+    } catch { blocks.reject('Invalid tool JSON'); }
+  }
+}
+
 export async function* responsesEvents(events, blocks, output, context, env) {
   let terminal = false;
+  const calls = new Map();
   for await (const event of events) {
     const key = event.output_index;
     if (event.type === 'error' || event.type === 'response.failed') throw streamError(event.response?.error ?? event.error ?? (event.type === 'response.failed' ? {} : event), env);
+    const call = calls.get(key);
+    if (call?.id && event.item_id && call.id !== event.item_id) throw protocolError('Mismatched tool item');
     if (event.type === 'response.output_item.added') {
       const item = event.item;
-      if (item.type === 'function_call') yield blocks.start(key, { type: 'toolCall', id: item.call_id, name: item.name, arguments: {} });
-      else if (item.type === 'reasoning') yield blocks.start(key, { type: 'thinking', thinking: '', providerItem: item });
+      if (call) throw protocolError('Reused tool index');
+      if (item.type === 'function_call') {
+        if (!Number.isSafeInteger(key) || key < 0) throw protocolError('Invalid tool index');
+        const block = { type: 'toolCall', id: item.call_id, name: item.name, arguments: {} };
+        calls.set(key, { block, id: item.id });
+        yield blocks.start(key, block);
+        if (item.arguments) yield blocks.delta(key, item.arguments);
+      } else if (item.type === 'reasoning') yield blocks.start(key, { type: 'thinking', thinking: '', providerItem: item });
       else if (item.type === 'message') yield blocks.start(key, { type: 'text', text: '' });
       else throw protocolError('Unsupported Responses item');
-    } else if (['response.output_text.delta', 'response.reasoning_summary_text.delta', 'response.reasoning_text.delta', 'response.function_call_arguments.delta'].includes(event.type)) yield blocks.delta(key, event.delta);
+    } else if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') yield blocks.delta(key, event.delta, 'text');
+    else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') yield blocks.delta(key, event.delta, 'thinking');
+    else if (event.type === 'response.function_call_arguments.delta') yield blocks.delta(key, event.delta, 'toolCall');
+    else if (event.type === 'response.function_call_arguments.done') yield* confirmCall(blocks, key, call, { type: 'function_call', arguments: event.arguments });
     else if (event.type === 'response.output_item.done') {
       const block = blocks.get(key), item = event.item;
       if (block.type === 'thinking') { block.providerItem = item; block.thinkingSignature = item.encrypted_content; }
-      if (block.type === 'toolCall' && !blocks.open.get(key).raw && item.arguments) yield blocks.delta(key, item.arguments);
-      yield blocks.end(key);
+      if (call || item.type === 'function_call') {
+        yield* confirmCall(blocks, key, call, item);
+        if (!blocks.open.get(key).raw) blocks.reject('Missing tool arguments');
+      }
+      yield* blocks.end(key);
     } else if (['response.completed', 'response.incomplete', 'response.done'].includes(event.type)) {
       const response = event.response;
       if (!response || !['completed', 'incomplete'].includes(response.status ?? (event.type === 'response.completed' ? 'completed' : ''))) throw protocolError('Invalid Responses terminal status');
@@ -71,6 +109,15 @@ export async function* responsesEvents(events, blocks, output, context, env) {
       if (u) { output.usage.cacheRead = count(u.input_tokens_details?.cached_tokens); output.usage.input = Math.max(0, count(u.input_tokens) - output.usage.cacheRead); output.usage.output = count(u.output_tokens); }
       if (response.status === 'incomplete' && response.incomplete_details?.reason !== 'max_output_tokens') throw protocolError('Response blocked');
       output.stopReason = response.status === 'incomplete' ? 'length' : output.content.some(b => b.type === 'toolCall') ? 'toolUse' : 'stop';
+      if (output.stopReason !== 'length') {
+        for (const [index, item] of (response.output ?? []).entries()) {
+          if (item.type === 'function_call' || calls.has(index)) yield* confirmCall(blocks, index, calls.get(index), item);
+        }
+        for (const index of calls.keys()) {
+          if (blocks.open.get(index)?.raw === '') blocks.reject('Missing tool arguments');
+          if (response.output && !response.output[index]) blocks.reject('Missing terminal tool call');
+        }
+      }
       yield* blocks.endAll(); terminal = true; break;
     }
   }

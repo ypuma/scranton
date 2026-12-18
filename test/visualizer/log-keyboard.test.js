@@ -210,7 +210,7 @@ test('Enter and Space open and close the focused row without the default action'
 test('an open row shows the full timestamp, source and type as text; a closed row stays one line', { skip: islandsSkip }, async () => {
   const h = await harness();
   h.add(3);
-  assert.match(h.row(2).text, /^ 2026-11-0[789] \d\d:\d\d Developer /, 'a closed row of another day has its date and time, nothing more');
+  assert.match(h.row(2).text.trimStart(), /^2026-11-0[789] \d\d:\d\d Developer /, 'a closed row of another day has its date and time, nothing more');
   for (const td of h.row(2).childNodes) assert.equal(td.title, '', `${td.className} has no tooltip-only text`);
   h.cell(2).focus();
   h.key('Enter');

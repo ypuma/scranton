@@ -4,11 +4,6 @@
   "mode": "dark-only",
   "settings": [
     {
-      "thing": "font",
-      "value": "\"Geist\", system-ui, sans-serif",
-      "source": "dial"
-    },
-    {
       "thing": "success",
       "value": "#4cc38a",
       "source": "dial"
@@ -29,16 +24,6 @@
       "source": "dial"
     },
     {
-      "thing": "accent",
-      "value": "#ffac84",
-      "source": "dial"
-    },
-    {
-      "thing": "neutral",
-      "value": "#353451",
-      "source": "dial"
-    },
-    {
       "thing": "color",
       "value": "#ffffff",
       "source": "property",
@@ -47,14 +32,40 @@
       "mode": "dark"
     },
     {
+      "thing": "neutral",
+      "value": "#414142",
+      "source": "dial"
+    },
+    {
+      "thing": "headings",
+      "value": "medium",
+      "source": "dial",
+      "axis": "weight"
+    },
+    {
+      "thing": "accent",
+      "value": "#dededb",
+      "source": "dial"
+    },
+    {
       "thing": "background-color",
-      "value": "#383152",
+      "value": "#39393a",
       "source": "property",
       "on": "side-nav-item",
       "state": "selected",
       "mode": "dark"
+    },
+    {
+      "thing": "font",
+      "value": "ui-monospace, \"SF Mono\", Menlo, Consolas, monospace",
+      "source": "dial"
+    },
+    {
+      "thing": "corners",
+      "value": "medium",
+      "source": "dial"
     }
   ],
-  "palette": "9351f26e6c4b780282d05028c163018c11db20722461bd1c1c6b937ec691c058",
+  "palette": "ad8d71b0f16f20cbfc5a3eac29a2479f0b95dd7027de797cfa6ce3fb44b31921",
   "lifted": []
 }

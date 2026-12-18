@@ -137,15 +137,20 @@ test('named goal tests reject unrelated passes and persist through retries until
   assert.equal(truncated.testResult.tests.passed, 1);
   assert.equal(truncated.testResult.truncated, true);
   assert.equal(truncated.testMatched, false);
+  write("import { suite } from 'node:test'; suite('csv', () => test('quotes survive CSV export', () => {}));");
+  const mixed = await verify(['resume'], [named]);
+  assert.equal(mixed.code, 1);
+  assert.match(mixed.output, /--test-reporter=tap/);
+  assert.match(mixed.output, /ambiguous titles/i);
+  assert.equal((await status()).finalQA.checks[0].testResult.testReport, 'untyped');
   reporter = 'tap';
-  write("test('quotes survive CSV export', () => {});");
   const done = await verify(['resume'], [named, docs]);
   assert.equal(done.code, 0, done.output);
   const goal = await status();
   assert.equal(goal.finalQA.checks[0].testMatched, true);
   assert.equal(goal.finalQA.checks[0].testName, name);
   assert.equal(goal.finalQA.checks[1].inspection, true);
-  assert.equal(goal.attempts, 5);
+  assert.equal(goal.attempts, 6);
   assert.ok(prompts.every(prompt => prompt.includes(id) && prompt.includes(name)));
   assert.match(done.output, /matched.*quotes survive CSV export/i);
   assert.equal(registry.listProjects().length, 1);
@@ -593,4 +598,40 @@ test('resume can replace a saved sandbox choice without accepting conflicting fl
   const result = await cli(['resume', '--trusted-host']);
   assert.equal(result.code, 0, result.output);
   assert.deepEqual(registry.getChat(project.id, chat.id).goal.options, { 'trusted-host': true });
+});
+
+test('unknown effects remain separate across subsequent successful or rejected calls', async t => {
+  const { cli } = setup(t);
+  const original = Orchestrator.prototype.run;
+  let observed;
+  t.mock.method(Orchestrator.prototype, 'run', function (...args) {
+    const start = this.startRunner;
+    this.startRunner = options => {
+      if (options.agentId !== 'dwight' || observed) return start(options);
+      for (const [i, [tool, detail, uncertain, rejected]] of [
+        ['agent_chat', 'unconfirmed message', true],
+        ['bash', 'uncertain command', true],
+        ['read', 'verified.txt', false],
+        ['bash', 'confirmed command', false],
+        ['bash', 'never ran', false, true],
+      ].entries()) {
+        const step = 'tool:0:' + i;
+        options.onTool({ tool, activity: 'Checking', detail, rejected }, step);
+        if (!rejected) options.onToolEnd({ tool, uncertain, isError: uncertain }, step);
+      }
+      observed = this.goalProgress.pendingInspection;
+      return start(options);
+    };
+    return original.apply(this, args);
+  });
+  const result = await cli(['start', '--trusted-host', '--attempts', '1', '--parallel', '1', '--', 'Build a todo CLI']);
+  assert.ok(observed);
+  assert.match(observed.reason, /unconfirmed message/);
+  assert.match(observed.reason, /uncertain command/);
+  assert.doesNotMatch(observed.reason, /never ran|confirmed command|verified.txt/);
+  assert.equal(result.code, 1, result.output);
+  const goal = JSON.parse((await cli(['status', '--json'])).output);
+  assert.equal(goal.status, 'paused');
+  assert.equal(goal.pause.kind, 'uncertain_tool');
+  assert.match(goal.continueCommand, /acknowledge-uncertain/);
 });

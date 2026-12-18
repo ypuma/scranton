@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { THINKING_LEVELS } from './llm/reasoning.js';
 import { AGENT_IDS } from './state.js';
 import { normalizeWorkflow, roleWithId } from './workflow.js';
 import { loadAgentsConfig, roleDefinitions } from './agents-config.js';
 import { isFile } from './util.js';
+import { windowsBashPath } from './tools/windows-bash.js';
 
 export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const DEFAULT_MAX_FAILED_CYCLES = 12;
@@ -12,7 +14,7 @@ export const DEFAULT_MAX_STALLED_CYCLES = 2;
 export const DEFAULT_MILESTONE_TOKEN_BUDGET = 500000;
 export const DEFAULT_TIMEOUT_MINUTES = 20;
 export const CONFIG_FILE_NAME = 'scranton.config.json';
-export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export { THINKING_LEVELS };
 
 export const DEFAULT_TOOLS = {
   michael: ['read', 'grep', 'find', 'ls'],
@@ -39,11 +41,7 @@ export function loadDotEnv(cwd = process.cwd(), loader = process.loadEnvFile) {
 
 /** Host bash discovery; Windows native-sandbox defaults use PowerShell instead. */
 export function windowsBashAvailable(env = process.env) {
-  const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs')];
-  if (roots.some((r) => r && isFile(path.join(r, 'Git', 'bin', 'bash.exe')))) return true;
-  return String(env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .some((dir) => dir && isFile(path.join(dir, 'bash.exe')));
+  return Boolean(windowsBashPath(env));
 }
 
 export function defaultTools(agent, { platform = process.platform, hasBash = windowsBashAvailable() } = {}) {
@@ -131,7 +129,9 @@ export function loadConfig({
   fileConfig,
   platform = process.platform,
   hasBash,
-  validateWorkflow = true
+  validateWorkflow = true,
+  // Used to resolve an agent edit against platform and config before committing.
+  agentDocument
 } = {}) {
   const loaded = fileConfig ? { file: null, data: fileConfig } : readFileConfig(cwd, configPath ?? flags.config);
   const file = loaded.data;
@@ -216,7 +216,7 @@ export function loadConfig({
 
   const promptsDir = fromCwd(env.SCRANTON_PROMPTS_DIR) ?? path.join(dataDir ?? hiveDir, 'prompts');
   const settingsDir = fromCwd(env.SCRANTON_SETTINGS_DIR) ?? dataDir ?? hiveDir;
-  const settings = loadAgentsConfig(settingsDir);
+  const settings = loadAgentsConfig(settingsDir, agentDocument);
   const roles = roleDefinitions(settings);
   warnings.push(...settings.warnings);
   const configuredWorkflow = flags.gates !== undefined ? { gates: flags.gates.split(',').map((stage) => stage.split('+').map((id) => id.trim())) } : file.workflow;
@@ -229,12 +229,17 @@ export function loadConfig({
   const docker = execution.sandbox.mode === 'docker';
   const bash = docker || (hasBash ?? (platform === 'win32' ? windowsBashAvailable(env) : true));
   const nativeWindows = platform === 'win32' && execution.sandbox.mode === 'scranton';
+  const fallbackShell = platform === 'win32' && (!bash || nativeWindows);
+  if (fallbackShell && approvalConfig.tools.includes('bash') && !approvalConfig.tools.includes('powershell')) {
+    approvalConfig.tools.push('powershell');
+  }
   const agents = {};
   for (const role of roles) {
     const id = role.id, saved = settings.agents[id] ?? {};
     const f = file.agents?.[id] ?? {};
     const upper = id.toUpperCase();
-    const customTools = role.builtin ? null : toList(f.tools, `agents.${id}.tools`) ?? role.tools;
+    const configuredTools = toList(f.tools, `agents.${id}.tools`);
+    const customTools = role.builtin ? null : configuredTools ?? role.tools;
     if (customTools && (!customTools.length || customTools.some((tool) => !['read', 'grep', 'find', 'ls', 'bash', 'powershell'].includes(tool)))) throw new ConfigError(`${id}: custom gates require read-only tools`);
     const agent = {
       skillSource: f.skill ? 'config' : 'builtin',
@@ -242,7 +247,9 @@ export function loadConfig({
       provider: pick(env[`SCRANTON_${upper}_PROVIDER`], f.provider, saved.model?.provider) ?? null,
       model: pick(env[`SCRANTON_${upper}_MODEL`], f.model, saved.model?.model) ?? null,
       thinking: pick(env[`SCRANTON_${upper}_THINKING`], f.thinking, saved.thinking) ?? null,
-      tools: role.builtin ? toList(f.tools, `agents.${id}.tools`) ?? defaultTools(id, { platform, hasBash: bash && !nativeWindows }) : customTools.map((t) => !f.tools && platform === 'win32' && (!bash || nativeWindows) && t === 'bash' ? 'powershell' : t)
+      toolsPinned: configuredTools !== null,
+      tools: role.builtin ? configuredTools ?? defaultTools(id, { platform, hasBash: bash && !nativeWindows })
+        : customTools.map((t) => !configuredTools && fallbackShell && t === 'bash' ? 'powershell' : t)
     };
     if (docker && agent.tools.includes('powershell')) throw new ConfigError(`agents.${id}.tools: powershell is unavailable in the Linux Docker tool image; use bash`);
     if (nativeWindows && f.tools !== undefined && agent.tools.includes('bash')) throw new ConfigError(`agents.${id}.tools: bash is unavailable in the Windows Scranton sandbox; use powershell, or select --sandbox docker or --sandbox host --trusted-host`);

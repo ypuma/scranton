@@ -12,7 +12,6 @@ from scranton_pipeline.config import EngineConfig, ModelConfig, load_config
 from scranton_pipeline.evals.pack import Pack, Task, invalid, local, select
 from scranton_pipeline.grounding import score_trace
 from scranton_pipeline.models import CheckResult
-from scranton_pipeline.nodes.parallel import copy_workspace
 from scranton_pipeline.observability import _rows
 from scranton_pipeline.procedure import Graph, digest, load
 from scranton_pipeline.runner import resume, start, validate_trust
@@ -20,6 +19,7 @@ from scranton_pipeline.tools.checks import run_checks
 from scranton_pipeline.tools.fs import write_bytes_atomic
 from scranton_pipeline.tools.git import WorkspaceRepo
 from scranton_pipeline.tools.sandbox import build_sandbox
+from scranton_pipeline.tools.workspace import copy_workspace
 
 
 def write_json(path: Path, value: Any) -> None:

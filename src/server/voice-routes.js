@@ -42,7 +42,9 @@ export async function handleVoice(req, res, pathname, voice) {
       return reply(res, 202);
     }
     if (model && req.method === 'DELETE') {
-      await voice.remove(model[1]);
+      const match = req.headers['if-match'];
+      const revision = match === undefined ? undefined : /^"([a-f0-9-]{36})"$/.exec(match)?.[1] ?? '';
+      await voice.remove(model[1], revision);
       return reply(res, 204);
     }
     if (pathname === '/api/voice/transcribe' && req.method === 'POST') {

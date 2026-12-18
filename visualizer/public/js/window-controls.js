@@ -97,6 +97,7 @@ export function createWindowControls({ topbar = createTopbarStore() } = {}) {
   }
 
   document.body.dataset.shell = 'desktop';
+  if (mac) document.body.dataset.platform = 'mac';
   topbar.set('windowControls', { shown: true });
   // capture on the document: ahead of every dialog's own listeners
   document.addEventListener('mousedown', onDown, true);

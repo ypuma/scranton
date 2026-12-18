@@ -1,7 +1,9 @@
 """Best-effort credential filtering shared by all outward text boundaries."""
+import heapq
 import re
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from typing import Literal
 
 _PATTERNS = {
     "private_key": re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)", re.DOTALL),
@@ -11,7 +13,7 @@ _PATTERNS = {
         r'''(?im)(?P<line>^[ \t]*+(?:export[ \t]+)?)?(?P<pair>[?&;])?(?<!\w)["']?'''
         r'''(?:api[_-]?key|access[_-]?token|token|password|secret|authorization)["']?'''
         r'''(?P<before>[ \t]*+)(?P<separator>[:=])(?P<after>[ \t]*+)'''
-        r'''(?P<value>"(?:[^"\\\r\n]|\\[^\r\n])*+"|'(?:[^'\\\r\n]|\\[^\r\n])*+'|[^\s"'{}\[\],; &()]+)'''
+        r'''(?P<value>"(?:[^"\\\r\n]|\\[^\r\n])*+(?:"|\\?(?=\r?$))|'(?:[^'\\\r\n]|\\[^\r\n])*+(?:'|\\?(?=\r?$))|[^\s"'{}\[\],; &()]+)'''
     ),
     "provider_key": re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AKIA[A-Z0-9]{16})\b"),
     "url_credentials": re.compile(r"https?://[^\s/@:]+:[^\s/@]+@"),
@@ -80,33 +82,140 @@ def _secret_credentials(text: str) -> Iterator[re.Match[str]]:
             yield match
 
 
-def _redact_credentials(text: str) -> str:
+def _positions(text: str, value: str, at: int) -> Iterator[tuple[int, int]]:
+    while at >= 0:
+        yield at, at + len(value)
+        at = text.find(value, at + 1)
+
+
+Span = tuple[int, int]
+
+
+_LABEL_END = re.compile(r"""(?:key|token|password|secret)["']?[ \t]*+[:=]""")
+
+
+def _candidates(text: str) -> Iterator[tuple[str, re.Pattern[str]]]:
+    # Only skip a pattern when a necessary literal is absent. Use the
+    # stable part of each label, e.g. "key" covers api-key and API_KEY
+    # without relying on i case folding matching re.IGNORECASE.
+    if "-----BEGIN " in text:
+        yield "private_key", _PATTERNS["private_key"]
+    lower = text.casefold()
+    colon = ":" in text
+    auth = "author" in lower
+    if auth and colon:
+        yield "authorization", _PATTERNS["authorization"]
+    if "bearer" in lower:
+        yield "bearer", _PATTERNS["bearer"]
+    if (colon or "=" in text) and (auth or _LABEL_END.search(lower)):
+        yield "credential", _PATTERNS["credential"]
+    if "sk-" in text or "gh" in text or "AKIA" in text:
+        yield "provider_key", _PATTERNS["provider_key"]
+    if "@" in text and "http" in text:
+        yield "url_credentials", _PATTERNS["url_credentials"]
+
+
+def _patterns(text: str) -> list[Iterator[Span]]:
+    return [(match.span() for match in (_secret_credentials(text) if name == "credential" else pattern.finditer(text)))
+            for name, pattern in _candidates(text)]
+
+
+def _mask_values(text: str, known: tuple[str, ...], *, edge: Literal["start", "end"] | None = None,
+                 multiline: Callable[[str], str] | None = None, patterns: bool = False) -> str:
+    # Find each match in the original text so even partially overlapping values
+    # are covered. Keep one location per value, not one per occurrence.
+    matches = [(key, at) for key in known if (at := text.find(key)) >= 0]
+    guard = max(map(len, known), default=0) - 1 if edge else 0
+    labelled = _patterns(text) if patterns else []
+    if not labelled and guard <= 0:
+        if not matches:
+            return text
+        if len(matches) == 1 and not multiline:
+            key, at = matches[0]
+            if key[0] not in key[1:] or text.find(key, at + 1) < 0:
+                return text.replace(key, "[REDACTED]")
+    streams = [_positions(text, key, at) for key, at in matches]
+    if labelled:
+        # Match the original before inserting any replacement. A placeholder
+        # can split a label or look like an index after an unquoted value.
+        # Also recognize other fields if a literal supplied a quote or bracket.
+        if matches and any(re.search(r"""["'\\()\[\]{}\r\n]""", key) for key, _ in matches):
+            shadow = _cover(text, [_positions(text, key, at) for key, at in matches],
+                            multiline=lambda raw: "-" * len(raw))
+            streams.extend(_patterns(shadow))
+        streams.extend(labelled)
+    if guard > 0:
+        # Even if extensive filtering shrinks the buffer, never expose a
+        # partial credential at the outer edge of the extra context.
+        streams.append(iter([(0, guard) if edge == "start" else (max(0, len(text) - guard), len(text))]))
+    return _cover(text, streams, multiline)
+
+
+def _cover(text: str, streams: list[Iterator[Span]], multiline: Callable[[str], str] | None) -> str:
     parts: list[str] = []
-    end = 0
-    for match in _secret_credentials(text):
-        parts.extend((text[end:match.start()], "[REDACTED]"))
-        end = match.end()
+    end = start = 0
+    for left, right in heapq.merge(*streams):
+        if left >= end:
+            if multiline and end > start:
+                parts.append(multiline(text[start:end]))
+            parts.append(text[end:left])
+            if not multiline:
+                parts.append("[REDACTED]")
+            start = left
+        end = max(end, right)
+    if multiline and end > start:
+        parts.append(multiline(text[start:end]))
     parts.append(text[end:])
     return "".join(parts)
 
 
 class Redactor:
     def __init__(self, secret_values: Iterable[str] = ()) -> None:
+        self.input_values = tuple(value for value in secret_values if value)
         with _LOCK:
-            _KNOWN.update(value for value in secret_values if value)
+            _KNOWN.update(self.input_values)
 
-    def redact(self, text: str) -> str:
+    @staticmethod
+    def literals() -> tuple[str, ...]:
         with _LOCK:
-            known = sorted(_KNOWN, key=len, reverse=True)
-        for value in known:
-            text = text.replace(value, "[REDACTED]")
-        for pattern in _PATTERNS.values():
-            text = (_redact_credentials(text) if pattern is _PATTERNS["credential"]
-                    else pattern.sub("[REDACTED]", text))
+            return tuple(_KNOWN)
+
+    def mask_values(self, text: str) -> str:
+        """Filter literal keys in user input before it becomes durable or reaches a model."""
+        return _mask_values(text, self.input_values)
+
+    @staticmethod
+    def registered(value: str) -> bool:
+        with _LOCK:
+            return value in _KNOWN
+
+    def mask_multiline(self, text: str) -> str:
+        """Protect ranges inside a larger secret before selecting individual lines."""
+        def mask(value: str) -> str:
+            return re.sub(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+", "[REDACTED]", value)
+
+        with _LOCK:
+            known = tuple(_KNOWN)
+        if any(len(value.splitlines(keepends=True)) > 1 and value in text for value in known):
+            text = _mask_values(text, known, multiline=mask)
+        if "-----BEGIN " in text:
+            text = _PATTERNS["private_key"].sub(lambda match: mask(match[0]), text)
         return text
 
+    @staticmethod
+    def output_margin() -> int:
+        # Leave space for labelled values and guard the outermost clipped
+        # characters even when they take four UTF-8 bytes each.
+        with _LOCK:
+            return 8192 + 4 * max(map(len, _KNOWN), default=0)
+
+    def redact(self, text: str, *, edge: Literal["start", "end"] | None = None) -> str:
+        with _LOCK:
+            known = tuple(_KNOWN)
+        return _mask_values(text, known, edge=edge, patterns=True)
+
     def scan(self, text: str) -> list[str]:
-        result = [name for name, pattern in _PATTERNS.items()
+        result = [name for name, pattern in _candidates(text)
                   if (next(_secret_credentials(text), None) is not None
                       if name == "credential" else pattern.search(text))]
         with _LOCK:

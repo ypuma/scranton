@@ -51,3 +51,55 @@ test('error retry taxonomy does not leak response details', () => {
   assert.equal(classifyError({ name: 'AbortError' }).transient, false);
   assert.equal(classifyError({ code: 'PROTOCOL_ERROR', message: 'secret' }).message.includes('secret'), false);
 });
+
+test('stream snapshots preserve nested reasoning, cost, tool identity and isolation from consumers', async () => {
+  const turn = { chunkSize: 1, content: [
+    { type: 'thinking', thinking: 'why', providerItem: { id: 'opaque', summary: [{ text: 'summary' }] } },
+    { type: 'toolCall', id: 'tool', name: 'write', arguments: JSON.parse('{"nested":[{"path":"x"}],"__proto__":{"a":1}}') },
+    { type: 'text', text: 'answer' }
+  ] };
+  const expected = structuredClone(turn.content);
+  const stream = createScriptedProvider([turn]).stream(model('scripted', 'unused'), context);
+  let mutated = false;
+  for await (const event of stream) {
+    if (event.partial) {
+      const { content, usage } = event.partial;
+      assert.equal(usage.cost.total, 0);
+      if (content[0]) assert.equal(content[0].providerItem.summary[0].text, 'summary');
+      if (content[1]?.arguments.nested) {
+        assert.equal(content[1].arguments.nested[0].path, 'x');
+        assert.equal(Object.getPrototypeOf(content[1].arguments), Object.prototype);
+        assert.equal(Object.hasOwn(content[1].arguments, '__proto__'), true);
+        content[1].arguments.nested[0].path = 'mutated';
+      }
+      if (event.type === 'toolcall_end') {
+        assert.ok(event.toolCall === content[event.contentIndex]);
+        mutated = true;
+      }
+      usage.cost.total = 100;
+      if (content[0]) content[0].providerItem.summary[0].text = 'mutated';
+      if (content[2]) content[2].text = 'mutated';
+      content.push({ type: 'text', text: 'mutated' });
+    } else if (event.type === 'done') {
+      assert.deepEqual(event.message.content, expected);
+      event.message.content.length = 0;
+    }
+  }
+  assert.ok(mutated);
+  assert.deepEqual((await stream.result()).content, expected);
+});
+
+test('same-tick result and iteration share a single consumer in either order', async () => {
+  for (const resultFirst of [true, false]) {
+    const script = createScriptedProvider([{ text: 'hello', chunkSize: 1 }]);
+    const stream = script.stream(model('scripted', 'unused'), context);
+    const pending = resultFirst ? stream.result() : undefined;
+    const collecting = Array.fromAsync(stream);
+    const message = await (pending ?? stream.result());
+    const events = await collecting;
+    assert.equal(events.at(0)?.type, 'start');
+    assert.deepEqual(events.at(-1)?.message, message);
+    assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.delta).join(''), 'hello');
+    assert.equal(script.calls.length, 1);
+  }
+});

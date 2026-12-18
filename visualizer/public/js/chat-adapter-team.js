@@ -1,10 +1,12 @@
 // The agent team as a conversation: Contract v1 events (docs/EVENTS.md, conversation mode included) and the run list
 // of a chat -> the engine-neutral entries of the Chat view (chat-entries.js). Pure: no DOM, no fetch.
-import { displayName, roleTitle, roleOf, theName, gateLabel, writtenFile, countWritten, orchestrationLine, planLine } from './state.js';
+import { automaticDecision, displayName, roleTitle, roleOf, theName, gateLabel, writtenFile, countWritten, WRITTEN_LIMIT, orchestrationLine, planLine } from './state.js';
 import { formatTokens, formatCost, formatDuration } from './format.js';
 import { DECISION_LABEL } from './control.js';
 import { CHAT_MAX } from './chat.js';
 import { cleanText, cleanLine, REPLY_KINDS, REQUEST_TEXT_MAX } from './chat-entries.js';
+import { projectChanges } from './project-changes.js';
+import { toolHistory, resultLabel, resultTone, tracked } from './tool-results.js';
 import { parsePlanText } from './plan.js';
 
 // What the adapter reads. A page that buffers a live stream keeps these and drops the rest (agent_status is half
@@ -14,6 +16,8 @@ export const CHAT_EVENT_TYPES = new Set([
   'milestone_started', 'milestone_finished', 'cycle_result', 'gate_result', 'chat_message', 'chat_delivery',
   'hitl_request', 'hitl_response', 'run_reply', 'run_finished',
 ]);
+
+export const teamChatEvent = e => CHAT_EVENT_TYPES.has(e.type) || (e.type === 'agent_status' && Boolean(e.toolResult));
 
 const YOU = Object.freeze({ id: 'human', name: 'You', title: '' });
 const SYSTEM = Object.freeze({ id: 'system', name: 'Scranton', title: '' });
@@ -51,16 +55,16 @@ const routeTone = (delivery) => (delivery === 'rejected' ? 'fail' : delivery ===
 // delivered and rejected are final, and a late queued echo does not undo an unknown outcome (as the reducer)
 const keeps = (was, next) => was === 'delivered' || was === 'rejected' || (was === 'unknown' && next === 'queued');
 
-// The line under a reply: the outcome, then the totals the run line shows. files: how many the agents wrote or
-// edited, as the run rail counts them; whether they reached the folder only the restore point says.
-function outcome(status, t, files) {
+// Use the final snapshot when available. Older journals know only the agents' writes.
+function outcome(status, t, files, integrated) {
   const end = Date.parse(t.finishedAt ?? '') - Date.parse(t.startedAt ?? '');
   return [
-    OUTCOME[status] ?? cleanLine(status, 24),
+    t.simulated ? 'Demo' : '', OUTCOME[status] ?? cleanLine(status, 24),
     t.total ? `${t.passed}/${t.total} milestones` : '',
-    files ? `${files} file${files === 1 ? '' : 's'} written` : '',
-    t.turns ? `${formatTokens(t.input + t.output)} tokens` : '',
-    t.turns ? formatCost(t.cost) : '',
+    integrated ? (files || integrated.total ? `${integrated.total} file${integrated.total === 1 ? '' : 's'} integrated` : '')
+      : files ? `${t.limited ? 'At least ' : ''}${files} file${files === 1 ? '' : 's'} written` : '',
+    !t.simulated && t.turns ? `${formatTokens(t.input + t.output)} tokens` : '',
+    !t.simulated && t.turns ? formatCost(t.cost) : '',
     Number.isFinite(end) && end >= 0 ? formatDuration(end) : '',
   ].filter(Boolean).join(' · ');
 }
@@ -75,20 +79,39 @@ function plainSummary(raw, request) {
   return lines.join('\n').trim() || text;
 }
 
+function message(event, cache) {
+  const prior = cache?.get(event);
+  if (prior && prior.raw === event.text) return prior;
+  const body = cleanText(event.text);
+  const next = { raw: event.text, body, plan: parsePlanText(body.text) };
+  cache?.set(event, next);
+  return next;
+}
+
 // One run from its events, in the order they happened.
-function detail(runId, events, { state, listed, outbox }) {
+function detail(runId, events, { state, listed, outbox, messages }) {
   const names = namesFor(runId, events, state);
+  const speakers = new Map();
+  function who(id) {
+    if (!speakers.has(id)) speakers.set(id, sender(id, names));
+    return speakers.get(id);
+  }
   // a run without agent messages (an older run, a CLI run, a recording) speaks through its mailbox summaries
   const conversation = events.some((e) => e.type === 'agent_message');
   const out = [];
   const lanes = new Map();
   const tools = new Map();
+  const over = state?.runId === runId ? state.status === 'exited' || Boolean(state.result) : Boolean(listed?.endedAt);
+  const results = toolHistory(events, over);
   const chats = new Map();
   const milestones = new Set();
   // the last message of every instance, and the lines of milestones that were aborted
   const spoken = new Map();
   const aborted = [];
-  const t = { input: 0, output: 0, cost: 0, turns: 0, passed: 0, total: 0, files: new Set(), startedAt: null, finishedAt: null };
+  const counted = state?.runId === runId && Array.isArray(state.written);
+  const files = counted ? null : new Set();
+  const t = { input: 0, output: 0, cost: 0, turns: 0, passed: 0, total: 0, limited: counted && state.writtenLimited, startedAt: null, finishedAt: null };
+  t.simulated = Boolean(listed?.simulated || (state?.runId === runId && state.execution?.simulated));
   let asked = null;
   let reply = null;
   let request = null;
@@ -98,6 +121,7 @@ function detail(runId, events, { state, listed, outbox }) {
       case 'run_started':
         if (request) break;
         t.startedAt = ts(e);
+        t.simulated ||= e.execution?.simulated === true;
         request = { id: `req-${runId}`, runId, kind: 'request', ts: ts(e), who: YOU, ...cleanText(e.request, REQUEST_TEXT_MAX) };
         out.push(request);
         break;
@@ -115,16 +139,15 @@ function detail(runId, events, { state, listed, outbox }) {
 
       case 'agent_message': {
         tools.delete(e.instanceId || e.agent);
-        const body = cleanText(e.text);
+        const { body, plan } = message(e, messages);
         // a turn that ends on the words it already said repeats them as its final message: said once, marked final
         const last = spoken.get(e.instanceId || e.agent);
         if (e.final === true && last && !last.final && last.text === body.text && last.context === where(e.milestoneId, e.cycle)) {
           last.final = true;
           break;
         }
-        const plan = parsePlanText(body.text);
         const said = {
-          id: `msg-${runId}-${e.seq}`, runId, kind: 'agent', ts: ts(e), who: sender(e.agent, names), context: where(e.milestoneId, e.cycle),
+          id: `msg-${runId}-${e.seq}`, runId, kind: 'agent', ts: ts(e), who: who(e.agent), context: where(e.milestoneId, e.cycle),
           text: body.text, final: e.final === true, truncated: body.truncated || e.truncated === true,
           // the planner's message is its plan as JSON: the view shows it as a plan
           ...(plan ? { plan } : {}),
@@ -137,18 +160,29 @@ function detail(runId, events, { state, listed, outbox }) {
       // the tools an instance uses between two of its messages are one line: how many, and the last one
       case 'agent_tool': {
         const key = e.instanceId || e.agent;
-        const file = writtenFile(e);
-        if (file) t.files.add(file);
-        const call = cleanLine(orchestrationLine(e.tool, e.detail) ?? `${e.tool ?? ''} ${e.detail ?? ''}`, 160);
-        const open = tools.get(key);
+        if (!results.has(e)) break;
+        const result = results.get(e);
+        if (files && !t.limited) {
+          const file = writtenFile(e, result);
+          if (file && files.size < WRITTEN_LIMIT) files.add(file);
+          else if (file && !files.has(file)) t.limited = true;
+        }
+        const label = cleanLine(orchestrationLine(e.tool, e.detail) ?? `${e.tool ?? ''} ${e.detail ?? ''}`, 160);
+        const call = tracked(e) ? `${label} · ${resultLabel(result)}` : label;
+        // A later success must not hide an error, partial output or a check run after an unsuccessful edit.
+        const notable = result && (resultTone(result) !== 'good' || result.truncated);
+        const open = !notable && tools.get(key);
         if (open) {
           open.count += 1;
           open.entry.ts = ts(e);
           open.entry.text = `${open.count} tools, last: ${call}`;
           break;
         }
-        const entry = { id: `tool-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), who: sender(e.agent, names), context: where(lanes.get(e.instanceId)), text: call, tone: null };
-        tools.set(key, { entry, count: 1 });
+        const entry = { id: `tool-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), who: who(e.agent), context: where(lanes.get(e.instanceId)), text: call, tone: null };
+        if (notable) {
+          tools.delete(key);
+          entry.tone = resultTone(result) === 'bad' ? 'fail' : 'warn';
+        } else tools.set(key, { entry, count: 1 });
         out.push(entry);
         break;
       }
@@ -164,8 +198,8 @@ function detail(runId, events, { state, listed, outbox }) {
       case 'hive_write':
         if (conversation || e.from === 'human' || e.kind === 'hitl' || !cleanLine(e.summary)) break;
         out.push({
-          id: `note-${runId}-${e.seq}`, runId, kind: 'agent', ts: ts(e), who: sender(e.from, names),
-          context: [cleanLine(e.milestoneId, 40), `${HIVE_KIND[e.kind] ?? cleanLine(e.kind, 24)} to ${sender(e.to, names).inText ?? sender(e.to, names).name}`].filter(Boolean).join(' · '),
+          id: `note-${runId}-${e.seq}`, runId, kind: 'agent', ts: ts(e), who: who(e.from),
+          context: [cleanLine(e.milestoneId, 40), `${HIVE_KIND[e.kind] ?? cleanLine(e.kind, 24)} to ${who(e.to).inText ?? who(e.to).name}`].filter(Boolean).join(' · '),
           ...cleanText(e.summary), final: true,
         });
         break;
@@ -197,7 +231,7 @@ function detail(runId, events, { state, listed, outbox }) {
 
       case 'gate_result':
         out.push({
-          id: `gate-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), who: sender(e.agent, names), context: where(e.milestoneId, e.cycle),
+          id: `gate-${runId}-${e.seq}`, runId, kind: 'activity', ts: ts(e), who: who(e.agent), context: where(e.milestoneId, e.cycle),
           // the run panel's words for the verdict; the keyword goes with it, out of the line
           text: cleanLine(gateLabel(roleOf(e.agent, names) ?? e.agent, e.result), 120), tone: GATE_TONE[e.result] ?? 'warn',
           ...(e.keyword ? { keyword: cleanLine(e.keyword, 40) } : {}),
@@ -210,9 +244,10 @@ function detail(runId, events, { state, listed, outbox }) {
         const delivery = known && keeps(known.delivery, e.delivery) ? known.delivery : e.delivery;
         const reason = delivery === e.delivery ? e.reason : known?.reason;
         const human = e.from === 'human';
+        if (human && !known) tools.clear();
         const entry = known?.entry ?? {};
         Object.assign(entry, {
-          id: `chat-${runId}-${id}`, runId, kind: human ? 'human' : 'agent', ts: ts(e), who: sender(e.from, names),
+          id: `chat-${runId}-${id}`, runId, kind: human ? 'human' : 'agent', ts: ts(e), who: who(e.from),
           context: route(e.to, delivery, reason, names), ...cleanText(e.text, CHAT_MAX), tone: routeTone(delivery),
           ...(human ? {} : { final: false }),
         });
@@ -232,15 +267,25 @@ function detail(runId, events, { state, listed, outbox }) {
       }
 
       case 'hitl_request':
+        tools.clear();
         if (asked) asked.tone = null;
-        asked = { id: `ask-${runId}-${e.seq}`, runId, kind: 'question', ts: ts(e), who: sender('michael', names), context: where(e.milestoneId), ...cleanText(e.reason), tone: 'warn' };
+        asked = { id: `ask-${runId}-${e.seq}`, runId, kind: 'question', ts: ts(e), who: who('michael'), context: where(e.milestoneId), ...cleanText(e.reason), tone: 'warn' };
         out.push(asked);
         break;
 
       case 'hitl_response': {
+        tools.clear();
         if (asked) asked.tone = null;
         asked = null;
-        const chose = `You chose ${DECISION_LABEL[e.decision] ?? cleanLine(e.decision, 40)}`;
+        const decision = DECISION_LABEL[e.decision] ?? cleanLine(e.decision, 40);
+        if (automaticDecision(e)) {
+          out.push({
+            id: 'ans-' + runId + '-' + e.seq, runId, kind: 'activity', ts: ts(e), who: SYSTEM, context: where(e.milestoneId),
+            text: 'Automatic decision · ' + decision + (e.by === 'unattended' ? ' (no terminal attached)' : ' (run policy)'), tone: 'warn',
+          });
+          break;
+        }
+        const chose = 'You chose ' + decision;
         const feedback = cleanText(e.feedback);
         out.push({
           id: `ans-${runId}-${e.seq}`, runId, kind: 'human', ts: ts(e), who: YOU, context: where(e.milestoneId),
@@ -253,7 +298,7 @@ function detail(runId, events, { state, listed, outbox }) {
         if (reply) break;
         const body = cleanText(e.from === 'system' ? plainSummary(e.text, request?.text) : e.text);
         reply = {
-          id: `rep-${runId}`, runId, kind: 'reply', ts: ts(e), who: sender(e.from, names), context: '',
+          id: `rep-${runId}`, runId, kind: 'reply', ts: ts(e), who: who(e.from), context: '',
           text: body.text, truncated: body.truncated || e.truncated === true, tone: null,
           replyKind: REPLY_KINDS.includes(e.kind) ? e.kind : 'summary',
         };
@@ -275,9 +320,15 @@ function detail(runId, events, { state, listed, outbox }) {
         }
         reply.tone = e.status === 'success' ? 'ok' : 'fail';
         // the run on screen: the reducer saw all of its events, a page's buffer may have dropped early ones
-        reply.context = outcome(e.status, t, state?.runId === runId && Array.isArray(state.written) ? countWritten(state) : t.files.size);
+        reply.context = outcome(e.status, t, counted ? countWritten(state) : files.size, projectChanges(e.integrated));
         // an aborted run names its aborted milestones in its reply: their own lines would say it again
-        if (e.status === 'aborted') for (const x of aborted) out.splice(out.indexOf(x), 1);
+        if (e.status === 'aborted' && aborted.length) {
+          const removed = new Set(aborted);
+          let keep = 0;
+          for (const x of out) if (!removed.has(x)) out[keep++] = x;
+          out.length = keep;
+          aborted.length = 0;
+        }
         break;
 
       default:
@@ -285,6 +336,8 @@ function detail(runId, events, { state, listed, outbox }) {
     }
   }
 
+  // A process can exit before it has a chance to write run_finished.
+  if (over && asked) asked.tone = null;
   // events that start after the request (a trimmed buffer): the run list still knows what was asked
   if (!request && listed?.goal) out.unshift({ id: `req-${runId}`, runId, kind: 'request', ts: listed.startedAt ?? '', who: YOU, ...cleanText(listed.goal, REQUEST_TEXT_MAX) });
   // sent from this page, not echoed by the stream yet
@@ -307,29 +360,58 @@ function digest(run, from = 'michael') {
   if (!body.text.trim()) return out;
   out.push({
     id: `rep-${run.runId}`, runId: run.runId, kind: 'reply', ts: run.endedAt ?? run.startedAt ?? '',
-    who: kind === 'summary' ? SYSTEM : sender(from, null), context: OUTCOME[run.status] ?? '',
+    who: kind === 'summary' ? SYSTEM : sender(from, null), context: [run.simulated && 'Demo', OUTCOME[run.status]].filter(Boolean).join(' · '),
     text: body.text, truncated: body.truncated || run.reply?.truncated === true,
     tone: OUTCOME[run.status] ? (run.status === 'success' ? 'ok' : 'fail') : null, replyKind: kind,
   });
   return out;
 }
 
-// events: Contract v1 events of any number of runs (the run on screen, earlier runs whose events were loaded).
+// The journal may overlap an archived detail load. A (run, seq) identifies one
+// event. Tool receipts can be adjacent to their start rather than in seq order.
+function distinct(events) {
+  const seen = new Set();
+  return events.filter(e => {
+    if (!Number.isSafeInteger(e.seq)) return true;
+    if (seen.has(e.seq)) return false;
+    seen.add(e.seq);
+    return true;
+  });
+}
+
+// events: live Contract v1 events or any number of runs.
+// archives: thread's earlier runs, one immutable list per run.
 // state: the reducer state of the run on screen. runs: the chat's run list (scope.js parseRuns), oldest first.
-// outbox: messages this page sent that the stream has not echoed yet ([{ id, runId, to, text, delivery, ts, stale }]).
+// outbox: messages this page sent that the stream has not echoed yet.
 // replyFrom: who writes the replies of a listed run without events ('pam' in a task chat).
-// -> Entry[] of the whole conversation, oldest first. A listed run without events is its request and its reply.
-export function teamChatAdapter({ events = [], state = null, runs = [], outbox = [], replyFrom = 'michael' } = {}) {
-  const byRun = new Map();
+export function teamChatAdapter({ events = [], archives, state = null, runs = [], outbox = [], replyFrom = 'michael' } = {}, cache = null) {
+  const byRun = new Map(archives);
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || typeof e !== 'object' || typeof e.type !== 'string' || typeof e.runId !== 'string' || !e.runId) continue;
-    if (!byRun.has(e.runId)) byRun.set(e.runId, []);
-    byRun.get(e.runId).push(e);
+    const batch = byRun.get(e.runId);
+    if (!batch) byRun.set(e.runId, [e]);
+    else if (archives?.get(e.runId) === batch) byRun.set(e.runId, [...batch, e]);
+    else batch.push(e);
   }
   const listed = new Map((Array.isArray(runs) ? runs : []).filter((r) => r && typeof r.runId === 'string').map((r) => [r.runId, r]));
   const order = [...listed.keys(), ...[...byRun.keys()].filter((id) => !listed.has(id))];
   const pending = Array.isArray(outbox) ? outbox : [];
-  return order.flatMap((runId) => (byRun.has(runId)
-    ? detail(runId, byRun.get(runId), { state, listed: listed.get(runId) ?? null, outbox: pending })
-    : digest(listed.get(runId), replyFrom)));
+  return order.flatMap(runId => {
+    const record = listed.get(runId) ?? null;
+    const batch = byRun.get(runId);
+    if (!batch) return digest(record, replyFrom);
+    const stable = cache && batch === archives?.get(runId) && runId !== state?.runId && !pending.some(row => row.runId === runId);
+    const last = stable && cache.archive.get(batch);
+    if (last && last.record === record) return last.entries;
+    const entries = detail(runId, distinct(batch), { state, listed: record, outbox: pending, messages: cache?.messages });
+    if (stable) cache.archive.set(batch, { record, entries });
+    return entries;
+  });
+}
+
+// A page's immutable event objects live as long as their journal. Keep parsed message
+// text with the event. Recompute the active run so late results can regroup tools.
+export function createTeamTranscript() {
+  const cache = { messages: new WeakMap(), archive: new WeakMap() };
+  return input => teamChatAdapter(input, cache);
 }

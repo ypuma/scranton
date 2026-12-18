@@ -5,7 +5,7 @@
 // server reports, also after a refusal. Skill titles, bodies, reasons, journal values and gap details are written by
 // a model: the view shows them as text only. The words follow `scranton skills` (src/core/skills-cli.js).
 import { CLIENT_HEADERS, clip } from './control.js';
-import { postJson } from './control-panel.js';
+import { sendJson } from './control-panel.js';
 import { formatWhen, stripBidi } from './format.js';
 
 export const MODES = Object.freeze([
@@ -92,6 +92,8 @@ export function stateOf(doc) {
 function parse(data) {
   if (!data || typeof data !== 'object' || typeof data.status !== 'object' || !data.status) return null;
   const s = data.status;
+  if (!Number.isSafeInteger(s.revision) || s.revision < 0 ||
+    !['auto', 'propose', 'observe', 'off'].includes(s.mode) || !Array.isArray(s.skills)) return null;
   return {
     enabled: data.enabled === true, recording: data.recording === true, learning: data.learning === true,
     lastLearn: data.lastLearn && typeof data.lastLearn === 'object' ? data.lastLearn : null,
@@ -129,7 +131,7 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
   let note = '';
   let busy = null;
   let gone = false;
-  let mode = 'auto';
+  let mode = 'auto', dirty = false;
   let history = { open: false, loading: false, error: '', rows: null, to: null };
   // gen: bumped when the drawer closes or moves; seq: the newest status read, so an older reply never lands on a newer
   let gen = 0;
@@ -140,13 +142,21 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
   let chatStatus = new Map();
   let snap = null;
 
-  const locked = () => Boolean(busy) || gone || !doc;
+  const locked = () => Boolean(busy || loadError) || gone || !doc;
+  const closed = 'The project is no longer open.';
+  const refresh = 'Wait for a successful refresh before changing Skills.';
+  const changedPrompt = 'Skills changed since this question opened. Close it and review the current details.';
+  function reviewed(body) {
+    const row = body?.id && doc?.status.skills.find(s => s.id === body.id);
+    return JSON.stringify([doc?.status.revision, doc?.status.mode, doc?.recording,
+      row && [row.id, row.status, row.locked, row.title, row.body]]);
+  }
 
   function compute() {
     if (!isOpen || !project) return Object.freeze({ open: false, project: '', loading: false, error: '', status: '', busy: false, content: null });
     return Object.freeze({
-      open: true, project: project.name, loading, busy: Boolean(busy),
-      error: actError || loadError, retry: Boolean(loadError) && !loading && !gone,
+      open: true, project: project.name, loading, busy: Boolean(busy), activeAction: busy,
+      error: [actError, loadError].filter(Boolean).join(' '), stale: Boolean(loadError && doc && !gone), retry: Boolean(loadError) && !loading && !gone,
       status: busy ? BUSY[busy] : note || (loading && !doc ? 'Loading...' : ''),
       content: doc && !gone ? content() : null,
     });
@@ -165,7 +175,7 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
     return {
       state: { kind: st.kind, text: st.text, meta: meta.join(' · '), counts: st.kind === 'recording' ? '' : counts, learning: doc.learning, last, lastFailed: Boolean(doc.lastLearn && !doc.lastLearn.ok) },
       switch: {
-        mode, modes: MODES, meaning: MODES.find((m) => m.value === mode)?.meaning ?? '', cost: COST_NOTE, disabled: dis,
+        mode, dirty, current: st.kind === 'recording' ? 'recording' : s.mode, modes: MODES, meaning: MODES.find((m) => m.value === mode)?.meaning ?? '', cost: mode === 'observe' ? 'Observe makes no model calls for learning.' : COST_NOTE, disabled: dis,
         onLabel: st.kind === 'on' ? 'Change mode' : 'Turn learning on',
         onDisabled: dis || (st.kind === 'on' && s.mode === mode),
         offLabel: st.kind === 'recording' ? 'Stop recording' : 'Turn off', offShown: st.kind !== 'off',
@@ -179,7 +189,7 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
         rows: [...rows].reverse().map((r) => ({ revision: num(r.revision), text: journalText(r) })),
         empty: history.rows && !rows.length ? 'Journal is empty.' : '',
         choices: choices.map((r) => ({ value: String(r), label: `revision ${r}` })), to: to === null ? '' : String(to),
-        rollbackDisabled: dis || to === null,
+        rollbackDisabled: dis || history.loading || Boolean(history.error) || to === null,
       },
     };
   }
@@ -216,8 +226,8 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
     }
   }
 
-  function load() {
-    if (!isOpen || !project || gone) return Promise.resolve();
+  function load(afterChange = false) {
+    if (!isOpen || !project || gone || (busy && !afterChange)) return Promise.resolve();
     const at = gen, mine = ++seq, id = project.id;
     loading = true;
     changed();
@@ -226,63 +236,78 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
       loading = false;
       const d = r.ok ? parse(r.data) : null;
       if (d) {
-        const first = !doc;
+        if (doc && doc.status.revision !== d.status.revision) {
+          if (!afterChange) note = '';
+          jseq++;
+          history = { ...history, rows: null, error: '', loading: false };
+        }
         doc = d;
         loadError = '';
-        if (first && d.status.mode && MODES.some((m) => m.value === d.status.mode)) mode = d.status.mode;
+        if (!dirty && MODES.some(m => m.value === d.status.mode)) mode = d.status.mode;
+        if (!d.recording && mode === d.status.mode) dirty = false;
       } else {
         loadError = r.ok ? UNREADABLE : `Skills could not be read: ${skillsError(r.status, r.data)}`;
       }
       changed();
       schedulePoll();
-      if (history.open && doc?.enabled) loadJournal();
+      if (d && history.open && doc.enabled) loadJournal();
     });
   }
 
   function loadJournal() {
-    if (!isOpen || !project || !doc?.enabled) return Promise.resolve();
+    if (!isOpen || !project || gone || !doc?.enabled) return Promise.resolve();
     const at = gen, mine = ++jseq;
     history = { ...history, loading: true, error: '' };
     changed();
     return getDoc(skillsUrl(project.id, true)).then((r) => {
       if (at !== gen || mine !== jseq) return;
-      const rows = r.ok && Array.isArray(r.data?.journal) ? r.data.journal.filter((x) => x && typeof x === 'object') : null;
+      const list = r.data?.journal;
+      const rows = r.ok && Array.isArray(list) && list.every(x => Number.isSafeInteger(x?.revision) && x.revision >= 0) ? list : null;
       history = { ...history, loading: false, rows: rows ?? history.rows, error: rows ? '' : r.ok ? UNREADABLE : `The history could not be read: ${skillsError(r.status, r.data)}` };
       changed();
     });
   }
 
-  // -> {} | { error }
+  // Keep the old view read-only from dispatch through the authoritative reread.
   async function act(action, body = {}) {
-    if (!project || locked()) return {};
+    if (!project || gone) return { error: closed };
+    if (locked()) return { error: refresh };
     const at = gen, id = project.id;
     busy = action;
+    seq++;
+    loading = false;
     actError = '';
     note = '';
     stopPoll();
     changed();
-    const res = await postJson(skillsUrl(id), { action, ...body });
-    if (at !== gen) return {};
-    busy = null;
-    let error = '';
-    if (!res.ok) error = `${LABEL[action]} failed: ${skillsError(res.status, res.data)}`;
-    else note = DONE[action];
+    const res = await sendJson('POST', skillsUrl(id), { action, ...body }, 'skills-' + doc.status.revision);
+    if (at !== gen) return { error: closed };
+    const error = res.ok ? '' : res.status === 412 ? 'The skill library changed. Review the current revision before trying again.'
+      : LABEL[action] + ' failed: ' + skillsError(res.status, res.data);
     actError = error;
-    // the server's state is what is shown, after a refusal too
-    await load();
+    if (res.ok) {
+      note = res.data?.warning ? line(res.data.warning) : DONE[action];
+      if (action === 'on') dirty = false;
+    }
+    await load(true);
+    if (at !== gen) return { error: closed };
+    busy = null;
+    changed();
     if (!error) announce(note);
     return error ? { error } : {};
   }
 
   function ask(opts, action, body) {
     if (!project || locked()) return;
-    const at = gen;
+    const at = gen, before = reviewed(body);
     confirm({
       ...opts,
       action: async () => {
-        if (at !== gen) return {};
-        const r = await act(action, body);
-        return r.error ? { error: r.error } : {};
+        if (at !== gen) return { error: closed };
+        if (locked()) return { error: refresh };
+        if (reviewed(body) !== before || (action === 'rollback' && (snap.content.history.rollbackDisabled ||
+          Number(snap.content.history.to) !== body.to))) return { error: changedPrompt };
+        return act(action, body);
       },
     });
   }
@@ -298,6 +323,7 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
     busy = null;
     gone = false;
     mode = 'auto';
+    dirty = false;
     history = { open: false, loading: false, error: '', rows: null, to: null };
   }
 
@@ -327,6 +353,8 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
       stopPoll();
       busy = null;
       gone = true;
+      loading = false;
+      actError = note = '';
       loadError = 'That project is not in the project list any more.';
       announce(`Project ${project.name} was removed`);
       return changed();
@@ -358,8 +386,9 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
     open, projects, close, load,
     project: () => project?.id ?? null,
     setMode(value) {
-      if (!MODES.some((m) => m.value === value)) return;
+      if (locked() || !MODES.some((m) => m.value === value)) return;
       mode = value;
+      dirty = value !== doc.status.mode || doc.recording;
       changed();
     },
     turnOn: () => act('on', { mode }),
@@ -381,7 +410,7 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
     toggleHistory(isShown) {
       history = { ...history, open: Boolean(isShown) };
       changed();
-      if (history.open && !history.rows) loadJournal();
+      if (history.open && (!history.rows || history.error)) loadJournal();
     },
     setRollbackTo(value) {
       history = { ...history, to: Number(value) };
@@ -396,8 +425,8 @@ export function createSkillsStore({ confirm, getProjects = () => null, announce 
         ok: 'Roll back',
       }, 'rollback', { to });
     },
+    retryHistory: loadJournal,
     retry() {
-      loadError = '';
       actError = '';
       load();
     },

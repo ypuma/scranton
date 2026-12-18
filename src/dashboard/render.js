@@ -878,7 +878,7 @@ function eventSegments(e, st, ctx) {
         ...(options.length ? [[`  [${options.join('/')}]`, MUTED]] : [])];
     }
     case 'hitl_response':
-      return [['human', 'bold'], ['  decided ', null], [sanitize(e.decision), 'bold'],
+      return [[e.by === 'policy' || e.by === 'unattended' ? 'automatic' : 'human', 'bold'], ['  decided ', null], [sanitize(e.decision), 'bold'],
         ...(e.feedback ? [[`  "${sanitize(e.feedback)}"`, MUTED]] : [])];
     case 'agent_message':
       return null;

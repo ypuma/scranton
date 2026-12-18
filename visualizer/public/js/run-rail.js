@@ -2,7 +2,7 @@
 // and how the board stands. A window too narrow for it gets a toggle in the chat header, which opens the same
 // content as a drawer, and one live line above the composer. The rail, its drawer and the live line are islands
 // (visualizer/src/rail/) drawn from the snapshot this keeps; it is renewed about once a second while a run is going.
-import { store } from './control-panel.js';
+import { layoutStore as store } from './layout-store.js';
 import { RAIL_KEY, RAIL_WIDE, railMode, parseRailChoice, liveLine, boardSummary, agentsSummary } from './activity-model.js';
 import { usageFigures } from './usage-chart.js';
 import { plural } from './format.js';
@@ -30,11 +30,12 @@ export function railAgents(agents, all = false) {
 // plans milestones (a task chat does not).
 export function createRunRail({
   viewMode, openBoard, liveOff = () => false, media = matchMedia(RAIL_WIDE), folder = () => null, openChanges = null, earlier = () => false, undo = null,
-  head = createChatHeadStore(), hasBoard = () => true,
+  head = createChatHeadStore(), hasBoard = () => true, initiallyCollapsed = false,
 }) {
   const listeners = new Set();
   // the choice lasts across chats and reloads, like the view switch
-  let collapsed = parseRailChoice(store.get(RAIL_KEY));
+  const saved = store.get(RAIL_KEY);
+  let collapsed = saved == null ? initiallyCollapsed : parseRailChoice(saved);
   let overlay = false;
   let view = null;
   // bumped by reset(): the island forgets who was open and what was shown in full
@@ -52,15 +53,19 @@ export function createRunRail({
     if (!o) return null;
     const point = undo?.point?.(view.runId) ?? null;
     const kept = Number.isInteger(point?.files) && !point.unreadable;
-    const n = kept ? point.files : view.written ?? 0;
+    const n = kept ? point.files : view.integrated?.total ?? view.written ?? 0;
     const where = n ? folder() : null;
     if (!where) return null;
     const mark = kept ? undoneMark(point) : '';
-    return { text: `${plural(n, 'file')} ${kept ? 'changed in' : 'written by the agents for'} `, folder: where, mark: mark ? MARK[mark] : '' };
+    const limited = !kept && !view.integrated && view.writtenLimited;
+    return { text: `${limited ? 'At least ' : ''}${plural(n, 'file')} ${kept ? 'changed in' : view.integrated ? 'integrated into' : 'written by the agents for'} `, folder: where, mark: mark ? MARK[mark] : '' };
   }
 
   function compute(m) {
     const figs = view?.runId ? usageFigures(view.usage) : null;
+    const costs = [];
+    if (figs && view.usage?.run?.cost != null) costs.push(figs.cost);
+    if (figs?.chat && view.usage.chat.cost != null && !earlier()) costs.push(`chat ${figs.chat.cost}`);
     return {
       mode: m, overlay, epoch, runId: view?.runId ?? null,
       // the rail's own content is drawn only while it is on screen
@@ -71,7 +76,7 @@ export function createRunRail({
       cost: view?.outcome ? usageFigures(view.usage).cost : '', files: filesLine(), canOpenChanges: Boolean(openChanges),
       board: view && hasBoard() ? { summary: boardSummary(view.board), notice: view.board.notice?.text ?? '', loud: Boolean(view.board.notice?.loud) } : null,
       // the cost stays on screen while the rail is not: the toggle carries it, and says which run it is the cost of
-      toggle: { label: view?.live || earlier() || !view?.runId ? 'Run' : 'Last run', fig: figs ? `${figs.cost}${figs.chat && !earlier() ? ` · chat ${figs.chat.cost}` : ''}` : '' },
+      toggle: { label: view?.live || earlier() || !view?.runId ? 'Run' : 'Last run', fig: costs.join(' · ') },
       liveLine: view ? liveLine(view, m) : '',
       focus,
     };

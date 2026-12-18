@@ -65,8 +65,9 @@ test('settings: availability, the language, the models with their sizes; changes
 
 test('settings: download with progress, polled every second, and cancel', island, async () => {
   const s = await settings();
+  const revision = '00112233-0000-1111-2222-123456789abc';
   const total = FAST.bytes;
-  s.server.state.doc = status({ models: [{ ...FAST, download: { received: Math.ceil(total / 4), total } }, PRECISE] });
+  s.server.state.doc = status({ models: [{ ...FAST, download: { revision, received: Math.ceil(total / 4), total } }, PRECISE] });
   await s.run(() => s.rows()[0].get.click());
   assert.deepEqual(s.server.voiceCalls('/api/voice/models/').map((c) => [c.url, c.method]), [['/api/voice/models/small-q5_1/download', 'POST']]);
   let fast = s.rows()[0];
@@ -74,13 +75,15 @@ test('settings: download with progress, polled every second, and cancel', island
   assert.equal($('prefs-voice-state').textContent, 'Downloading speech model: 25% (Fast (small))');
   assert.equal($('prefs-voice-state').tone, 'busy');
 
-  s.server.state.doc = status({ models: [{ ...FAST, download: { received: Math.ceil(total * 0.6), total } }, PRECISE] });
+  s.server.state.doc = status({ models: [{ ...FAST, download: { revision, received: Math.ceil(total * 0.6), total } }, PRECISE] });
   await s.run(() => s.clock.run(1000));
   assert.equal(s.rows()[0].progress.getAttribute('aria-valuenow'), '60');
 
   s.server.state.doc = status();
   await s.run(() => s.rows()[0].stop.click());
-  assert.deepEqual(s.server.voiceCalls('/api/voice/models/').at(-1).method, 'DELETE');
+  const stop = s.server.voiceCalls('/api/voice/models/').at(-1);
+  assert.equal(stop.method, 'DELETE');
+  assert.equal(stop.headers['If-Match'], '"' + revision + '"');
   assert.equal($('prefs-voice-action').textContent, 'Download cancelled.');
   fast = s.rows()[0];
   assert.deepEqual([Boolean(fast.get), fast.progress], [true, null]);
@@ -151,4 +154,27 @@ test('settings: an unsupported platform says why and offers nothing', island, as
   assert.equal($('prefs-voice-state').textContent, reasonText('unsupported_platform'));
   assert.equal($('prefs-voice-app').hidden, true);
   assert.equal($('prefs-voice-test').hidden, true);
+});
+
+test('microphone test: a late permission answer cannot take over a newer test', async () => {
+  const waits = [Promise.withResolvers(), Promise.withResolvers()];
+  const levels = [];
+  const stops = [];
+  const voice = createDictation({ fetcher: fakeServer(status()).fetcher, timers: fakeTimers(), root: null });
+  await settle();
+  const audio = { startLevelTest: ({ onLevel }) => waits[levels.push(onLevel) - 1].promise };
+  const store = createVoiceSettingsStore({ voice, timers: fakeTimers(), audio });
+  const a = store.toggleTest();
+  store.stop();
+  const b = store.toggleTest();
+  waits[0].resolve({ stop() { stops.push('a'); } });
+  await a;
+  waits[1].resolve({ stop() { stops.push('b'); } });
+  await b;
+  levels[0](1);
+  const late = store.snapshot().level;
+  levels[1](0.7);
+  const active = store.snapshot().level;
+  store.stop();
+  assert.deepEqual([late, active, stops], [0, 0.7, ['a', 'b']]);
 });

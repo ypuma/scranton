@@ -13,7 +13,7 @@ Binding own-runtime contract for orchestrator/config, CLI, server and UI.
 - `--sandbox scranton|docker|host` (default from config). `host` still requires `--trusted-host`.
 - `--sandbox-network allow|none` (`bridge` = alias of `allow`), `--sandbox-image IMG` (docker only).
 - `--approve TOOLS`: comma list, e.g. `bash,write,edit`. `--approval-timeout SECONDS`.
-- `scranton approve <workflowId> <callId> --yes|--no [scope flags]`
+- `scranton approve <workflowId> <callId> [--step tool:T:I] --yes|--no [scope flags]`
 - `scranton watch <workflowId> [scope flags]` prints the live stream until the workflow ends.
 - Scope flags: the same as for `undo` / `recover` (`--data ... --project ... --chat ...` or `--hive ...`).
 
@@ -30,8 +30,9 @@ Binding own-runtime contract for orchestrator/config, CLI, server and UI.
 
 ## Approvals API
 - Unscoped `GET /api/approvals`, `POST /api/approvals`; scoped `GET|POST /api/projects/:p/chats/:c/approvals`.
-- GET `{ approvals: [{ workflowId, runId, instanceId, agent, step, callId, tool, args, timeoutSeconds, deadline }] }`: the pending ones only, from `agent_state` = `waiting_approval`.
-- POST body `{ workflowId, callId, approved: boolean }` with the usual control headers (`x-scranton-client: 1`, JSON, origin check) -> 202 `{ ok: true }`; 404 when not pending; 409 when expired.
+- GET `{ approvals: [{ workflowId, runId, instanceId, agent, step, callId, tool, args, timeoutSeconds, deadline, repeated? }] }`: the pending ones only, from `agent_state` = `waiting_approval`.
+- POST body `{ workflowId, step, callId, approved: boolean, grant?: "read" | "write" }` with the usual control headers (`x-scranton-client: 1`, JSON, origin check) -> 202 `{ ok: true }`; 404 when not pending; 409 when expired.
+- Echo the exact displayed step. The first verdict at this step wins. A stale step returns 404. Legacy clients may omit the step only on a first request for that call ID. When the workflow has previously requested approval of the same ID, GET sets `repeated:true` and omitting the step returns 400.
 - Server, CLI and UI all go through `approveToolCall` from src/core/agent (idempotent per approval key).
 
 Terminal/run-owner and multi-invocation cursor details are pinned in `src/server/AGENT-ROUTES.md`: Last-Event-ID resumes after the given cursor and wins over inclusive fromOffset. Lost owner may yield interrupted without cancelling the workflow. Models use the same signed-in catalogue/default/Automatic rule in every sandbox mode; Docker is tool-only and receives no credentials.

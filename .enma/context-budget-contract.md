@@ -323,9 +323,33 @@ Routes as in v1 §8, with these changes:
 
 | Route | Change |
 |---|---|
-| `POST /api/projects/:p/context/settings` | body = the `configure` patch of §4 (closed keys, at least one); 400 otherwise |
-| `POST /api/projects/:p/context/notes` | `text` at most 16000 chars |
+| `POST /api/projects/:p/context/settings` | the `configure` patch of §4 plus optional `expected` |
+| `POST /api/projects/:p/context/notes` | `text` at most 16000 chars plus optional `expected` |
 | `GET /api/projects/:p/chats/:c/context` | optional query `provider` + `model` (§3); documents are v2 |
+
+Successful project context reads and writes include `X-Scranton-Notes-Revision`, the lowercase SHA-256 of
+the UTF-8 notes text in that response. It also signals support for an optional `expected` field on a project
+POST. On the notes route it carries the revision the edit started from. On settings it is a nonempty
+subset of `{ crossChat, budget, models }` giving the expected values, including every field to be written.
+A null model entry means the override must be absent. Unknown fields or malformed expectations return 400.
+Checking and updating use one project writer lock shared by CLI and HTTP. A stale expectation, unreadable
+target or competing writer returns 409. Reload and resolve changes before retrying. No edit is applied on
+these conflicts. Callers that omit `expected` retain the unconditional write interface.
+
+The zero-length file `context/.writer.sqlite` is a persistent lock for local CLI and server writers.
+It contains no settings or notes. Never replace or remove it while the project is in use. SQLite releases
+the lock on process exit. Out-of-band file edits do not participate. If existing sharing settings cannot be
+read safely, both engines omit the other chats layer for that turn. A new project with no settings still
+uses the initial sharing preference. Live readers discard a snapshot that changes identity
+mid-read and can try twice more from the beginning. All path, size and file identity checks still apply.
+
+Conditional writes leave malformed context files untouched. An unconditional replacement of a malformed
+regular file first saves its original bytes beside it as `<name>.<uuid>.invalid` with private file permissions.
+Unsafe or oversized files cannot be backed up this way and are refused.
+
+The drawer keeps drafts in memory for the project until an explicit save or discard, including while
+switching chats. A budget draft stays tied to the model that was on screen when edited. A changed
+recipient requires a new decision. Closing the page ends the draft session.
 
 Project document:
 

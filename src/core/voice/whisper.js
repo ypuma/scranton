@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { lstatSync, mkdtempSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
@@ -10,8 +10,18 @@ import { artifactIsActive, plainDirectory, sweepArtifacts } from './artifacts.js
 const activeRecordings = new Set();
 
 export function sweepRecordings(temporaryRoot) {
-  sweepArtifacts(temporaryRoot, name => name.startsWith('recording-') &&
-    !artifactIsActive(/^recording-(\d{1,10})-[a-z0-9]{6}$/i.exec(name)?.[1], name, activeRecordings), true);
+  sweepArtifacts(temporaryRoot, name => {
+    if (!name.startsWith('recording-')) return false;
+    const pid = /^recording-(\d{1,10})-[a-z0-9]{6}$/i.exec(name)?.[1];
+    if (artifactIsActive(pid, name, activeRecordings)) return false;
+    if (pid) return true;
+    // Older folders have no PID. Only sweep a real recording with the expected layout.
+    const folder = path.join(temporaryRoot, name);
+    if (!plainDirectory(folder)) return false;
+    const names = readdirSync(folder);
+    return names.includes('audio.wav') && names.every(entry => ['audio.wav', 'result.json'].includes(entry) ||
+      lstatSync(path.join(folder, entry), { throwIfNoEntry: false })?.isSymbolicLink());
+  }, true);
 }
 
 const root = path.resolve(import.meta.dirname, '../../..');

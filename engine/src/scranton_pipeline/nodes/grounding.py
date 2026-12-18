@@ -1,8 +1,6 @@
 """Grounding validators run inside the role's existing bounded repair path."""
-import fnmatch
 import json
 import re
-import shutil
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,25 +8,21 @@ from pathlib import Path
 from typing import Any, cast
 
 from scranton_pipeline.agents.prompts import Prompt
-from scranton_pipeline.errors import EngineError, FailureClass
+from scranton_pipeline.errors import EngineError, FailureClass, SuspendRequested
 from scranton_pipeline.grounding import (
-    append_trace,
     cited_ids,
     digest,
     recompute_summary,
-    register,
     registry_row,
 )
 from scranton_pipeline.models import ContextRequest
 from scranton_pipeline.nodes.common import Dependencies, scope_id
-from scranton_pipeline.observability import _rows
-from scranton_pipeline.state import PipelineState, current_step, get_plan
+from scranton_pipeline.nodes.probe import probe
+from scranton_pipeline.observability import _rows, iter_rows
+from scranton_pipeline.state import PipelineState, edit_scope, get_plan
 from scranton_pipeline.tools.context import fulfil, normalize_request, request_error
 from scranton_pipeline.tools.fs import read_text, write_bytes_atomic
-
-
-def matches(path: str, patterns: list[str]) -> bool:
-    return any(fnmatch.fnmatchcase(path, p) or p.startswith("**/") and fnmatch.fnmatchcase(path, p[3:]) for p in patterns)
+from scranton_pipeline.tools.workspace import matches
 
 
 def absence(claim: dict[str, Any], deps: Dependencies) -> dict[str, Any]:
@@ -95,6 +89,7 @@ class Evaluation:
     missing: list[str]
     absences: list[dict[str, Any]]
     retry_block: bool = False
+    trace_seq: int = 0
 
     def reject(self, deps: Dependencies) -> bool:
         return bool(self.violations) and deps.cfg.grounding.mode == "enforce"
@@ -128,9 +123,7 @@ def evaluate(state: PipelineState, deps: Dependencies, role: str, prompt: Prompt
     else:
         claims = [raw["blocked_claim"]] if raw.get("blocked_claim") else []
     if role == "implementer":
-        step = current_step(state)
-        selected = plan.steps if plan and state.get("mode") == "revision" else [plan.steps[i] for i in state.get("wave", {}).get("indices", [])] if plan and state.get("mode") == "integration" else [step] if step else []
-        declared = {f.path for s in selected for f in s.files}
+        declared = {f.path for s in edit_scope(state) for f in s.files}
         for edit in raw.get("edits", []):
             path = edit["path"]
             if path not in declared and (deps.cfg.policy.scope == "strict" or state.get("mode") == "integration"):
@@ -168,18 +161,20 @@ def evaluate(state: PipelineState, deps: Dependencies, role: str, prompt: Prompt
                 violation("unsupported_finding", finding.get("path", ""))
     lane = state.get("lane", {}).get("step_id")
     scope = f"plan:r{state.get('plan_revision', 0)}" if role == "planner" else f"review:{state.get('review_round', 0)}" if role == "reviewer" else scope_id(state)
-    previous = [r for r in _rows(deps.run_dir / "grounding.jsonl") if r.get("scope") == scope and r.get("lane") == lane]
-    retry_block = raw.get("kind") == "blocked" and any(a["status"] == "refuted" for a in absences) and not any(r.get("absence", {}).get("refuted") for r in previous)
+    retry_block = False
+    if raw.get("kind") == "blocked" and any(a["status"] == "refuted" for a in absences):
+        retry_block = not any(r.get("absence", {}).get("refuted") for r in _rows(deps.run_dir / "grounding.jsonl")
+                              if r.get("scope") == scope and r.get("lane") == lane)
     rejected = bool(violations) and deps.cfg.grounding.mode == "enforce"
-    register(deps.run_dir, [registry_row(i, kind="context" if i["evidence_id"].startswith("E-") else "check" if i["evidence_id"].startswith("K-") else "hunk", commit=state.get("workspace", {}).get("head_commit", "")) for i in prompt.items])
-    append_trace(deps.run_dir, {"ts": datetime.now(UTC).isoformat(), "type": "output", "role": role, "scope": scope,
+    deps.grounding_log.register([registry_row(i, kind="context" if i["evidence_id"].startswith("E-") else "check" if i["evidence_id"].startswith("K-") else "hunk", commit=state.get("workspace", {}).get("head_commit", "")) for i in prompt.items])
+    trace_seq = deps.grounding_log.append_trace({"ts": datetime.now(UTC).isoformat(), "type": "output", "role": role, "scope": scope,
         "node": {"planner": "plan", "implementer": "implement", "reviewer": "review"}[role], "lane": lane,
         "mode": deps.cfg.grounding.mode, "weights": deps.cfg.grounding.weights.model_dump(),
         "shown": shown, "cited": cited, "violations": violations,
         "absence": {k: sum(a["status"] == k for a in absences) for k in ("verified", "refuted", "unverifiable")},
         "targets": {"total": total, "seen": seen}, "unverifiable_target": prompt.unverifiable, "accepted": not rejected})
     deps.events.emit("grounding", role=role, scope=scope, accepted=not rejected, violations=[v["kind"] for v in violations], cited=len(cited), shown=len(shown), **({"lane": lane} if lane else {}))
-    return Evaluation(violations, missing, absences, retry_block)
+    return Evaluation(violations, missing, absences, retry_block, trace_seq)
 
 
 def repair_evidence(state: PipelineState, deps: Dependencies, evaluation: Evaluation, key: str) -> list[dict[str, Any]]:
@@ -196,126 +191,84 @@ def decide_criteria(state: PipelineState, deps: Dependencies) -> list[dict[str, 
     baseline = {r["id"]: r for r in state.get("baseline", [])}
     assessments = {c["id"]: c for c in (state.get("review") or {}).get("criteria", [])}
     review_rows = [r for r in _rows(deps.run_dir / "grounding.jsonl") if r.get("role") == "reviewer" and r.get("accepted")]
-    shown = review_rows[-1]["shown"] if review_rows else []
+    coverage = (state.get("review") or {}).get("coverage")
+    sources = {r["seq"]: r["shown"] for r in review_rows if "seq" in r}
     result = []
     for c in plan.acceptance_criteria:
         ids = c.checks or [r.id for r in deps.cfg.checks if r.required] if c.verified_by == "checks" else []
         by = "none"
+        changed_inputs = any(rows.get(i, {}).get("batch_modified_tracked")
+                             for rows in (current, baseline) for i in ids)
         if c.verified_by == "checks":
-            met = all(current.get(i, {}).get("status") == "passed" for i in ids)
-            demonstrated = met and any(baseline.get(i, {}).get("status") in {"failed", "timed_out", "error"} for i in ids)
-            status = "demonstrated" if demonstrated else "met_not_demonstrated" if met else "not_met"
-            by = "baseline" if demonstrated else "none"
+            if not ids:
+                status = "undecided"
+            elif not all(current.get(i, {}).get("status") == "passed" for i in ids):
+                status = "not_met"
+            elif changed_inputs:
+                status = "unclear"
+            elif any(baseline.get(i, {}).get("status") in {"failed", "timed_out", "error"} for i in ids):
+                status, by = "demonstrated", "baseline"
+            else:
+                status = "met_not_demonstrated"
         else:
             a = assessments.get(c.id, {})
+            # A citation must have been shown on the very page that supplied this assessment.
+            if coverage:
+                shown = sources.get(coverage["assessments"].get(c.id), [])
+            else:
+                shown = review_rows[-1]["shown"] if review_rows else []
             valid = any(i in shown and i.startswith(("H-", "K-")) for i in a.get("citations", []))
             status = "attested" if a.get("status") == "met" and valid else "unclear" if a.get("status") in {"met", "unclear"} else "not_met" if a else "undecided"
             by = "review" if a else "none"
-        result.append({"id": c.id, "verified_by": c.verified_by, "state": status, "by": by, "checks": ids})
+        decision: dict[str, Any] = {"id": c.id, "verified_by": c.verified_by, "state": status, "by": by, "checks": ids}
+        if changed_inputs:
+            decision["batch_modified_tracked"] = True
+        if by == "baseline" and (len(ids) > 1 or baseline[ids[0]]["status"] != "failed"):
+            decision["previous"] = [{"id": i, "status": baseline[i]["status"]} for i in ids
+                                    if baseline.get(i, {}).get("status") in {"failed", "error", "timed_out"}]
+        result.append(decision)
     return result
 
 
-def probe(state: PipelineState, deps: Dependencies, criteria: list[dict[str, Any]]) -> dict[str, Any]:
-    from scranton_pipeline.nodes.parallel import copy_workspace, remove_lane, workspace_bytes
-    from scranton_pipeline.tools.git import WorkspaceRepo
-    from scranton_pipeline.tools.sandbox import build_sandbox
-    pending = [c for c in criteria if c["state"] == "met_not_demonstrated"]
-    if not pending:
-        return {"status": "not_needed"}
-    if deps.cfg.grounding.counterfactual == "off":
-        return {"status": "off"}
-    checks = [c for c in deps.cfg.checks if c.kind == "test" and any(c.id in r["checks"] for r in pending)]
-    workspace = deps.workspace.with_name(deps.workspace.name + "-probe")
-    try:
-        changes = deps.repo().changed_files(state["workspace"]["base_commit"], state["workspace"]["head_commit"])
-        tests = [p for _, p in changes if matches(p, deps.cfg.grounding.test_globs)]
-        others = [p for _, p in changes if p not in tests]
-        if not tests or not others or not checks:
-            return {"status": "not_needed"}
-        if deps.stop.should_stop():
-            return {"status": "inconclusive", "checks": [c.id for c in checks]}
-        if workspace_bytes(deps.workspace) > deps.cfg.execution.max_lane_workspace_bytes:
-            return {"status": "inconclusive", "checks": [c.id for c in checks]}
-        remove_lane(workspace, owned=deps.cfg.sandbox.mode == "scranton")
-        box = build_sandbox(deps.cfg.sandbox, workspace=workspace, run_id=deps.run_dir.name, trust_host=deps.trust_host,
-            name_suffix="probe", state_dir=deps.run_dir / "sandbox-state", run_dir=deps.run_dir)
-        copy_workspace(deps.workspace, workspace, box)
-        repo = deps.repo()
-        base = state["workspace"]["base_commit"]
-        existing = {p for p in repo._run(["ls-tree", "-rz", "--name-only", base]).split("\0") if p}
-        git_dir = deps.run_dir / "probe-git"
-        remove_lane(git_dir)
-        shutil.copytree(repo.git_dir, git_dir)
-        private_repo = WorkspaceRepo(workspace, git_dir, timeout_s=deps.cfg.limits.git_timeout_s)
-        start = time.monotonic()
-        def execute(control: bool) -> set[str] | None:
-            failed: set[str] = set()
-            for c in checks:
-                remaining = deps.cfg.limits.max_active_seconds - state.get("active_seconds", 0) - (time.monotonic() - start)
-                if remaining <= 0 or deps.stop.should_stop():
-                    return None
-                r = box.run(c.argv, timeout_s=min(c.timeout_s, remaining), stop=deps.stop, writable_state=False,
-                    log_path=deps.run_dir / "artifacts" / "logs" / f"probe-{'control' if control else 'restored'}-{c.id}.log",
-                    tail_bytes=deps.cfg.limits.max_output_tail_bytes, max_log_bytes=deps.cfg.limits.max_log_bytes)
-                if r.timed_out or r.stopped or r.exit_code is None:
-                    return None
-                if r.exit_code != 0:
-                    failed.add(c.id)
-            return failed
-        if execute(True) != set():
-            return {"status": "inconclusive", "checks": [c.id for c in checks]}
-        private_repo.reset_hard(state["workspace"]["head_commit"])
-        restore = [p for p in others if p in existing]
-        if restore:
-            spec = deps.run_dir / "probe-pathspec"
-            write_bytes_atomic(spec, b"".join(p.encode() + b"\0" for p in restore))
-            private_repo._run(["--literal-pathspecs", "restore", "--source=" + base, "--staged", "--worktree", "--pathspec-from-file=" + str(spec), "--pathspec-file-nul"])
-            spec.unlink(missing_ok=True)
-        for path in others:
-            if path not in existing:
-                (workspace / path).unlink(missing_ok=True)
-        failed = execute(False)
-        if failed is None:
-            return {"status": "inconclusive", "checks": [c.id for c in checks]}
-        for criterion in pending:
-            if failed.intersection(criterion["checks"]):
-                criterion.update(state="demonstrated", by="probe")
-        return {"status": "demonstrated" if failed else "not_demonstrated", "checks": [c.id for c in checks]}
-    except EngineError as exc:
-        if deps.cfg.sandbox.mode == "scranton" and exc.code in {"sandbox_failed", "output_not_closed"}:
-            raise
-        return {"status": "inconclusive", "checks": [c.id for c in checks]}
-    except Exception:  # noqa: BLE001 - ordinary probe errors are inconclusive
-        return {"status": "inconclusive", "checks": [c.id for c in checks]}
-    finally:
-        # run() removes its own Docker container; cleanup() would also kill main-run containers.
-        try:
-            remove_lane(workspace, owned=deps.cfg.sandbox.mode == "scranton")
-            remove_lane(deps.run_dir / "probe-git")
-        except OSError:
-            pass
-
-
 def ground(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
-    identity = digest({"head": state["workspace"]["head_commit"], "plan": state.get("plan_digest"), "review": state.get("review")})
+    started = time.monotonic()
+    legacy = digest({"head": state["workspace"]["head_commit"], "plan": state.get("plan_digest"), "review": state.get("review")})
+    identity = digest({"version": 2, "decision": legacy, "plan": state.get("plan"),
+                       "base": state["workspace"]["base_commit"],
+                       "checks": [c.model_dump(mode="json") for c in deps.cfg.checks],
+                       "policy": deps.cfg.grounding.model_dump(mode="json"),
+                       "observed": [[{k: row.get(k) for k in ("id", "status", "commit", "evidence_id", "batch_modified_tracked")}
+                                     for row in rows] for rows in (state.get("baseline", []), state.get("checks", []))]})
     path = deps.run_dir / "artifacts" / "grounding.json"
     if path.exists():
         receipt = json.loads(path.read_text())
-        if receipt.get("identity") == identity:
+        if receipt.get("identity") in {identity, legacy}:
             return {}
-    started = time.monotonic()
-    previous = next((r for r in reversed(_rows(deps.run_dir / "grounding.jsonl")) if r.get("identity") == identity), None)
-    if previous is None:
+    previous = next((r for r in reversed(_rows(deps.run_dir / "grounding.jsonl")) if r.get("type") == "criteria"), None)
+    if previous is None or previous.get("identity") not in {identity, legacy}:
+        previous = None
         criteria = decide_criteria(state, deps)
         result = probe(state, deps, criteria)
-        append_trace(deps.run_dir, {"type": "criteria", "identity": identity, "criteria": criteria, "probe": result,
+        if deps.stop.cancel_requested():
+            return {"outcome": "cancelled"}
+        if deps.stop.suspend_requested():
+            raise SuspendRequested()
+        deps.grounding_log.append_trace({"type": "criteria", "identity": identity, "criteria": criteria, "probe": result,
             "mode": deps.cfg.grounding.mode, "weights": deps.cfg.grounding.weights.model_dump()})
     else:
+        identity = previous["identity"]
         criteria, result = previous["criteria"], previous["probe"]
+    # The run owns this node exclusively. The trace is the durable decision,
+    # and the receipt certifies that both events have reached the journal.
+    reported = {r.get("type") for r in iter_rows(deps.events.path)
+                if isinstance(r.get("data"), dict) and r["data"].get("identity") == identity} if previous is not None else set()
+    if "criteria_decided" not in reported:
+        states = {s: sum(c["state"] == s for c in criteria) for s in sorted({c["state"] for c in criteria})}
+        deps.events.emit("criteria_decided", identity=identity, states=states)
+    if "probe_finished" not in reported:
+        deps.events.emit("probe_finished", identity=identity, status=result["status"], checks=result.get("checks", []))
     summary = recompute_summary(deps.run_dir)
     write_bytes_atomic(path, json.dumps({"identity": identity, **summary}).encode())
-    deps.events.emit("criteria_decided", states={s: sum(c["state"] == s for c in criteria) for s in sorted({c["state"] for c in criteria})})
-    deps.events.emit("probe_finished", status=result["status"], checks=result.get("checks", []))
     if deps.stop.cancel_requested():
         return {"outcome": "cancelled"}
     if state.get("active_seconds", 0) + time.monotonic() - started >= deps.cfg.limits.max_active_seconds:

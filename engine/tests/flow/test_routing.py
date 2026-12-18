@@ -23,6 +23,7 @@ CASES = [
     (routing.after_verify, {"mode": "revision"}, "review"),
     (routing.after_verify, {}, "select_step"),
     (routing.after_merge, {"mode": "integration", "wave": {"records": [{"step_id": "step:a"}], "deferred": {"replan_request": {"code": "step_blocked"}}}}, "verify"),
+    (routing.after_merge, {"wave": {"records": [], "deferred": {}}, "serial_steps": ["x"]}, "select_step"),
     (routing.after_merge, {"replan_request": {"code": "step_blocked"}}, "replan"),
     (routing.after_verify, {"mode": "integration", "replan_request": {"code": "step_blocked"}}, "replan"),
     (routing.after_review, {}, "review"),

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { safePath, withWorkspaceLock } from './worktree.js';
+import { safePath, sampleLocation } from './workspace-path.js';
+import { withWorkspaceLock } from './workspace-lock.js';
 import { acquireRunLease, readRunLease, runOwnerStatus, releaseRunLease, startRunHeartbeat, cliRecoveryStatus } from './run-lease.js';
 import { sameFileIdentity } from './context/file-identity.js';
 
@@ -229,11 +230,25 @@ function allPoints(hive) {
   }));
 }
 
-export function listRestorePoints(hiveDir) {
+// Only the registry can identify a per-run sample. Keep the original order
+// for shared, imported and standalone workspaces, including legacy demos.
+function privateSample(point, demoWorkspace) {
+  if (!demoWorkspace || !sampleLocation(point.workspace, point.runId)) return false;
+  try { return point.workspace === demoWorkspace(point.runId); }
+  catch { return false; }
+}
+
+function blocksUndo(newer, point, demoWorkspace) {
+  if (settled(newer)) return false;
+  if (!privateSample(newer, demoWorkspace) && !privateSample(point, demoWorkspace)) return true;
+  return contains(newer.workspace, point.workspace) || contains(point.workspace, newer.workspace);
+}
+
+export function listRestorePoints(hiveDir, { demoWorkspace } = {}) {
   return allPoints(path.resolve(hiveDir)).map((point) => {
     if (point.unreadable) return point;
     const { runId, createdAt, workspace, files, undoneAt } = point;
-    return { runId, createdAt, workspace, files: files.length, undoneAt, remaining: files.filter(openFile).length,
+    return { runId, createdAt, workspace, ...(privateSample(point, demoWorkspace) && { sample: true }), files: files.length, undoneAt, remaining: files.filter(openFile).length,
       undone: files.filter((e) => e.undoneAt).length, unrestorable: files.filter((e) => !e.restorable || e.undoUnrestorable).length };
   });
 }
@@ -275,7 +290,10 @@ export function prepareRestorePoint({ hiveDir, runId, workspace, changes, before
       save(hive, point);
       // A rolled-back integration must not evict committed backups.
       try {
-        if (!previous) for (const old of allPoints(hive).filter((p) => !p.unreadable && p.runId !== runId).slice(9)) {
+        // A sample may evict a sample, never the project's last good backup.
+        const sample = sampleLocation(workspace, runId);
+        if (!previous) for (const old of allPoints(hive).filter(p =>
+          !p.unreadable && p.runId !== runId && sampleLocation(p.workspace, p.runId) === sample).slice(9)) {
           try { removePoint(hive, old.runId); } catch { /* Leave unreadable artifacts alone. */ }
         }
       } catch { /* Pruning must not roll back a committed integration. */ }
@@ -375,7 +393,7 @@ function undoProjection(root, hive) {
 
 // Project each reversal onto fingerprints. A later attempt's original can itself
 // contain user edits made between attempts, so comparing only with disk is wrong.
-export async function previewUndo({ hiveDir, workspace, history }) {
+export async function previewUndo({ hiveDir, workspace, history, demoWorkspace }) {
   const hive = path.resolve(hiveDir), root = path.resolve(workspace);
   const points = await allPointsUndo(hive);
   const projected = undoProjection(root, hive), closed = new Set(), attempts = [];
@@ -394,7 +412,7 @@ export async function previewUndo({ hiveDir, workspace, history }) {
       continue;
     }
     if (point.unreadable) { row.status = 'unreadable'; row.reason = 'Cannot read the restore manifest.'; continue; }
-    row.blockedBy = readable.slice(0, readable.indexOf(point)).filter(p => !settled(p) && !closed.has(p.runId)).map(p => p.runId);
+    row.blockedBy = readable.slice(0, readable.indexOf(point)).filter(p => !closed.has(p.runId) && blocksUndo(p, point, demoWorkspace)).map(p => p.runId);
     if (!safeRoot || point.workspace !== root) {
       row.status = 'blocked'; row.reason = 'The registered workspace is unavailable or differs from the restore point.'; continue;
     }
@@ -436,7 +454,7 @@ export async function previewUndo({ hiveDir, workspace, history }) {
   return { attempts, totals };
 }
 
-export async function undoRun({ hiveDir, runId, force = false, siblings = [] }) {
+export async function undoRun({ hiveDir, runId, force = false, siblings = [], demoWorkspace }) {
   if (typeof force !== 'boolean') throw Error('Invalid force option');
   const hive = path.resolve(hiveDir);
   if (runId !== undefined) validId(runId);
@@ -456,7 +474,7 @@ export async function undoRun({ hiveDir, runId, force = false, siblings = [] }) 
       if (runId !== undefined && entries.some((p) => p.runId === runId && p.unreadable)) throw refusal(`Restore point ${runId} is unreadable.`);
       throw Error('No restore point available');
     }
-    const newer = points.slice(0, points.indexOf(selected)).filter((p) => !settled(p)).map((p) => p.runId);
+    const newer = points.slice(0, points.indexOf(selected)).filter((p) => blocksUndo(p, selected, demoWorkspace)).map((p) => p.runId);
     if (newer.length) throw refusal(`Newer runs must be undone first: ${newer.join(', ')}. A run stays open while files changed after it are kept; undo it with --force or leave both.`);
     let unreadable;
     if (force) for (const p of entries.filter((p) => p.unreadable)) {

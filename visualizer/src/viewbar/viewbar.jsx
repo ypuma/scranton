@@ -1,10 +1,11 @@
-// The view bar on the right edge: Chat and Dashboard (Details in a pipeline chat), Thinking, the side panels Plan,
+// The workspace toolbar: Chat and Dashboard (Details in a pipeline chat), Thinking, the side panels Plan,
 // Browser and Changes, the Agents and Accounts dialogs, and Settings. Rendered from viewbar-store.js; each part's
-// owner answers its press. Every button shows its name under its icon. The <nav> keeps the older page's .viewbar
-// class for its place in the shell (a column at the right edge, a tab bar on a phone).
+// owner answers its press. Compact windows keep accessible names and tooltips.
+import { dialogTrigger } from '../shared/focus.js';
 import { useEffect } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { ToggleButton } from '@astryxdesign/core/ToggleButton';
+import { VIEW_NAMES as NAMES } from '/js/viewbar-store.js';
 import { useStore } from '../use-store.js';
 
 const ICONS = {
@@ -24,7 +25,7 @@ const TITLES = {
   chat: 'Chat', think: 'Thinking: what every agent reasons, writes and does', plan: 'Plan of this run', browser: 'Browser: preview what the agents built',
   changes: 'Changes of this run', agents: 'Agents and their prompts', settings: 'Settings',
 };
-const NAMES = { chat: 'Chat', think: 'Thinking', plan: 'Plan', browser: 'Browser', changes: 'Changes', agents: 'Agents', accounts: 'Accounts', settings: 'Settings' };
+
 
 function Label({ part, name, mark }) {
   return (
@@ -50,7 +51,7 @@ function Dialog({ part, p, store, name, title }) {
   if (!p.shown) return null;
   return (
     <Button id={`bar-${part}`} label={name} variant="ghost" title={title} aria-haspopup="dialog" data-login={p.login ? 'active' : undefined}
-      aria-describedby={part === 'accounts' ? 'accounts-open-state' : undefined} onClick={() => store.press(part)} className="bar-btn">
+      aria-describedby={part === 'accounts' ? 'accounts-open-state' : undefined} onClick={dialogTrigger(() => store.press(part))} className="bar-btn">
       <Label part={part} name={name} mark={p.mark} />
     </Button>
   );
@@ -73,7 +74,7 @@ export function Viewbar({ store }) {
       <div className="viewbar-group" role="group" aria-label="Side panel">
         {['plan', 'browser', 'changes'].map((part) => <Toggle key={part} part={part} p={s[part]} store={store} name={NAMES[part]} title={TITLES[part]} />)}
       </div>
-      <div className="viewbar-group" role="group" aria-label="Setup">
+      <div className="viewbar-group setup-controls" role="group" aria-label="Setup">
         <Dialog part="agents" p={s.agents} store={store} name={NAMES.agents} title={TITLES.agents} />
         <Dialog part="accounts" p={s.accounts} store={store} name={NAMES.accounts} title={s.accounts.title} />
       </div>

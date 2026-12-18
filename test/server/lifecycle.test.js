@@ -189,3 +189,44 @@ test('real surviving worker remains locked across controller replacement and unc
   assert.equal(replacement.snapshot().recoveryRequired, true, 'unclean death is not proof that descendants stopped');
   assert.equal((await post(replacement, '/api/runs', { request: 'still unsafe' })).status, 409);
 });
+
+for (const stage of ['refused', 'spawn']) test('a failed lease removal after ' + stage + ' settles the child and retries only its lease', async t => {
+  const dir = fixture(t), hive = path.join(dir, 'hive');
+  const child = Object.assign(new EventEmitter(), { pid: stage === 'refused' ? 123 : undefined });
+  const control = createControl({ hive, workspace: dir, runner: () => child });
+  cleanup(t, () => child.emit('close', 1));
+  assert.equal((await post(control, '/api/runs', { request: 'no startup' })).status, 202);
+  const own = readRunLease(hive);
+  const rm = fs.rmSync;
+  let tries = 0;
+  t.mock.method(fs, 'rmSync', (target, ...args) => {
+    if (target === path.join(hive, 'control', 'owner.json') && !tries++) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return rm(target, ...args);
+  });
+  assert.doesNotThrow(() => {
+    if (stage === 'spawn') child.emit('error', Error('unavailable'));
+    else child.emit('message', { type: 'scranton-startup-refused', token: own.token });
+    child.emit('close', 1);
+  });
+  const after = await ended(control);
+  assert.equal(after.lastExit.exitCode, 1);
+  assert.equal(after.recoveryRequired, false);
+  assert.equal(tries, 2);
+  await control.close();
+});
+
+test('a chat with an unreadable recipient list reports a retryable failure and keeps the queue empty', async t => {
+  const dir = fixture(t), hive = path.join(dir, 'hive');
+  const child = Object.assign(new EventEmitter(), { pid: 123 });
+  const control = createControl({ hive, workspace: dir, runner: () => child });
+  cleanup(t, () => control.close());
+  cleanup(t, () => child.emit('close', 1));
+  assert.equal((await post(control, '/api/runs', { request: 'read' })).status, 202);
+  const { runId } = control.snapshot().run;
+  const send = () => post(control, '/api/chat', { runId, to: 'michael', text: 'message' });
+  fs.writeFileSync(path.join(hive, 'state.json'), '{');
+  assert.equal((await send()).status, 503);
+  assert.equal(fs.existsSync(path.join(hive, 'control/chat')), false);
+  fs.writeFileSync(path.join(hive, 'state.json'), JSON.stringify({ runId, instances: { michael: { status: 'working' } } }));
+  assert.equal((await send()).status, 202);
+});

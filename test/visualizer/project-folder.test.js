@@ -14,10 +14,10 @@ const PROJECTS = { mode: 'registry', maxConcurrentRuns: 4, running: 0, projects:
 const tick = () => new Promise((r) => setTimeout(r, 10));
 
 // picker: undefined = a browser (no Tauri); otherwise the invoke the page sees, as globalThis.__TAURI__.core.invoke.
-async function harness({ picker } = {}) {
+async function harness({ picker, narrow = false, navigate = () => {} } = {}) {
   const $ = installDom();
   Object.assign(globalThis.document, { querySelector: () => null, addEventListener() {} });
-  globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+  globalThis.matchMedia = () => ({ matches: narrow, addEventListener() {} });
   globalThis.localStorage = fakeStorage();
   if (picker) globalThis.__TAURI__ = { core: { invoke: picker } };
   else delete globalThis.__TAURI__;
@@ -29,7 +29,7 @@ async function harness({ picker } = {}) {
     }
     return { ok: true, status: 200, json: async () => structuredClone(PROJECTS) };
   };
-  const nav = createNav({ getScope: () => null, navigate() {}, openRun() {}, announce() {} });
+  const nav = createNav({ getScope: () => null, navigate, openRun() {}, announce() {} });
   // refresh, not start: start also polls every 3 s, which would keep the test process alive
   await nav.refresh();
   nav.newProject();
@@ -227,4 +227,38 @@ test('the Browse button sits beside the folder field and its feedback is announc
   assert.match(view, /<StatusLine id="p-browse-status"/, 'its feedback is a polite status line');
   const js = readFileSync(path.join(PUBLIC, 'js', 'nav.js'), 'utf8');
   assert.doesNotMatch(js, /webkitdirectory/);
+});
+
+test('a project created during an old poll becomes visible immediately and closes the mobile overlay', async () => {
+  const destinations = [];
+  const { nav, d, $ } = await harness({ narrow: true, navigate: (target) => destinations.push(target) });
+  const reply = (v) => ({ ok: true, status: 200, json: async () => structuredClone(v) });
+  const app = { id: 'app', name: 'App', workspace: '/test/app', chats: [] };
+  let release, reads = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === 'POST') return reply({ project: app });
+    if (++reads === 1) return new Promise((resolve) => { release = () => resolve(reply(PROJECTS)); });
+    return reply({ ...PROJECTS, projects: [...PROJECTS.projects, app] });
+  };
+  nav.topbar.press('nav');
+  const stale = nav.refresh();
+  d.set('name', 'App');
+  const created = d.submit();
+  await tick();
+  const shown = nav.doc().projects.some((p) => p.id === app.id);
+  release();
+  await Promise.all([stale, created]);
+  assert.equal(shown, true, 'the completed mutation does not wait on an older GET');
+  assert.equal(reads, 2);
+  assert.deepEqual(destinations, [{ project: app.id, chat: null }]);
+  assert.equal(nav.doc().projects.at(-1).id, app.id);
+  assert.equal($('main-col').inert, false);
+});
+
+test('a removed project redirects focus through the logical focus target', async () => {
+  const { nav, d } = await harness();
+  d.cancel();
+  nav.view.act.row('remove', 'project', { project: 'core' });
+  await d.submit();
+  assert.equal(nav.view.snapshot().focus.to, 'project-new');
 });

@@ -15,7 +15,6 @@ import { parseControl } from '../../visualizer/public/js/control.js';
 import { validateAgentId } from '../../src/core/agents-config.js';
 import { installButton } from './fixtures/agents-button.js';
 
-const css = readFileSync(new URL('../../visualizer/public/styles.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 const PICK = { provider: 'openai', model: 'gpt-a' };
 const GPT = modelKey('openai', 'gpt-a');
 const CATALOG = { providers: [{ id: 'openai', label: 'ChatGPT', signedIn: true, models: [{ id: 'gpt-a', name: 'GPT A' }] }] };
@@ -517,10 +516,11 @@ test('up to 17 agents: all listed, New agent stops at 12 custom ones, and the li
   assert.match(h.$('create-limit').textContent, /^12 custom agents is the most/);
   await h.$('create-open').fire('click');
   assert.equal(h.panel.creating(), false);
-  const rule = (sel) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((m) => m[1].trim() === sel)?.[2] ?? '';
-  // the drawers are Astryx Drawers (islands): their Layout content scrolls on its own
-  const run = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
-  assert.match(run, /id="f-gate-list"[^\n]*overflowY: 'auto'/, 'the stage editor scrolls too');
+  // Both lists use the sheet's single scrolling body, with its actions outside it.
+  const source = (f) => readFileSync(new URL(`../../visualizer/src/${f}`, import.meta.url), 'utf8');
+  assert.match(source('run/run-drawer.jsx'), /id="f-gate-list"/);
+  assert.match(source('run/run-drawer.jsx'), /<DrawerShell/);
+  assert.match(source('shared/drawer-shell.jsx'), /<LayoutContent[\s\S]*?className="sheet-body"[\s\S]*?<LayoutFooter/);
 });
 
 const DEVICES = ['con', 'prn', 'aux', 'nul', ...Array.from({ length: 10 }, (_, i) => `com${i}`), ...Array.from({ length: 10 }, (_, i) => `lpt${i}`)];
@@ -641,4 +641,118 @@ test('thinking levels: the server\'s list from GET /api/control, else the built-
   await older.ready();
   await older.row(2).settings.fire('click');
   assert.deepEqual(options(older), ['', ...THINKING_LEVELS], 'an older server: the built-in list');
+});
+
+test('pinned tools and unrecognized tools stay unchanged when updating other settings', async () => {
+  for (const extra of [{ toolsPinned: true, tools: ['read'] }, { tools: ['future-tool'] }]) {
+    const h = harness({ answer: { roles: [custom('seclint', 'Lint', 'Reviewer', extra)] } });
+    await h.ready();
+    const s = h.panel.store;
+    s.toggleSettings('seclint');
+    assert.equal(s.snapshot().settings.toolsLocked, true);
+    s.setSettings('tools', ['bash']);
+    s.setSettings('name', 'Updated');
+    await s.saveSettings();
+    assert.deepEqual(h.mutations().map((m) => m.body), [{ name: 'Updated' }]);
+    assert.deepEqual(h.doc.roles[0].tools, extra.tools);
+  }
+});
+
+test('a stale draft carries the original revision, survives 412 and requires confirmation before reload', async () => {
+  for (const method of ['PATCH', 'PUT']) {
+    const role = custom('seclint', 'Lint', 'Reviewer', { revision: '1'.repeat(64) });
+    const h = harness({ answer: { roles: [role] }, fail: { [method]: { status: 412, error: 'Changed elsewhere' } } });
+    await h.ready();
+    const s = h.panel.store;
+    if (method === 'PATCH') {
+      s.toggleSettings('seclint');
+      s.setSettings('name', 'My draft');
+      await s.saveSettings();
+      assert.equal(s.snapshot().settings.fields.name, 'My draft');
+    } else {
+      s.toggleEditor('seclint');
+      s.setPrompt('My draft');
+      await s.savePrompt();
+      assert.equal(s.snapshot().editor.text, 'My draft');
+    }
+    assert.equal(h.mutations()[0].headers['If-Match'], '"' + role.revision + '"');
+    assert.equal(s.snapshot().conflict, true);
+    h.doc.roles[0].name = 'Updated elsewhere';
+    h.doc.roles[0].revision = '2'.repeat(64);
+    s.reload();
+    assert.equal(h.confirms.length, 1);
+    assert.equal(s.snapshot().foot, 'Unsaved changes');
+    await h.confirms.at(-1).action();
+    await h.tick();
+    assert.equal(s.snapshot().conflict, false);
+    assert.equal(s.snapshot().rows[0].name, 'Updated elsewhere');
+    assert.equal(s.snapshot().foot, '');
+  }
+});
+
+test('Escape or typing during a save cannot abandon the busy state or expose a stale row after reload fails', async () => {
+  const h = harness();
+  await h.ready();
+  const s = h.panel.store;
+  s.toggleSettings('seclint');
+  s.setSettings('name', 'First');
+  h.hold.PATCH = true;
+  const saving = s.saveSettings();
+  s.closeSettings();
+  s.setSettings('name', 'Later');
+  assert.equal(h.confirms.length, 0);
+  assert.equal(s.snapshot().settings.fields.name, 'First');
+  const get = globalThis.fetch;
+  globalThis.fetch = async () => { throw Error('offline'); };
+  h.hold.release();
+  await saving;
+  globalThis.fetch = get;
+  assert.equal(s.snapshot().busy, false);
+  assert.equal(s.snapshot().rows, null);
+  assert.match(s.snapshot().status, /Saved/);
+  assert.match(s.snapshot().error, /load/i);
+  s.reload();
+  await h.tick();
+  assert.equal(s.snapshot().rows.at(-1).name, 'First');
+});
+
+test('an old GET cannot roll back a late successful save after reopening the drawer', async () => {
+  const h = harness();
+  await h.ready();
+  const s = h.panel.store;
+  s.toggleSettings('seclint');
+  s.setSettings('name', 'New settings');
+  h.hold.PATCH = true;
+  const saving = s.saveSettings();
+  s.requestClose();
+  h.confirms.at(-1).action();
+  const old = structuredClone(h.doc);
+  const get = globalThis.fetch;
+  let release;
+  globalThis.fetch = (url, opts) => {
+    if (url !== '/api/agents' || release) return get(url, opts);
+    return new Promise((resolve) => { release = () => resolve({ ok: true, status: 200, json: async () => old }); });
+  };
+  s.open();
+  h.hold.release();
+  await saving;
+  await h.tick();
+  release();
+  await h.tick();
+  assert.equal(s.snapshot().rows.at(-1).name, 'New settings');
+  assert.equal(s.snapshot().status, '');
+});
+
+test('unavailable model list preserves the saved selection without reporting removal', async () => {
+  const h = harness();
+  const get = globalThis.fetch;
+  globalThis.fetch = (url, opts) => url === '/api/models' ? Promise.reject(Error('offline')) : get(url, opts);
+  await h.ready();
+  const s = h.panel.store;
+  s.toggleSettings('michael');
+  assert.equal(s.snapshot().settings.fields.model, GPT);
+  assert.match(s.snapshot().settings.modelOptions.at(-1).label, /unavailable/i);
+  s.setSettings('thinking', 'max');
+  await s.saveSettings();
+  assert.deepEqual(h.mutations()[0].body, { thinking: 'max' });
 });

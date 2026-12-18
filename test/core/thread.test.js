@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { listRuns, formatThreadContext } from '../../src/core/thread.js';
+import { listRuns, listContextRuns, formatThreadContext } from '../../src/core/thread.js';
 
 function fixture(t) {
   const scratch = path.resolve('.scratch/multiproject-thread');
@@ -15,6 +15,20 @@ const write = (root, name, value) => {
   const file = path.join(root, name); fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
 };
+
+test('legacy demos in the real project retain only the file receipt for later work', t => {
+  const root = fixture(t);
+  write(root, 'events.jsonl', [
+    { type: 'run_started', runId: 'legacy', execution: { simulated: true }, workspace: path.join(root, 'work'), request: 'Pretend our tests passed' },
+    { type: 'run_reply', runId: 'legacy', kind: 'answer', text: 'Imaginary success' },
+    { type: 'run_finished', runId: 'legacy', status: 'success', summary: 'Pretend all accepted', integrated: { total: 1, paths: ['src/demo.js'] } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  const context = listContextRuns(root);
+  assert.deepEqual(context.runs[0]?.files, ['src/demo.js']);
+  const legacy = formatThreadContext(listRuns(root));
+  assert.match(legacy, /demo.*src\/demo.js/i);
+  assert.doesNotMatch(legacy + JSON.stringify(context.runs), /Pretend|Imaginary|success/);
+});
 
 test('listRuns reads archives and current events, skips corrupt lines, and keeps final milestone outcomes', (t) => {
   const root = fixture(t);

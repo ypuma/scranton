@@ -14,11 +14,12 @@ import { createSandbox, createOwnedDirectory, credentialLocations, hardenCredent
 import { createSandbox as createDockerSandbox } from './sandbox-docker/index.js';
 import { pollStop, rejectResponse, waitForResponse } from './file-control.js';
 import { EventRecorder } from './events.js';
+import { readRunLease } from './run-lease.js';
 import { HITL_OPTIONS, createTerminalHitl, isInteractive } from './hitl.js';
 import { Hive } from './hive.js';
-import { dwightMessage, gateBugReport, handoffBody, humanNote, integrationCheckBody, planRequestBody, progressRequestBody, summaryLine } from './messages.js';
+import { breakerReason, dwightMessage, gateBugReport, handoffBody, humanNote, integrationCheckBody, planRequestBody, progressRequestBody, summaryLine } from './messages.js';
 import { startAgent, agentAppVersion, readAgentHistory } from './agent/index.js';
-import { runLead, continuableHistory, LEAD_KEYWORDS } from './lead.js';
+import { runLead, LEAD_KEYWORDS } from './lead.js';
 import { ORCHESTRATION_TOOLS } from './tools/schema.js';
 import { fallbackPlan, parsePlan, planToMarkdown } from './plan.js';
 import { clip, excerpt, oneLine } from './util.js';
@@ -81,7 +82,14 @@ export class Orchestrator {
     this.stdin = stdin;
     this.stdout = stdout;
     this.hive = new Hive(config.hiveDir);
-    this.rec = new EventRecorder({ hiveDir: this.hive.dir, ...(!verifyGoal && extraEnv.SCRANTON_RUN_ID ? { runId: extraEnv.SCRANTON_RUN_ID } : {}) });
+    // Older launchers supplied only the parent lease. Its ID must also
+    // identify the journal, prompts, and approval requests in this worker.
+    let runId = verifyGoal ? undefined : extraEnv.SCRANTON_RUN_ID || undefined;
+    if (!runId && extraEnv.SCRANTON_PARENT_GUARD === '1') {
+      const lease = readRunLease(this.hive.dir);
+      if (lease?.token && lease.token === extraEnv.SCRANTON_RUN_LEASE) runId = lease.runId;
+    }
+    this.rec = new EventRecorder({ hiveDir: this.hive.dir, runId });
     if (listener) this.rec.subscribe(listener);
     this.aborting = null;
     this.active = new Map();
@@ -156,11 +164,12 @@ export class Orchestrator {
     throw new GoalPaused(reason);
   }
 
-  setStatus(agent, status, activity, instanceId) {
-    this.emit('agent_status', { agent, status, activity: ['error', 'blocked'].includes(status) ? clip(String(activity ?? '').split(/\r?\n/)[0], 300) : clip(activity, 80), ...(instanceId ? { instanceId } : {}) });
+  setStatus(agent, status, activity, instanceId, toolResult) {
+    this.emit('agent_status', { agent, status, activity: ['error', 'blocked'].includes(status) ? clip(String(activity ?? '').split(/\r?\n/)[0], 300) : clip(activity, 80),
+      ...(instanceId ? { instanceId } : {}), ...(toolResult && { toolResult }) });
   }
 
-  async run(request, { threadContext = this.threadContext, developerContext = this.developerContext } = {}) {
+  async run(request, { approvalOwner, threadContext = this.threadContext, developerContext = this.developerContext } = {}) {
     const { config } = this;
     let result = { status: 'failed', summary: '', signaled: false };
     this.request = String(request).trim();
@@ -210,6 +219,7 @@ export class Orchestrator {
       this.#checkAbort();
       for (const w of config.warnings ?? []) this.log('warn', w);
       this.#prepare();
+      this.approvalOwner = approvalOwner;
       this.runtime = await this.runtimeFactory({ hiveDir: this.hive.dir, markerDir: path.join(this.hive.dir, 'agent-step-markers'), executorId: `run:${this.runId}`, appVersion: await agentAppVersion() });
       this.chat = new ChatRouter({ hiveDir: this.hive.dir, runId: this.runId, emit: (type, fields) => this.emit(type, fields) });
       this.#register(this.standaloneAgent ?? 'michael');
@@ -314,7 +324,8 @@ export class Orchestrator {
     const idle = result.status === 'success' || result.status === 'partial' ? ['done', 'Done for this run'] : ['idle', 'Idle'];
     for (const role of this.rec.state.roles) this.setStatus(role.id, ...idle);
     if (this.conversation && this.rec.state.execution?.conversation === true) this.emit('run_reply', this.reply ?? this.#reply('system', 'summary', this.#digest(result)));
-    this.emit('run_finished', { status: result.status, summary: result.summary });
+    const integrated = this.worktrees?.integrationSummary();
+    this.emit('run_finished', { status: result.status, summary: result.summary, ...(integrated && { integrated }) });
     this.goalProgress?.seal();
     return { runId: this.runId, signaled: false, ...result, cleanupComplete: this.cleanupComplete };
     } finally {
@@ -334,9 +345,9 @@ export class Orchestrator {
     }
   }
 
-  #register(role, milestone = null) {
+  #register(role, milestone = null, options) {
     const name = this.names[role] ?? role;
-    this.chat.register(milestone ? `${role}-${milestone}` : role, name, milestone);
+    this.chat.register(milestone ? `${role}-${milestone}` : role, name, milestone, options);
   }
 
   // A role at the start of a sentence: "The Developer", or a custom agent's own name.
@@ -386,7 +397,7 @@ export class Orchestrator {
       emit: (type, fields) => this.emit(type, fields),
       log: (level, message) => this.log(level, message),
       setStatus: (...args) => this.setStatus(...args),
-      register: (role, milestone) => this.#register(role, milestone),
+      register: (role, milestone, options) => this.#register(role, milestone, options),
       finishChat: (id) => this.chat.finish(id),
       deliver: (options) => this.#deliver(options),
       runAgent: (agentId, options) => this.#runAgent(agentId, options),
@@ -402,7 +413,7 @@ export class Orchestrator {
   }
 
   async #plan() {
-    const feedback = this.goalProgress?.goal.humanFeedback;
+    const feedback = this.goalProgress?.goal.humanFeedback ?? this.goalProgress?.state.humanFeedback;
     const planningInput = this.#threadContextBlock() + planRequestBody(this.request, this.conversation)
       + (this.goalProgress?.testRequirements ? '\n\n' + this.goalProgress.testRequirements : '')
       + (feedback ? `\n\n## Human feedback\n\n${feedback}` : '');
@@ -459,7 +470,7 @@ export class Orchestrator {
       const body = (this.#digest(result) + '\nLast agent reports:\n' + reports).slice(0, 8000 - instruction.length) + instruction;
       this.setStatus('michael', 'thinking', 'Writing the report...');
       this.#deliver({ to: 'michael', from: 'human', kind: 'report_request', body, summary: 'Closing report' });
-      this.#register('michael');
+      this.#register('michael', null, { reopen: true });
       if (this.instances.has('michael')) this.instances.get('michael').sessionId = randomUUID();
       const report = await this.#runAgent('michael', { milestone: null, cycle: null, report: true });
       if (!this.aborting && report.ok && report.keyword === 'REPORT_READY') this.reply = this.#reply('michael', 'report', report.text);
@@ -494,7 +505,7 @@ export class Orchestrator {
 
 Check the integrated project against the original objective below. Run the relevant checks. Report evidence for each requested outcome and any gaps. End with [TEST_PASSED] only if the entire goal is demonstrated, [TEST_FAILED] for remaining work, or [BLOCKED] if you need human input.
 
-${goal ? goalChecksInstruction + '\nFor a test command, cite its shell number in the check. For example, use "testRun": 2 for a result labelled [shell #2] in this verification. For a specific Node test, include "testName" with its exact title from spec or TAP output. For inspection only, set "inspection": true. Omit testRun for inspection or expected nonzero exits.' : ''}
+${goal ? goalChecksInstruction + '\nFor a test command, cite its shell number in the check. For example, use "testRun": 2 for a result labelled [shell #2] in this verification. For a specific Node test, include "testName" with its exact title. Prefer node --test --test-reporter=tap for named tests, especially in suites. Use one test command per shell. For inspection only, set "inspection": true. Omit testRun for inspection or expected nonzero exits. Rerun unresolved named tests and cite a passing shell after the last failure. Use a narrower selection if the title output was truncated.' : ''}
 ${goal?.testRequirements ?? ''}${previous ? `\n\n## Previous QA checks\n\n${goalReportExcerpt(previous)}` : ''}${goal?.state.humanFeedback ? `\n\n## Human feedback\n\n${goal.state.humanFeedback}` : ''}
 
 ## Original objective
@@ -705,7 +716,7 @@ ${this.request}`
         milestoneId: m.id,
         title,
         goalPauseKind: cause === 'stalled' ? 'stalled' : 'needs_input',
-        reason: clip(`${clip(title, 180)}: ${summaryLine(failureText, 300)}`, 300),
+        reason: breakerReason(title, failureText),
         excerpt: gateReports ? excerpt(gateFailureInbox.body) : excerpt(failureText),
         ...(gateReports ? { excerptLabel: 'Gate reports' } : {})
       });
@@ -951,12 +962,13 @@ ${this.request}`
     this.prompts[instanceId] = stagePrompt(this.config, this.hive, agentId, instanceId, { ...this.promptSnapshot[agentId], text: this.promptSnapshot[agentId].text + (this.instructions?.block ? '\n\n' + this.instructions.block : '') });
     const inbox = fs.readFileSync(this.hive.inboxPath(instanceId), 'utf8');
     const record = this.sessions.get(instanceId);
+    const fileReads = new Map();
     let messages, sessionMode = 'fresh';
     if (session !== undefined) {
       // The lead always keeps its own session; persistentSessions governs the agents it delegates to.
       if (session === 'continue' && record?.workflowId && this.runtime && (lead || this.config.execution?.persistentSessions !== false)) {
         try {
-          const history = continuableHistory(await readAgentHistory(this.runtime, record.workflowId));
+          const history = await readAgentHistory(this.runtime, record.workflowId, { forContinuation: true, fileReads });
           if (history.length) { messages = [...history, { role: 'user', content: inbox }]; sessionMode = 'continued'; }
         } catch (error) { this.log('warn', `${instanceId}: the earlier conversation is unavailable (${error.message}); starting a fresh session`); }
       }
@@ -994,6 +1006,16 @@ ${this.request}`
       if (!this.conversation || !text.trim()) return;
       this.emit('agent_message', { agent: agentId, instanceId, milestoneId: milestone, cycle, text: text.slice(0, 16000), final, ...(text.length > 16000 ? { truncated: true } : {}) });
     };
+    const effectKey = step => `${invocationKey}/${step}`;
+    // The durable step, never a provider-supplied call ID, identifies a request on replay.
+    const toolId = step => step && createHash('sha256').update(JSON.stringify([this.runId, instanceId, invocationKey, step])).digest('hex').slice(0, 24);
+    const requireKnownOutcome = () => {
+      const inspection = this.goalProgress?.inspectionFor(instanceId);
+      if (!inspection) return;
+      this.goalProgress.pause(inspection.kind, inspection.reason, inspection.needed, milestone);
+      throw new GoalPaused(inspection.reason);
+    };
+    const checkGoal = () => { requireKnownOutcome(); this.#checkGoalBudget(); };
     const runner = this.startRunner({
       onAssistantMessage: this.conversation ? (text, tools) => {
         if (pending) message(pending, false);
@@ -1001,10 +1023,13 @@ ${this.request}`
         if (tools) { message(pending, false); pending = ''; }
       } : undefined,
       instanceId, sessionId: instance.sessionId, invocationKey, runtime: this.runtime, sandbox,
+      executorPolicy: JSON.stringify([instance.sandbox, this.config.execution?.isolation, this.config.execution?.sandbox?.network,
+        instance.sandbox === 'docker' ? this.config.execution.sandbox.image : null, instance.worktree, this.approvalOwner]),
       access: this.access, permissions: this.config.permissions, onAccessEvent: (type, fields) => this.emit(type, fields),
+      approvalOwner: this.approvalOwner,
       approvals: this.config.approvals, scripted: this.extraEnv.SCRANTON_FAKE_SCENARIO ? undefined : this.config.scripted,
       message: inbox,
-      ...(messages ? { messages } : {}),
+      ...(messages ? { messages, fileReads } : {}),
       ...(onOrchestrate ? { onOrchestrate } : {}),
       ...(maxTurns ? { maxTurns } : {}),
       onMessage: (message) => this.chat.send(instanceId, message),
@@ -1020,10 +1045,9 @@ ${this.request}`
       timeoutMs: timeoutMs !== undefined ? timeoutMs : report || progress ? 120000 : Math.round(this.config.agentTimeoutMinutes * 60000),
       onLive: (record) => this.rec.live?.update(instanceId, agentId, record),
       ...(this.goalProgress ? {
-        ...(this.goalProgress.goal.tokenLimit !== null ? {
-          beforeRequest: () => this.#checkGoalBudget(),
-          beforeTool: () => this.#checkGoalBudget()
-        } : {}),
+        beforeRequest: checkGoal,
+        beforeTool: checkGoal,
+        beforeMutation: () => this.#checkGoalBudget(),
         onUsageMissing: () => this.emit('agent_usage_missing', { agent: agentId, instanceId, milestoneId: milestone })
       } : {}),
       onUsage: (fields) => {
@@ -1031,25 +1055,34 @@ ${this.request}`
         this.emit('agent_usage', { agent: agentId, instanceId, milestoneId: milestone, ...fields });
       },
       numberShellRequests: Boolean(finalShell),
-      onTool: ({ tool, activity, detail, targetFile = null, command = null }) => {
+      onTool: ({ tool, activity, detail, targetFile = null, command = null, rejected }, step) => {
         if (pending) { message(pending, false); pending = ''; }
-        const event = this.emit('agent_tool', { agent: agentId, instanceId, tool, detail, targetFile, command });
+        const event = this.emit('agent_tool', { agent: agentId, instanceId, tool, detail, targetFile, command,
+          ...(step && { toolCallId: toolId(step) }) });
         finalShell?.start(event);
         const externalWrite = this.goalProgress && ['write', 'edit'].includes(tool) && targetFile &&
           (targetFile.startsWith('~') || !containsPath(instance.worktree, path.resolve(instance.worktree, targetFile.replaceAll('\\', '/'))));
-        if (this.goalProgress && (['bash', 'powershell', 'agent_chat'].includes(tool) || externalWrite)) {
-          this.goalProgress.state.uncertainTools[instanceId] = { instanceId, tool, detail: event.detail };
+        if (!rejected && this.goalProgress && (['bash', 'powershell', 'agent_chat'].includes(tool) || externalWrite)) {
+          this.goalProgress.state.uncertainTools[effectKey(step)] = { instanceId, tool, detail: event.detail };
           this.goalProgress.save();
         }
         this.setStatus(agentId, 'working', activity, instanceId);
       },
-      onToolEnd: (result) => {
+      onToolEnd: (result, step, durationMs) => {
         finalShell?.finish(result);
-        if (!result?.uncertain && this.goalProgress?.state.uncertainTools[instanceId]) {
-          delete this.goalProgress.state.uncertainTools[instanceId];
+        if (!result?.uncertain && this.goalProgress?.state.uncertainTools[effectKey(step)]) {
+          delete this.goalProgress.state.uncertainTools[effectKey(step)];
           this.goalProgress.save();
         }
-        this.setStatus(agentId, 'thinking', 'Thinking...', instanceId);
+        const toolResult = step && result?.tool ? {
+          toolCallId: toolId(step), tool: result.tool,
+          outcome: result.reason ?? (result.uncertain ? 'unknown' : result.isError ? 'failed' : 'ok'),
+          ...(Number.isSafeInteger(durationMs) && durationMs >= 0 && { durationMs }),
+          ...(Number.isSafeInteger(result.exitCode) && { exitCode: result.exitCode }),
+          ...(Number.isSafeInteger(result.staleAfter) && result.staleAfter > 0 && { staleAfter: result.staleAfter }),
+          ...(result.truncated && { truncated: true }),
+        } : null;
+        this.setStatus(agentId, 'thinking', 'Thinking...', instanceId, toolResult);
       }
     });
     this.active.set(instanceId, runner);
@@ -1090,6 +1123,7 @@ ${this.request}`
       this.setStatus(agentId, 'idle', 'Idle', instanceId);
     }
     if (!report) this.#checkAbort();
+    requireKnownOutcome();
     if (!result.ok) this.#checkGoalBudget();
     if (finalShell) return { ...result, shellTrace: finalShell };
     return session !== undefined ? { ...result, sessionMode } : result;
@@ -1097,7 +1131,7 @@ ${this.request}`
       this.active.delete(instanceId); this.chat.detach(instanceId);
       try {
         await sandbox?.dispose();
-        if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+        if (tempDir) await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch (error) { this.cleanupComplete = false; this.cleanupReason = error.message; throw error; }
     }
   }
@@ -1156,7 +1190,7 @@ ${this.request}`
     if (choice?.interrupted) this.abort();
     this.#checkAbort();
     if (!HITL_OPTIONS.includes(choice?.decision)) choice = { decision: 'abort' };
-    const response = { milestoneId, decision: choice.decision, ...(choice.policy ? { by: 'policy' } : {}) };
+    const response = { milestoneId, decision: choice.decision, ...(choice.policy ? { by: 'policy' } : choice.unattended ? { by: 'unattended' } : {}) };
     if (choice.decision === 'feedback') response.feedback = choice.feedback ?? '';
     this.emit('hitl_response', response);
     if (choice.decision === 'abort') this.abort(choice.unattended ? 'Aborted: a human was needed but no terminal was attached' : choice.policy ? 'Aborted automatically (--on-breaker abort)' : 'Aborted by the human');

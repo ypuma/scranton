@@ -11,17 +11,19 @@ import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 from ..config import SandboxConfig
 from ..errors import EngineError, FailureClass
-from .fs import SANDBOX_MARKER, write_bytes_atomic
+from . import seatbelt
+from .fs import ALLOCATION_PREFIX, SANDBOX_MARKER, remove_tree, write_bytes_atomic
 from .process import CHECK_ENV, ProcResult, StopSignal, run_process, scrubbed_env, windows_shim
 
 WindowsMode = Literal["low", "strict"]
 BINDING = "SCRANTON_PIPELINE_NATIVE_COMMAND"
-WINDOWS_ONLY = "Scranton sandbox for Pipeline is available on Windows and Linux only in this version"
+UNSUPPORTED = "Scranton sandbox for Pipeline requires Windows, macOS or Linux."
 BWRAP_MISSING = "bubblewrap (bwrap) is not installed or cannot create user namespaces; install bubblewrap or use Docker"
 BWRAP_CANARY = "Linux sandbox canary failed its filesystem boundary; check bubblewrap and user namespace support"
 RUNNER_MISSING = f"runner_missing: {BINDING} must name the installed runner and its executable as absolute files"
@@ -37,8 +39,8 @@ PROBE_REASONS = frozenset({
     "Windows sandbox probe cleanup failed",
 })
 ERROR_MESSAGES = {
-    "policy": "Native sandbox policy could not be applied; check the configured Windows mode and workspace.",
-    "launch": "Native sandbox could not launch the command; check that the executable is installed and accessible in this Windows mode.",
+    "policy": "Native sandbox policy could not be applied; check the configured isolation mode and workspace.",
+    "launch": "Native sandbox could not launch the command; check that the executable is installed and accessible in this isolation mode.",
     "ownership": "Native sandbox refused a workspace or temporary directory it could not verify.",
     "cleanup": "Native sandbox could not clean up a strict profile; recovery will retry.",
     "workspace_link": "The workspace contains a link or junction. Use Docker for projects with links or junctions.",
@@ -95,27 +97,65 @@ def _control_env() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in CONTROL_KEYS}
 
 
-def _control(verb: str, *flags: str, cwd: Path, timeout: float = 30) -> dict[str, Any]:
+class _ControlStopped(Exception):
+    pass
+
+
+def _control(verb: str, *flags: str, cwd: Path, timeout: float = 30,
+             stop: StopSignal | None = None) -> dict[str, Any]:
     command = binding()
     if command is None:
         raise failure(RUNNER_MISSING)
+    limit = 65536 if verb == "seatbelt" else 8192
     try:
         result = run_process([*command, verb, "--protocol", "1", *flags], cwd=cwd, env=_control_env(),
-                             timeout_s=timeout, tail_bytes=8192, redact_output=False, control_stdin=True)
+                             timeout_s=timeout, tail_bytes=limit, redact_output=False, stop=stop, separate_stderr=True,
+                             control_stdin=sys.platform == "win32")
     except (OSError, EngineError):
         raise failure() from None
-    if result.exit_code != 0 or result.timed_out or result.stopped or result.output_bytes > 8192:
+    if result.stopped and stop is not None:
+        raise _ControlStopped
+    if result.exit_code != 0 or result.timed_out or result.stopped or result.output_bytes > limit or result.invalid_utf8:
         raise failure()
     return _json(result.output_tail)
+
+
+@lru_cache(maxsize=32)
+def _mac_profiles(root: Path, control: Path, state: Path, mode: WindowsMode, *,
+                  identity: bytes, adapter: tuple[tuple[str, int, int], ...], environment: tuple[tuple[str, str], ...],
+                  stop: StopSignal | None = None) -> seatbelt.Profiles:
+    # Sandbox objects are short-lived. Reuse trusted policy text across calls
+    # only for this allocation, runner, mode and control environment.
+    raw = _control("seatbelt", "--root", str(root), "--control", str(control), "--state", str(state),
+                   "--windows-mode", mode, cwd=control, stop=stop)
+    return seatbelt.Profiles.parse(raw, root, control, mode == "strict")
+
+
+def _probe_macos(mode: WindowsMode, scratch: Path, unavailable: dict[str, Any]) -> dict[str, Any]:
+    if binding() is None:
+        return {**unavailable, "reason": RUNNER_MISSING}
+    try:
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="pns-mac-", dir=scratch) as directory:
+            fixture = Path(directory).resolve()
+            box = NativeSandbox(SandboxConfig(windows_mode=mode), fixture / "work", fixture / "fixture-run")
+            if seatbelt.canary(box, fixture):
+                return {"protocol": 1, "available": True, "backend": "seatbelt", "windows_mode": mode,
+                        "check_network": "none", "setup_network_allowed": mode == "low", "reason": None}
+    except (OSError, EngineError, ValueError):
+        pass
+    return {**unavailable, "reason": seatbelt.UNAVAILABLE}
 
 
 def probe_native(mode: WindowsMode, scratch: Path) -> dict[str, Any]:
     unavailable = {"protocol": 1, "available": False, "backend": None, "windows_mode": mode,
                    "check_network": None, "setup_network_allowed": False}
+    if sys.platform == "darwin":
+        return _probe_macos(mode, scratch, unavailable)
     if sys.platform == "linux":
         return _probe_linux(mode, scratch, unavailable)
     if sys.platform != "win32":
-        return {**unavailable, "reason": WINDOWS_ONLY}
+        return {**unavailable, "reason": UNSUPPORTED}
     if binding() is None:
         return {**unavailable, "reason": RUNNER_MISSING}
     try:
@@ -145,9 +185,10 @@ def check_native(mode: WindowsMode | None) -> dict[str, Any]:
 
 def describe_native(cfg: SandboxConfig, setup_network: bool = False, *, ready: bool = True) -> dict[str, Any]:
     strict = cfg.windows_mode == "strict"
-    if sys.platform == "linux":
+    if sys.platform in {"darwin", "linux"}:
+        backend = "seatbelt" if sys.platform == "darwin" else "bubblewrap"
         return {"mode": "scranton", "image": None, "windows_mode": cfg.windows_mode,
-                "backend": "bubblewrap" if ready else None, "isolated": ready,
+                "backend": backend if ready else None, "isolated": ready,
                 "check_network": "none" if ready else None, "setup_network": setup_network and not strict}
     return {"mode": "scranton", "image": None, "windows_mode": cfg.windows_mode,
             "backend": ("appcontainer" if strict else "low-integrity") if ready else None,
@@ -186,7 +227,8 @@ def _executable(argv: Sequence[str], workspace: Path) -> list[str]:
                     break
     if not candidate.is_absolute() or candidate.resolve().is_relative_to(workspace) or not candidate.is_file():
         raise failure("launch")
-    executable = str(candidate.resolve(strict=True))
+    # argv[0] selects the tool or virtual environment for POSIX symlink launchers.
+    executable = str(candidate.resolve(strict=True) if os.name == "nt" else candidate)
     windows_shim(argv, executable)  # Validate here; the runner wraps the original absolute shim.
     return [executable, *argv[1:]]
 
@@ -236,8 +278,9 @@ def _probe_linux(mode: WindowsMode, scratch: Path, unavailable: dict[str, Any]) 
         root.mkdir(parents=True, exist_ok=True)
         outside.mkdir(parents=True, exist_ok=True)
         shell = shutil.which("sh") or "/bin/sh"
-        canary = f"echo in > {root / 'in'} && ! (echo out > {outside / 'out'}) 2>/dev/null"
-        result = run_process(bubblewrap_argv(bwrap, root=root, argv=[shell, "-c", canary], network=False),
+        canary = 'echo in > "$1" && ! (echo out > "$2") 2>/dev/null'
+        command = [shell, "-c", canary, "probe", str(root / "in"), str(outside / "out")]
+        result = run_process(bubblewrap_argv(bwrap, root=root, argv=command, network=False),
                              cwd=root, env=scrubbed_env(os.environ, ()), timeout_s=30, tail_bytes=2048)
         if result.exit_code == 0 and (root / "in").is_file() and not (outside / "out").exists():
             return {"protocol": 1, "available": True, "backend": "bubblewrap", "windows_mode": mode,
@@ -326,6 +369,34 @@ class NativeSandbox:
         return run_process(command, cwd=self.workspace, env=env, timeout_s=timeout_s, log_path=log_path, stop=stop,
                            tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
 
+    def _run_macos(self, argv: Sequence[str], *, timeout_s: float, log_path: Path, network: bool,
+                   stop: StopSignal | None, tail_bytes: int, max_log_bytes: int, writable_state: bool) -> ProcResult:
+        started = time.monotonic()
+        if network and (not writable_state or self.cfg.windows_mode == "strict"):
+            raise failure("policy")
+        command = binding()
+        if command is None:
+            raise failure(RUNNER_MISSING)
+        try:
+            if stop is not None and stop.should_stop():
+                raise _ControlStopped
+            identity = self._verified_identity()
+            payload = _executable(argv, self.workspace)
+            adapter = tuple((arg, (data := os.stat(arg)).st_ino, data.st_ctime_ns) for arg in command)
+            profiles = _mac_profiles(self.workspace, self.control, self._masked()[1], self.cfg.windows_mode,
+                                     identity=identity, adapter=adapter, environment=tuple(sorted(_control_env().items())),
+                                     stop=stop)
+            return seatbelt.run(self, profiles, payload, started=started, timeout_s=timeout_s, network=network,
+                                log_path=log_path, stop=stop, tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
+        except _ControlStopped:
+            return ProcResult(None, False, True, time.monotonic() - started, "", 0, None)
+        except EngineError as exc:
+            if exc.code in {"sandbox_failed", "output_not_closed", "process_cleanup_failed"}:
+                raise
+            raise failure("launch") from None
+        except (OSError, ValueError):
+            raise failure("launch") from None
+
     def _identity(self) -> bytes:
         for p in self.workspace.parents:
             _plain(p)
@@ -333,15 +404,30 @@ class NativeSandbox:
         marker = _plain(self.workspace / SANDBOX_MARKER)
         if not stat.S_ISDIR(root.st_mode) or not stat.S_ISREG(marker.st_mode) or marker.st_nlink != 1:
             raise failure("ownership")
-        return f"{root.st_dev}:{root.st_ino}:{marker.st_dev}:{marker.st_ino}".encode()
+        identity = f"{root.st_dev}:{root.st_ino}:{marker.st_dev}:{marker.st_ino}".encode()
+        if sys.platform == "darwin":
+            for parent in (self.control, *self.control.parents):
+                _plain(parent)
+            if marker.st_size != 20 or (self.workspace / SANDBOX_MARKER).read_bytes() != b"scranton-sandbox-v1\n":
+                raise failure("ownership")
+            proof = self.workspace.with_name(f"{ALLOCATION_PREFIX}{self.workspace.name}.json")
+            attrs = _plain(proof)
+            if not stat.S_ISREG(attrs.st_mode) or attrs.st_nlink != 1 or attrs.st_size > 1024:
+                raise failure("ownership")
+            identity += f":{marker.st_birthtime}:".encode() + hashlib.sha256(proof.read_bytes()).digest()
+        return identity
 
-    def verify_ownership(self) -> None:
+    def _verified_identity(self) -> bytes:
         try:
-            if self._identity_path().read_bytes() == self._identity():
-                return
+            identity = self._identity()
+            if self._identity_path().read_bytes() == identity:
+                return identity
         except OSError:
             pass
         raise failure("ownership")
+
+    def verify_ownership(self) -> None:
+        self._verified_identity()
 
     def cleanup(self) -> None:
         # Called by the run owner, outside parallel work. Never sweep other runs.
@@ -350,7 +436,7 @@ class NativeSandbox:
             record = directory / "record.json"
             try:
                 _plain(directory)
-                if record.exists() or record.is_symlink():
+                if sys.platform == "win32" and (record.exists() or record.is_symlink()):
                     _plain(record)
                     result = _control("recover", "--record", str(record), cwd=self.control)
                     warn = _cleanup_warning(result)
@@ -359,7 +445,7 @@ class NativeSandbox:
                         raise failure("cleanup")
                     if warn:
                         _warn_partial_cleanup()
-                shutil.rmtree(directory)
+                remove_tree(directory)
             except (OSError, EngineError):
                 failed = True
         if failed:
@@ -368,6 +454,9 @@ class NativeSandbox:
     def run(self, argv: Sequence[str], *, timeout_s: float, log_path: Path, network: bool = False,
             stop: StopSignal | None = None, tail_bytes: int = 8192, max_log_bytes: int = 5000000,
             writable_state: bool = False) -> ProcResult:
+        if sys.platform == "darwin":
+            return self._run_macos(argv, timeout_s=timeout_s, log_path=log_path, network=network, stop=stop,
+                                   tail_bytes=tail_bytes, max_log_bytes=max_log_bytes, writable_state=writable_state)
         if sys.platform == "linux":
             return self._run_linux(argv, timeout_s=timeout_s, log_path=log_path, network=network, stop=stop,
                                    tail_bytes=tail_bytes, max_log_bytes=max_log_bytes)
@@ -376,7 +465,7 @@ class NativeSandbox:
         if command is None:
             raise failure(RUNNER_MISSING)
         if sys.platform != "win32":
-            raise failure(WINDOWS_ONLY)
+            raise failure(UNSUPPORTED)
         if network and self.cfg.windows_mode == "strict":
             raise failure("policy")
         self.verify_ownership()

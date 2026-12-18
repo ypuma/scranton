@@ -112,3 +112,82 @@ test('project history deletion drains active reflection before removing its auth
   assert.equal(fs.existsSync(directory), false, 'cancel persistence must not recreate deleted history');
   assert.ok(!f.registry.listProjects().some((p) => p.id === f.project.id));
 });
+
+for (const [label, change] of [['disable sweeps', { enabled: false }], ['disable automatic calls', { reflectionEnabled: false }], ['lower token cap', { reflectionMaxOutputTokens: 256 }], ['keep consent', null]]) {
+  test('scheduler rechecks consent after delayed model resolution when users ' + label, async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+    const slow = Promise.withResolvers();
+    let lookups = 0, calls = 0;
+    const f = await server(t, () => { calls++; return f.completion(); });
+    const catalog = f.auth.listModels();
+    f.auth.listModels = () => { lookups++; return slow.promise; };
+    const external = f.registry.dreaming(f.project.id);
+    f.onClose(() => external.close());
+    external.configure({ enabled: true, reflectionEnabled: true, reflectionModel: 'fixture/scripted', intervalMinutes: 15 });
+    t.mock.timers.tick(60000);
+    assert.equal(lookups, 1);
+    if (change) external.configure(change);
+    slow.resolve(catalog);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, change ? 0 : 1);
+    assert.equal(external.status().reflection.state, change ? 'idle' : 'ready');
+  });
+}
+
+test('Dreams revision guards manual generation, undo, settings and review without breaking earlier clients', async (t) => {
+  let calls = 0;
+  const f = await server(t, () => { calls++; return f.completion(); });
+  const first = (await f.req()).value;
+  const match = (v) => ({ 'If-Match': '"dreams-' + v.revision + '"' });
+  const current = (await f.req('/settings', { intervalMinutes: 25 }, match(first))).value;
+  for (const [suffix, body] of [['/rollback', {}], ['/sweep', {}], ['/settings', { enabled: true }], ['/propose', { model: 'fixture/scripted' }]]) {
+    assert.equal((await f.req(suffix, body, match(first))).status, 412, suffix);
+    assert.equal((await f.req()).value.revision, current.revision);
+  }
+  assert.equal((await f.req('/settings', {}, { 'If-Match': '*' })).status, 400);
+  assert.equal(calls, 0);
+  assert.match(current.revision, /^[a-f0-9]{64}$/);
+  assert.equal((await f.req('/preview', {})).value.revision, current.revision);
+  const started = await f.req('/propose', { model: 'fixture/scripted' }, match(current));
+  assert.equal(started.status, 202);
+  const done = await settled(f), body = { proposalId: done.proposal.id };
+  assert.equal(calls, 1);
+  for (const suffix of ['/proposal/apply', '/proposal/reject', '/cancel']) {
+    assert.equal((await f.req(suffix, suffix === '/cancel' ? {} : body, match(started.value))).status, 412, suffix);
+  }
+  const ready = (await f.req()).value;
+  assert.equal((await f.req('/proposal/apply', body, match(ready))).status, 200);
+  assert.equal((await f.req('/rollback', {})).status, 200);
+});
+
+test('manual reflection cannot start from a stale model and budget after the login check', async (t) => {
+  const started = Promise.withResolvers(), slow = Promise.withResolvers();
+  let calls = 0;
+  const f = await server(t, () => { calls++; return f.completion(); });
+  const catalog = f.auth.listModels();
+  f.auth.listModels = () => { started.resolve(); return slow.promise; };
+  const saved = await f.req('/settings', { reflectionModel: 'fixture/scripted' });
+  assert.equal(saved.status, 200);
+  const post = f.req('/propose', {});
+  await started.promise;
+  try { assert.equal((await f.req('/settings', { reflectionModel: null })).status, 200); }
+  finally { slow.resolve(catalog); }
+  assert.equal((await post).status, 412);
+  assert.equal(calls, 0);
+});
+
+test('removing a project refuses a reflection owned by a different service and stale handles cannot recreate deleted history', async (t) => {
+  const f = fixture(t); f.team();
+  const slow = Promise.withResolvers();
+  const dream = f.registry.dreaming(f.project.id, { completeReflection: () => slow.promise });
+  const dir = path.join(f.dataDir, 'projects', f.project.id);
+  f.onClose(() => dream.close());
+  const pending = dream.propose({ model: 'fixture/scripted' });
+  const result = f.completion();
+  try {
+    for (const deleteHistory of [false, true]) assert.throws(() => f.registry.removeProject(f.project.id, { deleteHistory }), { status: 409 });
+  } finally { slow.resolve(result); await pending; }
+  f.registry.removeProject(f.project.id, { deleteHistory: true });
+  assert.throws(() => dream.configure({ enabled: true }), { status: 404 });
+  assert.equal(fs.existsSync(dir), false);
+});

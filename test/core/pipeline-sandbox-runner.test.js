@@ -276,3 +276,35 @@ test('Low launch hardens only the disposable Scranton credential store', windows
   assertRunner(await f.request({ argv }).launch().done, exited(0));
   assert.deepEqual(fs.readdirSync(backups), first);
 });
+
+test('the macOS profile binds only an owned root, a private temp and the requested setup policy',
+  { skip: process.platform !== 'darwin' && 'requires the macOS profile runner' }, t => {
+    const f = fixture(t);
+    const profile = (mode, root = f.root, control = f.control) => f.run('seatbelt',
+      '--windows-mode', mode, '--root', root, '--control', control, '--state', f.dir);
+    for (const mode of ['low', 'strict']) {
+      const result = profile(mode);
+      assert.equal(result.status, 0);
+      assert.equal(result.stderr, '');
+      const policy = JSON.parse(result.stdout);
+      assert.equal(policy.protocol, 1);
+      assert.match(policy.check, /\(deny default\)/);
+      assert.match(policy.check, /\(deny network\*\)/);
+      assert.doesNotMatch(policy.check, /\(allow network\*\)/);
+      assert.ok(policy.check.includes(JSON.stringify(f.root)));
+      assert.ok(policy.check.includes(JSON.stringify(f.env.SCRANTON_CREDENTIALS_DIR)));
+      assert.ok(policy.check.includes('(param "SCRANTON_TEMP")'));
+      if (mode === 'strict') assert.equal(policy.setup, null);
+      else assert.match(policy.setup, /\(allow network\*\)/);
+    }
+    const invalid = [profile('other'), profile('low', f.dir), profile('strict', f.control), profile('low', f.root, f.root)];
+    fs.renameSync(f.root, f.root + '.original');
+    fs.mkdirSync(f.root);
+    fs.copyFileSync(path.join(f.root + '.original', marker), path.join(f.root, marker));
+    invalid.push(profile('low'));
+    for (const r of invalid) {
+      assert.notEqual(r.status, 0);
+      assert.equal(r.stdout, '');
+      assert.equal(r.stderr, '');
+    }
+  });

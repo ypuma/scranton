@@ -101,14 +101,14 @@ test('CLI dreaming no longer reads learned Team caps and closes opened files', a
   let reads = 0;
   t.mock.method(fs, 'openSync', function (file, ...args) {
     if (file === path.join(f.dreamDir, 'state.json')) {
-      if (++reads === 3) throw Error('Optional policy unavailable');
+      if (++reads === 2) throw Error('Unexpected second read of project memory');
       const fd = open.call(this, file, ...args); opened.add(fd); return fd;
     }
     return open.call(this, file, ...args);
   });
   t.mock.method(fs, 'closeSync', function (fd) { opened.delete(fd); return close.call(this, fd); });
   const result = await f.run();
-  assert.equal(reads, 2, 'cancellation and context are read; the learned policy is never consulted');
+  assert.equal(reads, 1, 'only context is read, idle cancellation and Team policy need no state read');
   assert.equal(result.config.maxFailedCycles, 12);
   assert.match(result.threadContext, /Project memory/);
   assert.equal(opened.size, 0);

@@ -11,7 +11,7 @@ The design and all evidence are in `.scratch/pipeline-native-sandbox/DESIGN.md`.
 - `scranton` is the default for NEW runs: engine config, the CLI demo, HTTP and the UI.
 - If it is unavailable, a run fails closed with an actionable reason. There is NO automatic fallback to Docker, host, or another Windows mode.
 - Host is never chosen implicitly any more. It always needs an explicit `trustHost:true`. Demo runs are the only exemption (see §6).
-- This release enables it on Windows only. On macOS and Linux it reports unavailable, with reason `Scranton sandbox for Pipeline is available on Windows only in this version`. Do not wire seatbelt or bwrap launching for Pipeline yet.
+- Windows uses the token helper, macOS uses Seatbelt, and Linux uses bubblewrap. The `windowsMode` name is retained for compatibility across platforms. On macOS and Linux, checks always run offline. Only setup commands with `network:true` in low mode can connect.
 
 ## 2. Windows sub-modes (same names and defaults as Team)
 - `windows_mode` / `windowsMode` is `low` (the default, like Team's `createSandbox` default) or `strict`.
@@ -28,7 +28,7 @@ The design and all evidence are in `.scratch/pipeline-native-sandbox/DESIGN.md`.
 - Never label or relabel anything except roots allocated through §4 `allocate`.
 
 ## 3. Runner binding
-- The runner is a Node script, `tools/pipeline-sandbox.js` (new).
+- Windows and macOS use the Node runner, `tools/pipeline-sandbox.js`. Linux calls bubblewrap directly.
 - The engine finds it ONLY through the env var `SCRANTON_PIPELINE_NATIVE_COMMAND`: a JSON array of absolute paths, `[nodeExe, scriptPath]`.
   - The supervisor sets it for every engine child: `[process.execPath, <package root>/tools/pipeline-sandbox.js]`. This is analogous to the completion binding in `src/core/pipeline-command.js`.
   - Missing, invalid, non-absolute or nonexistent → native unavailable, reason `runner_missing`.
@@ -45,10 +45,12 @@ Invocation: `argv = <binding> + [verb, ...flags]`. Every verb takes `--protocol 
 |---|---|---|
 | `probe` | `--windows-mode low\|strict --scratch ABS_DIR` | `{"protocol":1,"available":bool,"backend":"low-integrity"\|"appcontainer"\|null,"windows_mode":"low"\|"strict","check_network":"allow"\|"none"\|null,"setup_network_allowed":bool,"reason":string\|null}` |
 | `allocate` | `--path ABS` | `{"protocol":1,"path":ABS,"marker":".scranton-sandbox-owned"}` |
+| `seatbelt` | `--root ABS --control ABS --state ABS --windows-mode low\|strict` | `{"protocol":1,"check":PROFILE,"setup":PROFILE_OR_NULL}` on macOS, up to 64 KiB |
 | `exec` | `--request ABS_FILE` | none from the runner; stdout/stderr are the TOOL's streams (see below) |
 | `recover` | `--record ABS_FILE` | `{"protocol":1,"recovered":bool}` with optional `warning` as below |
 
-- **`probe`:**
+- **macOS** uses only `allocate` and `seatbelt`. The latter checks ownership with a host-side proof, the root inode and a protected marker, and rejects links, ambiguous paths or credential overlap. The profile binds the workspace, control folder and state. A private, per-invocation `SCRANTON_TEMP` parameter must lie inside the control folder. The check profile blocks networking, and strict returns no setup-network profile. The engine validates the response, checks workspace identity even on a cache hit and owns every command. See [policy and limits](../docs/ISOLATION.md#pipeline-check-and-setup-isolation).
+- **`probe` (Windows):**
   - Runs a REAL canary in a fresh owned root under `--scratch` (a host-only dir the caller supplies): a write inside succeeds; an overwrite of a sibling file outside fails with its bytes unchanged.
   - For `strict` it also checks that a TCP connect to a runner-owned 127.0.0.1 listener fails. A positive host control proves the listener is reachable.
   - Cleans up afterwards. Exits 0 whether or not native is available. A nonzero exit or bad JSON means unavailable with a bounded reason.
@@ -121,7 +123,7 @@ Invocation: `argv = <binding> + [verb, ...flags]`. Every verb takes `--protocol 
 
 ## 7. UI (`visualizer/**`)
 - **Form:** the Pipeline form `name="pf-sandbox"` radios are "Scranton sandbox" (new, first, default), "Docker" and "Host".
-  - With Scranton selected, show a checkbox "Block network (strict)", which maps to `windowsMode:'strict'`. Hint: "Checks and setup run without network; tools must be readable by Windows app containers." Low hint: "Writes stay in the run workspace; network is not blocked."
+  - With Scranton selected, show a checkbox "Block network (strict)", which maps to `windowsMode:'strict'`. On macOS and Linux explain offline checks and per-command opt-in for setup in low mode. Windows hint: "Checks and setup run without network; tools must be readable by Windows app containers." Low hint: "Writes stay in the run workspace; network is not blocked."
   - Show availability and the reason per mode. Block Start when the selected mode is unavailable, and never switch the radio silently.
   - Keep the Docker image/build controls for Docker and the host warning/trust for Host.
   - Strict plus a "needs network" setup shows a plain explanation, and saved setup choices are kept.
@@ -133,7 +135,6 @@ Invocation: `argv = <binding> + [verb, ...flags]`. Every verb takes `--protocol 
 - **Docs:** `.enma/pipeline-contract.md` (sandbox section), `docs/PIPELINE.md`, `docs/CONTROL.md`, `docs/ISOLATION.md`, `docs/DESKTOP.md`, `engine/README.md`, `engine/docs/ARCHITECTURE.md`, and root `README.md` (German, "Sandbox" for Pipeline). Each states the low/strict differences honestly (network, reads), Windows-only, no state mount, and that Docker is needed for network setup in strict.
 
 ## 9. Not in this release (follow-ups, named in the docs)
-- macOS and Linux Pipeline native.
 - An `internetClient`-style capability for strict setup.
 - Re-acknowledging trust for old host runs.
 - A typed helper exit channel instead of exit 125.

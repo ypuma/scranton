@@ -293,5 +293,5 @@ test('older Pipeline metadata does not claim a numeric engine allowance', () => 
 });
 test('the budget mode option leaves room for the select arrow', () => {
   const drawer = fs.readFileSync(new URL('../../visualizer/src/context/context-drawer.jsx', import.meta.url), 'utf8');
-  assert.match(drawer, /\{ value: 'percent', label: 'Share of the context window \(%\)' \}/);
+  assert.match(drawer, /\{ value: 'percent', label: 'Window share \(%\)' \}/);
 });

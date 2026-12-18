@@ -76,13 +76,21 @@ scranton pipeline "Fix the failing test" [--workspace DIR] [--check "test=npm te
 scranton pipeline "Fix the failing test" --data DIR --project ID [--chat ID]
 ```
 
-Without `--project`, the CLI uses the project that holds the current folder (or `--workspace DIR`) in the desktop app's data folder, and registers the folder as a project the first time, so the run also shows in the app. A folder that contains registered projects is refused. With `--data DIR --project ID` it uses that Registry project. It starts a project chat, or continues an existing one with `--chat ID`. It prints model calls, edits and check results as they happen. It shows the plan and the delivery diff and asks for approval; type feedback instead of `y` to reject with that comment. `--yes` approves both gates and is required without a terminal. `--patch` keeps the result as a patch file instead of applying it. Checks come from `--check ID=COMMAND` (repeatable) or from detection; without checks the result is not test-verified. Models default to the Planner (planner), Developer (implementer) and QA Tester (reviewer) settings. Checks run in the Scranton sandbox (bubblewrap on Linux). On macOS, use `--sandbox host --trusted-host` (or Docker) until a native check sandbox exists there. Ctrl+C cancels the run.
+Without `--project`, the CLI uses the project that holds the current folder (or `--workspace DIR`) in the desktop app's data folder, and registers the folder as a project the first time, so the run also shows in the app. A folder that contains registered projects is refused. With `--data DIR --project ID` it uses that Registry project. It starts a project chat, or continues an existing one with `--chat ID`. It prints model calls, edits and check results as they happen. It shows the plan and the delivery diff and asks for approval; type feedback instead of `y` to reject with that comment. `--yes` approves both gates and is required without a terminal. `--patch` keeps the result as a patch file instead of applying it. Checks come from `--check ID=COMMAND` (repeatable) or from detection; without checks the result is not test-verified. Models default to the Planner (planner), Developer (implementer) and QA Tester (reviewer) settings. Checks run in the Scranton sandbox by default, using Seatbelt on macOS and bubblewrap on Linux. Ctrl+C cancels the run.
 
 ## Check and setup sandboxes
 
-New Pipeline runs default to Scranton's native sandbox for checks and setup, on Windows and Linux. On Linux, checks run under bubblewrap without network and see only the run's private workspace as writable; credential folders and other chats are hidden ([details](../ISOLATION.md#pipeline-check-and-setup-isolation)). On Windows, default `low` leaves networking on and ordinary Medium-integrity Windows files readable. `strict` blocks networking for checks and setup and permits only reads accessible to the AppContainer. If setup needs networking but checks must stay offline, explicitly select Docker. Docker has its own image, built locally using **Build sandbox image**. Only Docker mounts `/workspace/.pipeline`; native setup outputs stay in the working folder. An unavailable selected mode stops the launch. Explicit trust is required for real host runs; host mode is not OS isolation.
+New Pipeline runs default to the native sandbox. An unavailable mode stops the launch. The run details show the backend and network policy that actually ran.
 
-Remaining work includes native macOS support, a Strict setup network capability, renewed trust confirmation for old host runs, clearer typed helper errors instead of Exit 125, and less relabeling work for large folders. Read the full [sandbox limits](../ISOLATION.md#pipeline-check-and-setup-isolation).
+| System | Default checks | Setup |
+|---|---|---|
+| macOS with Seatbelt | Offline | Only commands marked **needs network** can connect. **Block network (strict)** keeps every command offline. |
+| Linux with bubblewrap | Offline | Same network choices as macOS. |
+| Windows with the helper | Low integrity allows network access and reading ordinary user files | Strict uses AppContainer for both checks and setup and blocks all networking. Choose Docker if only setup needs network access. |
+
+On a Mac, Scranton tests access to a temporary project and a local listener before starting. The sandbox uses a clean temporary home for each command. Keep dependencies in the workspace. Tools installed only in a personal home directory may be unavailable.
+
+Docker uses its own locally built image. Only Docker mounts `/workspace/.pipeline`. Real host runs require explicit trust and execute with your user rights. Read the [sandbox limits](../ISOLATION.md#pipeline-check-and-setup-isolation).
 
 ## Evidence and optional guidance
 

@@ -219,10 +219,15 @@ def test_status_and_events(fake, monkeypatch):
     directory = fake / good.run_id
     ready = [r["data"] for r in _rows(directory / "events.jsonl") if r["type"] == "sandbox_ready"]
     assert ready == [{k: good.sandbox[k] for k in ("mode", "backend", "windows_mode", "check_network")}]
-    monkeypatch.delenv(native.BINDING)
     assert good.pending
-    failed = resume(directory, gate="plan", digest=good.pending["digest"], decision="approve")
-    assert failed.status == "failed" and failed.failure["code"] == "sandbox_failed"
+    args = {"gate": "plan", "digest": good.pending["digest"], "decision": "approve"}
+    with monkeypatch.context() as patch:
+        patch.delenv(native.BINDING)
+        retry = resume(directory, **args)
+    assert retry.status == "awaiting_approval" and retry.failure["code"] == "sandbox_failed"
+    assert retry.pending == good.pending and retry.usage == good.usage
+    assert not [r for r in _rows(directory / "events.jsonl") if r["type"] == "gate_decided"]
+    assert resume(directory, **args).status == "succeeded"
     errors = [r["data"] for r in _rows(directory / "events.jsonl") if r["type"] == "sandbox_failed"]
     assert len(errors) == 1 and errors[0]["message"].startswith("runner_missing:")
 
@@ -249,3 +254,22 @@ def test_previous_config_digest_and_terminal_resume(tmp_path, mode, digest):
     assert stored
     write_status(tmp_path, stored.model_copy(update={"status": "succeeded", "pending": None}))
     assert resume(tmp_path, trust_host=(mode == "host")).status == "succeeded"
+
+
+@pytest.mark.parametrize(("data", "ok"), [
+    (b'{"protocol":1}', True),
+    (b'{"protocol":1}'.ljust(8192), True),
+    (b'{"protocol":1}'.ljust(8193), False),
+    (b'noise\n{"protocol":1}', False),
+    (b'{"protocol":1,"info":"\xff"}', False),
+])
+def test_control_reads_only_complete_utf8_stdout(tmp_path, monkeypatch, data, ok):
+    script = tmp_path / "adapter.py"
+    script.write_text("import sys\nsys.stderr.buffer.write(b'notice ' * 10000)\nsys.stdout.buffer.write(" + repr(data) + ")")
+    monkeypatch.setattr(native, "binding", lambda: [sys.executable, str(script)])
+    if ok:
+        assert native._control("probe", cwd=tmp_path) == {"protocol": 1}
+    else:
+        with pytest.raises(EngineError) as caught:
+            native._control("probe", cwd=tmp_path)
+        assert caught.value.code == "sandbox_failed"

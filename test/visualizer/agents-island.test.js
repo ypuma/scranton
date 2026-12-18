@@ -23,8 +23,7 @@ async function island(t) {
   const store = createAgentsStore({ getControl: () => ({ gates: { on: true } }), confirm: (c) => confirms.push(c), timers: { setTimeout: () => 0, clearTimeout() {} } });
   await act(async () => { mountAgents(host('agents'), { store }); });
   const run = (fn) => act(async () => { await fn(); await sleep(30); });
-  store.render();
-  await run(() => sleep(10));
+  await run(() => store.render());
   await run(() => store.open());
   return { store, run, confirms, act };
 }
@@ -35,6 +34,7 @@ test('rows, then the prompt editor in its row; a dictated text reaches the store
   const rows = [...document.querySelectorAll('#agents-list [data-row]')];
   assert.deepEqual(rows.map((r) => r.dataset.row), ['dwight', 'oscar']);
   assert.equal(rows[0].querySelector('[data-part="keywords"]').getAttribute('aria-label'), 'Keywords TASK_COMPLETE, BLOCKED');
+  assert.deepEqual(rows.map(r => r.querySelector('[data-part="id"]')?.textContent), ['id dwight', 'id oscar'], 'copyable CLI ids have their own line');
   assertSameNode(document.activeElement, rows[0].querySelector('[data-part="edit"]'), 'the first row takes the focus once the list is there');
 
   await d.run(() => rows[0].querySelector('[data-part="edit"]').click());
@@ -42,7 +42,7 @@ test('rows, then the prompt editor in its row; a dictated text reaches the store
   assert.equal(rows[0].querySelector('#prompt-panel') !== null, true, 'the editor opens inside its row');
   assert.equal(text.value, '# Dwight\n[TASK_COMPLETE]');
   assert.equal(text.maxLength, 32768, 'the limit dictation reads');
-  assert.ok(document.querySelector('[data-dictate="prompt-text"]'), 'the mic host is there for dictation.js');
+  assert.equal(document.querySelector('[data-dictate="prompt-text"]')?.hidden, true, 'the mic host is there for dictation.js');
   assertSameNode(document.activeElement, text, 'the text has focus');
 
   // as dictation.js inserts a transcript: the element's own setter, then an input event
@@ -67,7 +67,7 @@ test('settings of a gate and New agent: their fields, the instruction with its m
   assert.equal($('settings-identity').missing, true, 'a built-in agent keeps its name and keywords');
   assert.match($('settings-model').el.textContent, /Automatic/);
   assert.equal($('settings-instruction').value, 'Review it.');
-  assert.ok(document.querySelector('[data-dictate="settings-instruction"]'));
+  assert.equal(document.querySelector('[data-dictate="settings-instruction"]')?.hidden, true);
   await d.run(() => $('settings-instruction').input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
   assert.equal($('settings-panel').missing, true, 'nothing changed, so Escape closes the form at once');
   assert.equal(document.querySelector('#agents dialog').open, true, 'and the drawer stays');
@@ -76,7 +76,7 @@ test('settings of a gate and New agent: their fields, the instruction with its m
   assert.equal($('create-title').textContent, 'New gate agent');
   assertSameNode(document.activeElement, $('create-id').input, 'the id has focus');
   assert.deepEqual(['read', 'grep', 'find', 'ls', 'bash'].map((tool) => $(`create-tool-${tool}`).checked), [true, true, true, true, true]);
-  assert.ok(document.querySelector('[data-dictate="create-instruction"]'));
+  assert.equal(document.querySelector('[data-dictate="create-instruction"]')?.hidden, true);
   const id = $('create-id').input;
   await d.run(() => {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(id, 'oscar');

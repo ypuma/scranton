@@ -4,6 +4,7 @@
 // run_started.roles the first time a run uses it.
 import { isFailKeyword, displayName, roleTitle, roleDescription, theName, humanNeeded, roleView, workflowOf, gateView, workflowText, stepNames, settledStatus } from './state.js';
 import { formatTokens, formatCost, plural, stripBidi } from './format.js';
+import { resultLabel, tracked } from './tool-results.js';
 import { statusTone } from './status-tone.js';
 
 // a column count from which the row needs more room than a single gate stage did
@@ -57,6 +58,8 @@ function cardView(s, id, cols, names) {
   // and the totals, opened every part, labelled. A gate result already names the keyword.
   const keyword = hasRun && a?.lastKeyword && !g ? a.lastKeyword : '';
   const t = hasRun ? a?.totals : null;
+  const cost = s?.execution?.simulated ? 'Demo' : formatCost(t?.cost ?? 0);
+  if (status === 'done' && activity === 'Done for this run' && keyword) activity = keyword.toLowerCase().replace(/_/g, ' ');
   return {
     id, name,
     // what the agent does, in full, is a hover away
@@ -66,10 +69,11 @@ function cardView(s, id, cols, names) {
     gate: g ? { result: g.result, verdict: `${GATE_GLYPH[g.result] ?? ''} ${g.label}`, where, title: [g.label, g.keyword, where].filter(Boolean).join(' · ') } : null,
     activity: g ? '' : activity || '',
     // nothing to tell before the first run
-    more: Boolean(t?.runs),
+    more: Boolean(t?.runs || tracked(a?.lastTool)),
     keyword: keyword ? { parts: keywordParts(keyword), bad: Boolean(isFailKeyword(s, id, keyword) || a.lastExitCode) } : null,
-    tool: hasRun && a?.lastTool ? { name: a.lastTool.tool, detail: a.lastTool.detail } : null,
-    figures: t ? [plural(t.runs, 'run'), `${formatTokens(t.input + t.output)} tok`, formatCost(t.cost)] : ['0 runs', '0 tok', formatCost(0)],
+    tool: hasRun && a?.lastTool ? { name: a.lastTool.tool, detail: tracked(a.lastTool)
+      ? [a.lastTool.detail, resultLabel(a.lastTool.result)].filter(Boolean).join(' · ') : a.lastTool.detail } : null,
+    figures: t ? [plural(t.runs, 'run'), `${formatTokens(t.input + t.output)} tok`, cost] : ['0 runs', '0 tok', cost],
   };
 }
 

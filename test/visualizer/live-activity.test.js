@@ -12,8 +12,9 @@ import {
   liveTails, parseUsage, foldCalls, boardSummary, agentsSummary, railMode, parseRailChoice, liveLine, LIVE_STALE_MS, TAIL_MAX, NO_REASONING,
   BOARD_COLUMNS,
 } from '../../visualizer/public/js/activity-model.js';
-import { chartModel, niceStep, shortTime, usageFigures, BANDS_MAX, TABLE_ROWS_MAX } from '../../visualizer/public/js/usage-chart.js';
+import { chartModel, niceStep, shortTime, usageFigures, budgetFigures, BANDS_MAX, TABLE_ROWS_MAX } from '../../visualizer/public/js/usage-chart.js';
 import { initialState as serverState, reduce as serverReduce } from '../../src/core/state.js';
+import { createTeamJournal } from '../../visualizer/public/js/team-journal.js';
 import { CHAT_EVENT_TYPES } from '../../visualizer/public/js/chat-adapter-team.js';
 import { parseRuns } from '../../visualizer/public/js/scope.js';
 import { parseStatus, parsePlan, parseRunDoc, parseRunList } from '../../visualizer/public/js/pipeline-model.js';
@@ -159,8 +160,11 @@ test('agent_usage is no Activity-log row or conversation event; zero reports sti
   assert.equal(s.log.length, before, 'no row');
   assert.equal(s.applied, state.applied + 1, 'but a known event');
   assert.equal(CHAT_EVENT_TYPES.has('agent_usage'), false, 'the page does not buffer it, so it never counts against CHAT_EVENTS_MAX');
-  const main = readFileSync(new URL('../../visualizer/public/js/main.js', import.meta.url), 'utf8');
-  assert.match(main, /if \(CHAT_EVENT_TYPES\.has\(event\.type\)\) \{\s*liveEvents\.push\(event\);/, 'only conversation events are kept');
+  const journal = createTeamJournal();
+  const version = journal.version();
+  journal.append({ type: 'agent_usage', agent: 'dwight', instanceId: 'dwight-m1' }, state, s);
+  assert.equal(journal.version(), version);
+  assert.deepEqual(journal.events(), []);
   // a flood of them evicts nothing from the bounded log
   for (let i = 0; i < LOG_SIZE + 50; i += 1) s = reduce(s, e(...usage('dwight', 'm1', { input: 1, output: 1, cost: 0 })));
   assert.equal(s.log[0].seq, state.log[0].seq);
@@ -456,6 +460,7 @@ test('pipeline board: every rule of contract section 5, from stepsDone', () => {
   // 3: the run stopped -> the step in flight is blocked, with the precise word
   assert.deepEqual(pcols(prun({ status: 'suspended' }, { stepsDone: ['s1'] })).blocked, ['s2:suspended']);
   const failed = pipelineBoard(prun({ status: 'failed', failure: { failure_class: 'checks', code: 'x', message: 'unit failed twice' } }, { stepsDone: ['s1'] }));
+  assert.equal(failed.notice.text, 'The run failed.');
   assert.deepEqual(failed.columns[3].cards.map((c) => [c.id, c.state, c.reason, c.loud]), [['s2', 'failed', 'unit failed twice', true]]);
 
   // 1: delivered -> done; reviewed but not delivered stays in review
@@ -923,4 +928,100 @@ test('serial JSON tails use only the exact active role/milestone identity withou
   ]);
   assert.equal(role(state, 'michael').text.body, 'The report.', 'Michael keeps the unscoped identity');
   assert.deepEqual(state.instances, {});
+});
+
+test('settled ledger usage wins over a stale status estimate, and outstanding reservations stay separate', () => {
+  const usage = parseUsage({
+    input: 400, output: 100, calls: 2, cost: null, cachedInput: 175, budgetTokens: 1325, reservedTokens: 1000,
+    estimatedCalls: 1, reservedCalls: 1, maxTotalTokens: 2000, maxCalls: 9, series: [], byAgent: {},
+  });
+  const u = pipelineRunView({ run: prun({}, { usage }) }).usage;
+  assert.equal(u.run.tokens, 500);
+  assert.equal(u.run.cost, null);
+  assert.equal(u.run.calls, 2);
+  assert.deepEqual(u.budget, { charged: 1325, cached: 175, reserved: 1000, pending: 1, estimated: 1, maxTokens: 2000, maxCalls: 9 });
+});
+
+test('budget figures preserve actual overruns, reserves and missing caps independently of the cost chart', () => {
+  const usage = { run: { calls: 33 }, budget: { charged: 1492000, reserved: 40000, pending: 1, cached: 800000, estimated: 2, maxTokens: 1500000, maxCalls: 40 } };
+  const b = budgetFigures(usage);
+  assert.equal(b.remaining, 8000);
+  assert.equal(b.settled, 1452000);
+  assert.equal(b.average, 44000);
+  assert.equal(b.calls, 34);
+  assert.equal(b.freeCalls, 6);
+  assert.equal(b.over, 0);
+  assert.ok(b.usedWidth + b.reservedWidth > 99 && b.usedWidth + b.reservedWidth < 100);
+  const larger = budgetFigures({ ...usage, budget: { ...usage.budget, charged: 1600000 } });
+  assert.equal(larger.over, 100000);
+  assert.equal(larger.remaining, 0);
+  assert.equal(larger.usedWidth + larger.reservedWidth, 100);
+  const missing = budgetFigures({ run: { calls: 0 }, budget: { ...usage.budget, maxTokens: null, maxCalls: null, charged: 40000 } });
+  assert.equal(missing.average, null);
+  assert.equal(missing.remaining, null);
+  assert.equal(missing.freeCalls, null);
+  const zero = budgetFigures({ ...usage, budget: { ...usage.budget, maxTokens: 0 } });
+  assert.equal(zero.remaining, 0);
+  assert.equal(zero.over, usage.budget.charged);
+  assert.ok(Number.isFinite(zero.usedWidth) && Number.isFinite(zero.reservedWidth));
+  assert.equal(budgetFigures({ run: { calls: 1 } }), null);
+});
+
+test('a chat with only partial pricing never shows that subtotal as the total cost', () => {
+  const usage = parseUsage({ input: 10, output: 5, cost: null, budgetTokens: 15, calls: 1, byAgent: {}, series: [] });
+  const list = parseRunList({ active: null, runs: [{ runId: 'aaaaaaaa', status: 'succeeded', usage: { tokens: 2000, cost: 0.02 } }, { runId: 'abc123def456', status: 'running' }] });
+  const u = pipelineRunView({ run: prun({}, { usage }), list }).usage;
+  assert.equal(u.chat.tokens, 2015);
+  assert.equal(u.chat.cost, null);
+});
+
+test('the run view shows the next provider attempt without showing failed text or server diagnostics', () => {
+  const { state } = working();
+  const line = retry => {
+    const raw = LIVE();
+    raw.instances['angela-m1'].retry = retry;
+    return teamAgents(state, parseLive(raw).instances).find(item => item.id === 'angela-m1');
+  };
+  const time = new Date(2026, 9, 2, 13, 14, 15).toISOString();
+  const retry = { attempt: 3, until: time, reason: 'rate_limit' };
+  const row = line(retry);
+  assert.match(row.line, /Rate limit.*3.*13:14:15/);
+  assert.equal(row.text, null);
+  assert.equal(line({ ...retry, reason: 'SECRET' }).line, 'Writing');
+  assert.equal(line({ ...retry, until: 'not a time' }).line, 'Writing');
+  assert.equal(line({ ...retry, attempt: 27 }).line, 'Writing');
+});
+
+test('simulated calls inform the demo chart without inflating the real chat total', () => {
+  const { e, state } = started([lane('dwight', 'm1')]);
+  const s = add(state, e, [usage('dwight', 'm1', { input: 300, output: 100, cost: 0.03 })]);
+  const runs = parseRuns({ runs: [
+    { runId: 'earlier', usage: { tokens: 1000, cost: 0.1 } },
+    { runId: 'sample', simulated: true, usage: { tokens: 2000, cost: 4 } },
+  ] });
+  const a = teamRunView({ state: s, runs });
+  assert.equal(a.usage.chat.tokens, 1400);
+  assert.equal(a.usage.chat.cost, 0.13);
+  assert.equal(a.usage.chat.of, 2);
+  const b = teamRunView({ state: { ...s, execution: { simulated: true } }, runs });
+  assert.equal(b.usage.run.tokens, 400);
+  assert.equal(b.usage.simulated, true);
+  assert.equal(b.usage.chat.tokens, 1000);
+  assert.equal(b.usage.chat.of, 1);
+  assert.equal(usageFigures(b.usage).cost, 'Demo');
+});
+
+test('Pipeline sample calls stay out of settled model usage on live and archived turns', () => {
+  const list = parseRunList({ runs: [
+    { runId: 'earlier1', usage: { tokens: 1000, cost: 0.1 } },
+    { runId: 'sample12', simulated: true, usage: { tokens: 2000, cost: 4 } },
+  ] });
+  const a = pipelineRunView({ run: prun(), list });
+  assert.equal(a.usage.chat.tokens, 15200);
+  assert.equal(a.usage.chat.of, 2);
+  const b = pipelineRunView({ run: prun({ simulated: true }), list });
+  assert.equal(b.usage.run.tokens, 14200);
+  assert.equal(b.usage.chat.tokens, 1000);
+  assert.equal(b.usage.chat.of, 1);
+  assert.equal(usageFigures(b.usage).cost, 'Demo');
 });

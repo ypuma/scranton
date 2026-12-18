@@ -205,8 +205,8 @@ test('Open again: only for an active session with an address, and only its id is
 });
 
 test('every accounts and models request sends X-Scranton-Client (the server answers 403 without it)', async () => {
-  const src = ['accounts-panel.js', 'accounts-store.js', 'model-picker-store.js'].map((f) => readFileSync(new URL(`../../visualizer/public/js/${f}`, import.meta.url), 'utf8')).join('\n');
-  assert.equal(src.match(/\bfetch\(/g).length, 1, 'only getJson fetches; everything else goes through getJson / postJson');
+  const src = ['request.js', 'accounts-panel.js', 'accounts-store.js', 'model-picker-store.js'].map((f) => readFileSync(new URL(`../../visualizer/public/js/${f}`, import.meta.url), 'utf8')).join('\n');
+  assert.equal(src.match(/\bfetch\(/g).length, 1, 'only the shared request module fetches for getJson');
   const calls = [...src.matchAll(/\b(getJson|postJson)\('(\/api\/[^']+)'/g)].map((m) => [m[1], m[2]]);
   const urls = [...src.matchAll(/'(\/api\/(?:auth|models|providers)[^']*)'/g)].map((m) => m[1]);
   assert.deepEqual(calls.map(([, u]) => u).sort(), [...urls].sort(), 'no /api address is requested any other way');
@@ -365,8 +365,8 @@ test('the account texts name Scranton\'s own credentials and provider configurat
   for (const t of texts) assert.doesNotMatch(t, /\bpi\b|auth\.json|models\.json|credential store/);
   const drawer = readFileSync(new URL('../../visualizer/src/accounts/accounts-drawer.jsx', import.meta.url), 'utf8');
   assert.doesNotMatch(drawer, /\bpi's\b|\bpi default\b|auth\.json|models\.json|fake pi|via pi/);
-  assert.match(drawer, /Everything is stored with Scranton's credentials on this computer/);
-  assert.match(drawer, /Scranton adds it to Scranton's provider configuration/);
+  assert.match(drawer, /Sign-ins and API keys are stored with Scranton's credentials on this computer/);
+  assert.match(drawer, /Saving adds the selected models to Scranton's provider configuration/);
 });
 
 test('buildKey: trimmed key and provider only; errors never contain the key', () => {
@@ -429,7 +429,8 @@ test('buildProvider: one error per field in form order, at least one model, exac
   const base = { label: 'Local', id: 'local', baseUrl: 'http://127.0.0.1:8080/v1', api: 'openai-responses', key: SECRET };
   const field = (f, o) => buildProvider({ ...base, manual: 'm', ...f }, o).field;
   assert.equal(field({ label: ' ' }), 'label');
-  assert.equal(field({ label: 'x'.repeat(65) }), 'label');
+  assert.equal(field({ label: 'x'.repeat(120) }), undefined);
+  assert.equal(field({ label: 'x'.repeat(121) }), 'label');
   for (const id of ['', 'a', 'Local', '1local', 'lo cal', 'local_', 'x'.repeat(33)]) assert.equal(field({ id }), 'id', id);
   assert.equal(field({}, { taken: ['local'] }), 'id', 'an id that is already a provider');
   assert.equal(field({ baseUrl: 'http://192.168.1.4/v1' }), 'baseUrl');
@@ -438,7 +439,7 @@ test('buildProvider: one error per field in form order, at least one model, exac
   assert.equal(field({ manual: '' }), 'models');
   assert.equal(field({ manual: 'ok, not\u0007ok' }), 'manual');
   assert.equal(buildProvider({ ...base, discovered: [{ id: 'a' }], checked: [] }).field, 'models', 'fetched but none checked');
-  assert.match(buildProvider({ ...base, manual: Array.from({ length: MODELS_MAX + 1 }, (_, i) => `m${i}`).join(',') }).error, /at most 100/);
+  assert.match(buildProvider({ ...base, manual: Array.from({ length: MODELS_MAX + 1 }, (_, i) => `m${i}`).join(',') }).error, /at most 256/);
   const discovered = parseDiscovered({ models: [{ id: 'a', contextWindow: 8192, maxTokens: 2048 }, { id: 'b' }, { id: 'c' }] }).models;
   const r = buildProvider({ ...base, discovered, checked: ['a', 'c', 'gone'], manual: ' c, d ,d  e' });
   assert.deepEqual(r, { body: {
@@ -569,4 +570,17 @@ test('a typed key is never retained: no storage, no logging, fields cleared once
   accounts.close();
   assert.deepEqual([accounts.snapshot().key, accounts.snapshot().provider], [null, null], 'closing the drawer clears both forms');
   assert.doesNotMatch(JSON.stringify(accounts.snapshot()), new RegExp(SECRET));
+});
+
+test('provider declaration and model selection support the server limits without silently dropping entries', async () => {
+  const { validateProvider } = await import('../../src/core/providers.js');
+  const label = 'A'.repeat(120);
+  const names = Array.from({ length: 256 }, (_, i) => String(i).padStart(256, 'x'));
+  const discovered = parseDiscovered({ models: names.map(id => ({ id })) }).models;
+  const form = buildProvider({ label, id: 'my-custom', baseUrl: 'https://example.com/v1', api: 'openai-responses', key: SECRET, checked: names, discovered });
+  const { key, ...definition } = form.body;
+  assert.equal(key, SECRET);
+  assert.equal(validateProvider(definition).models.length, 256);
+  const list = parseModels({ providers: [{ id: 'my-custom', label, signedIn: true, models: definition.models }] });
+  assert.deepEqual(list.providers[0].models.map(model => model.id), names);
 });

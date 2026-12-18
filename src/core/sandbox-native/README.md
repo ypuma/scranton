@@ -71,7 +71,7 @@ This labels existing entries Medium with No-Read-Up/No-Write-Up and inheritable 
 | --- | --- | --- |
 | Windows `low` (default) | Restricted primary token, admin SID deny-only plus LUA filtering, privileges stripped (Windows retains traversal privilege), Low integrity, suspended launch assigned to kill-on-close Job before resume, handle inheritance whitelist, optional Job memory/process/CPU limits and wall timeout. Owned worktree/temp get inheritable Low labels. | Not an exact filesystem allowlist: MIC blocks writes to Medium/High objects, but **other pre-existing Low-integrity locations remain writable**. Ordinary Medium files remain readable unless explicitly hardened. Network is allowed; `network:false` is rejected before launch. Not a VM or complete registry/device isolation. |
 | Windows `strict` | Zero-capability AppContainer (no network capabilities), restricted Low token and the same Job. Unique profile; only owned worktree/temp get profile-specific Modify ACEs. | Toolchains in Program Files/user installations may not execute; Node module realpath traversal can fail. No broad toolchain/ancestor grants are added. Network stays blocked even with the default `network:true`. `dispose()` removes profile ACEs/profile; an abrupt host crash can leave a profile/ACE needing recovery. Job descendants still die when the helper dies. |
-| macOS | Generated `/usr/bin/sandbox-exec` policy is deny-default: explicit process exec/fork, system-path reads, worktree/temp read/write, `/dev/null` writes, sysctl reads, same-sandbox signals/process info and named mach services. Explicit denies cover LaunchServices/launchd lookup and Apple Events plus credential/keychain reads. `network:false` denies `network*`; otherwise network is allowed. | **Native enforcement is unverified until tested on macOS**, including profile syntax, broker-escape probes and shell/git/node compatibility. Home-installed toolchains and host data outside allowed paths may be unreadable. Deprecated OS interface. Process-group cleanup is not a Job/PID namespace; detached descendants need native-host review. |
+| macOS | Seatbelt denies by default. It allows worktree and temp writes, system reads, same-sandbox signals, process information, a short list of services and metadata for exact ancestors. It blocks marker writes, private state, credentials, Apple Events and launch service lookups. Offline mode also denies network operations and mDNSResponder lookup. | The interface is deprecated. Personal toolchains may be inaccessible. Group cleanup covers ordinary background jobs. A process entering another group or session can survive. No memory, CPU or process-count quota. Verification covers specific operations on the tested Mac only. |
 | Linux | Generated bwrap argv requests read-only `/`, RW worktree/temp, private `/dev`, `/proc` and `/tmp`, user/PID/IPC/UTS namespaces, new session and die-with-parent. Empty tmpfs hides `/run` (including `/run/dbus/system_bus_socket`), `/run/user` and `$XDG_RUNTIME_DIR`; private `/tmp` hides host `.X11-unix` and temporary Wayland sockets. D-Bus/display/session/agent discovery environment is unset. Existing credentials get empty read-only mounts. `network:false` adds a network namespace. | **Native enforcement is unverified until tested on Linux**, including bwrap mount ordering, socket escape probes and tool compatibility. Requires usable bwrap/user namespaces (not installed automatically). General non-credential reads allowed. Special `/dev`/`/proc` mounts remain operational. Nonstandard broker sockets outside masked directories and abstract/IP services when network is enabled are not comprehensively isolated; unsetting discovery variables alone is not a security boundary. No Unix memory/process/CPU limits. |
 
 Windows labelling is not atomic: there is a TOCTOU window between the full-tree scan, the per-handle recheck and the label change. The helper refuses hard links/reparse points, opens final components without following reparse points and labels checked handles without automatic child propagation, but a concurrent host writer can still change ancestors or create a hard link after inspection. Keep these trees private and free of concurrent untrusted host writers.
@@ -90,7 +90,7 @@ node --test "test/core/sandbox-native/*.test.js"
 
 Alternatively run `cargo build --release --target-dir <absolute-project>/.scratch/sandbox-helper-target` from the helper crate. Desktop preparation builds the helper separately for its Windows target.
 
-The real Windows integration matrix uses cmd and PowerShell, and asserts explicit unavailability for installed Git Bash in Low mode. It checks inside/outside writes, protected credential reads, unisolated positive controls, git status/node, PID-specific descendant death on kill and timeout. Separate tests check strict network denial against a host-reachable local TCP endpoint and actual profile registry creation/removal, ACE cleanup, concurrent 256 KiB stdout/stderr, stdin, exact exit status, process-count enforcement, native/adapter network fail-closed and hardening restoration. The strict execution probe uses the Windows-supplied PowerShell; AppContainer execution of installed Git Bash/Node is not promised. macOS/Linux generated-policy tests run on Windows; native execution cases state their skip reason. These tests prove the exact policy text/argv, not OS enforcement. Native macOS/Linux enforcement remains unverified until the policies and broker escape attempts run on those hosts.
+The real Windows integration matrix uses cmd and PowerShell, and asserts explicit unavailability for installed Git Bash in Low mode. It checks inside/outside writes, protected credential reads, unisolated positive controls, git status/node, PID-specific descendant death on kill and timeout. Separate tests check strict network denial against a host-reachable local TCP endpoint and actual profile registry creation/removal, ACE cleanup, concurrent 256 KiB stdout/stderr, stdin, exact exit status, process-count enforcement, native/adapter network fail-closed and hardening restoration. The strict execution probe uses the Windows-supplied PowerShell; AppContainer execution of installed Git Bash/Node is not promised. Policy generation tests can run on a different OS. Only native execution exercises OS enforcement. See the Mac checks below. Linux still needs native verification.
 
 Earlier mutation negative controls replaced the adapter spawn with host spawn and made cmd/PowerShell/Git Bash boundary tests fail at outside-write denial (exit 0 instead of denied). Git Bash is now deliberately unavailable in Low mode rather than a boundary positive control. The independent credential-hardening test also fails at denied-read assertion with that bypass. The production spawn was restored before the final gate.
 
@@ -102,14 +102,62 @@ The orchestrator creates disposable owned checkout/temp roots, hardens Scranton 
 
 `scripts/prepare-desktop.mjs` builds and stages `scranton-sandbox-helper-<target>.exe` in `src-tauri/binaries` for Windows, and `src-tauri/tauri.conf.json` declares the helper sidecar. The desktop launcher supplies its packaged absolute path through `SCRANTON_SANDBOX_HELPER`. macOS uses the OS binary; Linux diagnoses a missing/unusable bwrap. No automatic helper installation or host fallback occurs.
 
+### macOS Team commands
+
+Team and Pipeline share the Seatbelt base rules in `seatbelt.js`. For Team, ancestor
+metadata lets Node resolve a private path. Manifests above the worktree appear
+absent unless explicitly granted. The worktree and temporary directory keep
+their own protected ownership markers. The adapter checks both roots on every
+launch. Use private directories. Path checks cannot prevent simultaneous changes
+by a separate host writer.
+
+Apple command shims get an already readable developer directory when available.
+The adapter can use Command Line Tools without granting access to an entire
+Xcode installation. By default npm uses a private cache and Git ignores global
+configuration. Explicit settings take precedence. HOME remains unchanged.
+A working Git binary does not imply access to the private orchestration repository.
+
+Shell tools set `trackCommand`. A watcher starts inside the sandbox in the same
+process group, with the read end of an unlinked FIFO. The parent holds the
+only writer. The payload receives its usual argument vector, descriptors and
+signal dispositions. A redirected background job may serve a later call in
+the same invocation. The watcher stops its group on timeout, cancellation,
+disposal or loss of the owner. A scoped process listing retires idle watchers
+after two samples. Process listings never select a signal target. If polling
+fails, the owner retains the writer until cleanup. Search executables and
+ordinary raw spawns do not use this watcher.
+
+Separate groups, sessions and loss of the watcher itself remain limitations.
+A separate session with redirected output can go undetected. Inherited open
+output has a bounded drain after cancellation. Scranton reports unconfirmed
+termination as incomplete cleanup, even when the stream closes later.
+
+On a Mac with Node on PATH, run the following from the source checkout. Both
+scripts also accept a path to a Scranton app bundle. Use its own
+`Contents/MacOS/scranton-node` when testing a bundle.
+
+```sh
+node --test test/core/sandbox-native/team-macos.test.js
+node evidence/verify-team-macos.mjs
+node evidence/bench-team-commands.mjs
+```
+
+The tests cover ordinary read/write grants and denials, loopback, local build
+tools, timeouts, group signals and abrupt owner death. The verifier uses a
+fresh project with a broken arithmetic function, scripted turns, three scoped
+decisions, a second private checkout for QA, integration and undo. The benchmark
+alternates a fixed `printf` with and without the watcher under the same policy.
+It reports launch latency, synchronous spawn time, event loop delay, process
+surveys, descriptor counts and surviving groups.
+
 ## Run-wide access grants
 
 The runtime supplies `extraRoots: () => [{path, mode, protected}]`; the callback is
 read on every spawn. Seatbelt adds read-only/read-write subpaths; bubblewrap adds
 `--ro-bind`/`--bind`, retaining credential/broker masks over broad ordinary grants.
 Explicit credential grants are applied after credential masks; Seatbelt exceptions
-cover only the approved credential subpaths. These generated policies have unit coverage;
-actual macOS/Linux execution still needs native-host verification. Nonexistent
+cover only the approved credential subpaths. The Mac tests exercise ordinary grants
+and credential masks. Linux mount behavior needs separate native verification. Nonexistent
 bind sources fail closed. A granted credential subpath may require native mount
 support beneath a masked ancestor; no broad credential unmasking fallback is used.
 

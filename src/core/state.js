@@ -1,4 +1,6 @@
+import { projectChanges } from '../../visualizer/public/js/project-changes.js';
 import { emptyUsage, foldUsage, amount } from './usage.js';
+import { matchResult, toolRef, tracked, UNKNOWN_RESULT } from '../../visualizer/public/js/tool-results.js';
 export const AGENT_IDS = ['michael', 'dwight', 'oscar', 'hank', 'angela'];
 // The Assistant runs task chats alone; it is built in but never part of a Team or Pipeline run.
 export const ASSISTANT_ID = 'pam';
@@ -47,9 +49,24 @@ const FINAL_STATUS = { success: 'finished', partial: 'finished', aborted: 'abort
 // Mailbox writes that start a new Developer cycle.
 const DWIGHT_CYCLE_KINDS = new Set(['task', 'bug_report', 'feedback']);
 
+function touch(inst, call) {
+  if (!call.targetFile || !['read', 'write', 'edit'].includes(call.tool)) return;
+  const file = { path: call.targetFile, kind: call.tool, ts: call.ts };
+  inst.touchedFiles = [file, ...(inst.touchedFiles ?? []).filter(f => f.path !== file.path)].slice(0, 8);
+}
+
+function closeTool(inst) {
+  if (tracked(inst?.lastTool) && !inst.lastTool.result) inst.lastTool.result = UNKNOWN_RESULT;
+}
+
 /** Pure reducer: state.json is always the fold of events.jsonl. Returns a new state. */
 export function reduce(state, event) {
-  const s = structuredClone(state);
+  return applyEvent(structuredClone(state), event);
+}
+
+// Only for an exclusively owned state during recovery. Live subscribers
+// can retain prior snapshots, so emitters continue to call reduce().
+export function applyEvent(s, event) {
   s.lastSeq = event.seq;
   s.updatedAt = event.ts;
   switch (event.type) {
@@ -119,14 +136,16 @@ export function reduce(state, event) {
       }
       break;
     case 'instance_started':
+      closeTool(s.instances[event.instanceId]);
       s.instances[event.instanceId] = { ...s.instances[event.instanceId], id: event.instanceId, agent: event.agent, milestoneId: event.milestoneId, sessionId: event.sessionId, worktree: event.worktree, sandbox: event.sandbox, status: 'thinking', activity: 'Thinking...', tool: null };
       break;
     case 'agent_tool': {
       const inst = s.instances[event.instanceId];
-      if (inst) {
-        inst.tool = { tool: event.tool, detail: event.detail, targetFile: event.targetFile ?? null, command: event.command ?? null, startedAt: event.ts };
+      if (inst && !(tracked(event) && inst.lastTool?.toolCallId === event.toolCallId)) {
+        inst.tool = { tool: event.tool, detail: event.detail, targetFile: event.targetFile ?? null, command: event.command ?? null,
+          startedAt: event.ts, ...toolRef(event) };
         inst.lastTool = { ...inst.tool, ts: event.ts };
-        if (event.targetFile && ['read', 'write', 'edit'].includes(event.tool)) inst.touchedFiles = [{ path: event.targetFile, kind: event.tool, ts: event.ts }, ...(inst.touchedFiles ?? []).filter(f => f.path !== event.targetFile)].slice(0, 8);
+        if (!tracked(event)) touch(inst, inst.lastTool);
       }
       break;
     }
@@ -157,7 +176,15 @@ export function reduce(state, event) {
       break;
     }
     case 'agent_status': {
-      if (s.instances[event.instanceId]) Object.assign(s.instances[event.instanceId], { status: event.status, activity: event.activity, tool: event.status === 'working' ? s.instances[event.instanceId].tool : null });
+      const inst = s.instances[event.instanceId];
+      if (inst) {
+        const result = matchResult(inst.lastTool, event);
+        if (result) {
+          inst.lastTool.result = result;
+          if (result.outcome === 'ok') touch(inst, inst.lastTool);
+        }
+        Object.assign(inst, { status: event.status, activity: event.activity, tool: event.status === 'working' ? inst.tool : null });
+      }
       const a = s.agents[event.agent];
       if (a) Object.assign(a, { status: event.status, activity: event.activity, updatedAt: event.ts });
       if (event.instanceId && a) {
@@ -167,6 +194,7 @@ export function reduce(state, event) {
       break;
     }
     case 'agent_finished': {
+      closeTool(s.instances[event.instanceId]);
       const a = s.agents[event.agent];
       if (a) {
         a.lastKeyword = event.keyword ?? null;
@@ -223,7 +251,7 @@ export function reduce(state, event) {
       setMilestone(s, event.milestoneId, event.status);
       s.activeMilestoneIds = s.activeMilestoneIds.filter((id) => id !== event.milestoneId);
       s.currentMilestoneId = s.activeMilestoneIds[0] ?? null;
-      for (const i of Object.values(s.instances)) if (i.milestoneId === event.milestoneId) { i.status = 'done'; i.tool = null; }
+      for (const i of Object.values(s.instances)) if (i.milestoneId === event.milestoneId) { closeTool(i); i.status = 'done'; i.tool = null; }
       s.breaker = 'closed';
       s.failedCycles = 0;
       break;
@@ -231,9 +259,10 @@ export function reduce(state, event) {
       s.reply = { from: event.from, kind: event.kind, text: event.text, ...(event.truncated ? { truncated: true } : {}) };
       break;
     case 'run_finished':
+      if (event.integrated) s.integrated = projectChanges(event.integrated);
       s.activeMilestoneIds = [];
       s.currentMilestoneId = null;
-      for (const i of Object.values(s.instances)) { i.status = 'done'; i.tool = null; }
+      for (const i of Object.values(s.instances)) { closeTool(i); i.status = 'done'; i.tool = null; }
       s.status = FINAL_STATUS[event.status] ?? 'finished';
       s.breaker = 'closed';
       s.failedCycles = 0;

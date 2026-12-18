@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { sleepSync, writeFileAtomicSync } from './util.js';
+import { commitRegistry, createRegistryLock } from './registry-lock.js';
+import { ID, validateId, key, within, canonical, workspacePaths } from './registry-paths.js';
+import { pipelinePending } from './pipeline-listing.js';
+export { validateId } from './registry-paths.js';
+import { sameFileIdentity } from './context/file-identity.js';
+import { writeFileAtomicSync } from './util.js';
 import { listRuns } from './thread.js';
-import { readRunLease, runOwnerStatus } from './run-lease.js';
-import { cleanupIsolationStorage } from './worktree.js';
+import { acquireRunLease, readRunLease, releaseRunLease, runOwnerStatus } from './run-lease.js';
+import { isolationRemovalTargets } from './worktree.js';
+import { commitRemoval, finishRemoval } from './removal.js';
 import { createDreaming } from './dreaming/index.js';
+import { createStorage as createDreamingStorage } from './dreaming/storage.js';
 import { createDreamingSources } from './dreaming-sources.js';
 import { createDreamingReflectionSources } from './dreaming-reflection-sources.js';
 
@@ -19,27 +26,16 @@ export function defaultDataDir(env = process.env, platform = process.platform, h
 }
 import { completeDreaming } from './dreaming-completion.js';
 
-const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const fail = (status, message) => Object.assign(new Error(message), { status });
 // Task chats live in this reserved scope: no project, no workspace, never listed among projects.
 export const TASKS = 'tasks';
 export const NOT_A_PROJECT = 'Task chats belong to no project; this is only available for projects';
-export function validateId(id) {
-  if (typeof id !== 'string' || !ID.test(id) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(id)) throw fail(400, 'Invalid ID');
-  return id;
-}
 function label(value, max, fallback) {
   value ??= fallback;
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\x00-\x1f\x7f]/.test(value)) throw fail(400, 'Invalid name or title');
   return value.trim();
 }
 export const derivedChatTitle = (request) => request.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim().slice(0, 60).toWellFormed() || 'New chat';
-const key = (p) => process.platform === 'win32' ? p.toLowerCase() : p;
-const within = (p, root) => key(p) === key(root) || key(p).startsWith(key(root) + path.sep);
-function canonical(p) {
-  if (fs.existsSync(p)) return fs.realpathSync.native(p);
-  return path.join(canonical(path.dirname(p)), path.basename(p));
-}
 function read(file, optional = false) {
   try {
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -60,55 +56,25 @@ export function forbiddenWorkspace(dir, dataDir) {
   return null;
 }
 
-export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.homedir(), 'Documents', 'Scranton', 'projects') } = {}) {
+export function createProjectRegistry({ dataDir, nonBlocking = false, projectsRoot = path.join(os.homedir(), 'Documents', 'Scranton', 'projects') } = {}) {
   if (!dataDir) throw fail(400, 'Data directory required');
   const data = path.resolve(dataDir);
   fs.mkdirSync(data, { recursive: true });
   const realData = fs.realpathSync.native(data);
   const file = path.join(data, 'projects.json');
-  const lock = path.join(data, '.registry-lock');
-  function locked(fn) {
-    const deadline = Date.now() + 5000;
-    for (;;) {
-      try {
-        const fd = fs.openSync(lock, 'wx');
-        try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid })); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        break;
-      } catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-        try {
-          const stat = fs.statSync(lock);
-          const raw = fs.readFileSync(lock, 'utf8');
-          let owner;
-          try { owner = JSON.parse(raw); } catch { if (raw.trim()) throw fail(409, 'Corrupt registry lock'); }
-          let stale = !raw.trim() && Date.now() - stat.mtimeMs > 30000;
-          if (Number.isInteger(owner?.pid) && owner.pid > 0) {
-            try { process.kill(owner.pid, 0); } catch (e) { stale = e.code === 'ESRCH'; }
-          }
-          if (stale) {
-            const current = fs.statSync(lock);
-            if (current.ino === stat.ino && current.mtimeMs === stat.mtimeMs && fs.readFileSync(lock, 'utf8') === raw) fs.rmSync(lock, { force: true });
-            continue;
-          }
-        } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
-        if (Date.now() >= deadline) throw fail(409, 'Registry is busy');
-        sleepSync(20);
-      }
-    }
-    try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
-  }
+  const locked = createRegistryLock(realData, { nonBlocking });
   function safePath(...parts) {
     const target = path.join(data, 'projects', ...parts);
     if (!within(canonical(target), realData)) throw fail(409, 'Registry path escapes data directory');
     return target;
   }
-  function listProjects() {
-    const record = read(file, true);
+  function listProjects({ required = false } = {}) {
+    const record = read(file, !required);
     if (!record) return [];
     if (record.v !== 1 || !Array.isArray(record.projects)) throw fail(409, 'Corrupt projects.json');
     const ids = new Set(), workspaces = new Set();
     for (const p of record.projects) {
-      if (!p || !ID.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || typeof p.workspace !== 'string' || !path.isAbsolute(p.workspace) || typeof p.createdAt !== 'string' || ids.has(p.id) || workspaces.has(key(p.workspace))) throw fail(409, 'Corrupt projects.json');
+      if (!p || typeof p.id !== 'string' || !ID.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || typeof p.workspace !== 'string' || !path.isAbsolute(p.workspace) || typeof p.createdAt !== 'string' || ids.has(p.id) || workspaces.has(key(p.workspace))) throw fail(409, 'Corrupt projects.json');
       ids.add(p.id); workspaces.add(key(p.workspace));
     }
     // A hand-written entry cannot take over the reserved task scope.
@@ -134,23 +100,88 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
     return getProject(id);
   }
   // The private working folder of a task chat; never a project workspace (it is inside the data directory).
+  function demoWorkspace(projectId, chatId, runId) {
+    const parts = [validateId(projectId), 'chats', validateId(chatId), 'demo-' + validateId(runId)];
+    const dir = safePath(...parts);
+    if (key(canonical(dir)) !== key(path.join(realData, 'projects', ...parts))) throw fail(409, 'Demo folder moved');
+    return dir;
+  }
   const taskWorkspace = (chatId) => safePath(TASKS, 'chats', validateId(chatId), 'work');
-  function listChats(projectId) {
-    getScope(projectId);
+  function readChat(projectId, id, checkedParent, snapshot) {
+    const dir = checkedParent ? path.join(checkedParent, id) : safePath(projectId, 'chats', id);
+    const chatFile = path.join(dir, 'chat.json');
+    try {
+      if (checkedParent && !fs.lstatSync(dir).isDirectory()) throw fail(409, 'Invalid chat directory');
+      const file = fs.lstatSync(chatFile, { bigint: Boolean(snapshot), throwIfNoEntry: false });
+      if (!file) return null;
+      if (!file.isFile()) throw fail(409, 'Corrupt chat metadata');
+      const prior = checkedParent && snapshot?.get(id);
+      if (prior && prior.file.mode === file.mode && sameFileIdentity(prior.file, file)) return prior.chat;
+      const chat = read(chatFile, true);
+      if (!chat) return null;
+      if (chat.id !== id || chat.projectId !== projectId || typeof chat.title !== 'string' ||
+          typeof chat.hiveDir !== 'string' || !path.isAbsolute(chat.hiveDir) ||
+          typeof chat.createdAt !== 'string' || typeof chat.updatedAt !== 'string') throw fail(409, 'Corrupt chat metadata');
+      if (!checkedParent && snapshot && file.ctimeNs < BigInt(Date.now() - 2000) * 1000000n)
+        snapshot.set(id, { file, chat });
+      return chat;
+    } catch {
+      return { id, projectId, title: 'Unreadable chat', error: 'Corrupt chat metadata',
+        hiveDir: safePath(projectId, 'chats', id, 'hive'), createdAt: '', updatedAt: null };
+    }
+  }
+  function *chatRows(projectId, locked = false, snapshot) {
     const dir = safePath(projectId, 'chats');
-    if (!fs.existsSync(dir)) return [];
-    return fs.readdirSync(dir).filter((id) => ID.test(id)).flatMap((id) => {
-      try {
-        const chat = read(path.join(safePath(projectId, 'chats', id), 'chat.json'), true);
-        if (!chat) return [];
-        if (chat.id !== id || chat.projectId !== projectId || typeof chat.title !== 'string' || typeof chat.hiveDir !== 'string' || !path.isAbsolute(chat.hiveDir) || typeof chat.createdAt !== 'string' || typeof chat.updatedAt !== 'string') throw fail(409, 'Corrupt chat metadata');
-        return [chat];
-      } catch { return [{ id, projectId, title: 'Unreadable chat', error: 'Corrupt chat metadata', hiveDir: safePath(projectId, 'chats', id, 'hive'), createdAt: '', updatedAt: null }]; }
-    }).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    let ids;
+    try { ids = fs.readdirSync(dir); }
+    catch (err) { if (err.code === 'ENOENT') return; throw err; }
+    // Only the synchronous destructive pass can reuse the checked parent.
+    if (locked && fs.realpathSync.native(dir) !== path.join(realData, 'projects', projectId, 'chats'))
+      throw fail(409, 'Chat storage location changed');
+    // Yield even for a removed chat so a desktop sweep can pause between
+    // file reads in a registry with a long history of deletions.
+    for (const id of ids) if (ID.test(id)) yield readChat(projectId, id, locked ? dir : undefined, snapshot);
+  }
+  const byDate = (a, b) => a.createdAt.localeCompare(b.createdAt);
+  const walkChats = (projectId, snapshot) => chatRows(getScope(projectId).id, false, snapshot);
+  function listChats(projectId) {
+    return [...walkChats(projectId)].filter(Boolean).sort(byDate);
+  }
+  function *walkScopes() {
+    for (const project of [...listProjects(), getScope(TASKS)]) {
+      const chats = [];
+      yield { project, chats };
+      for (const chat of chatRows(project.id)) {
+        if (chat) chats.push(chat);
+        yield { project, chat };
+      }
+      chats.sort(byDate);
+    }
+  }
+  function listScopes() {
+    const scopes = [];
+    for (const row of walkScopes()) if (row.chats) scopes.push(row);
+    return scopes;
+  }
+  // Admission always runs synchronously under locked(). Other processes
+  // may hold leases that this server has never observed.
+  function checkCapacity(limit, owned = [], detached = []) {
+    const busy = new Set(owned);
+    const check = () => { if (busy.size >= limit) throw fail(429, 'too_many_runs'); };
+    check();
+    const seen = new Set(busy);
+    function count(hive) {
+      if (seen.has(hive)) return;
+      seen.add(hive);
+      if (readRunLease(hive)) { busy.add(hive); check(); }
+    }
+    for (const hive of detached) count(hive);
+    for (const { chat } of walkScopes()) if (chat) count(chat.hiveDir);
   }
   function getChat(projectId, id) {
     validateId(id);
-    const chat = listChats(projectId).find((c) => c.id === id);
+    getScope(projectId);
+    const chat = readChat(projectId, id);
     if (!chat) throw fail(404, 'Chat not found');
     if (chat.error) throw fail(409, chat.error);
     return chat;
@@ -172,7 +203,9 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
       name = label(name, 120);
       if (typeof create !== 'boolean') throw fail(400, 'Invalid create');
       const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 25) || 'project';
-      const id = `${slug}-${randomUUID().slice(0, 8)}`;
+      let id;
+      do { id = `${slug}-${randomUUID().slice(0, 8)}`; }
+      while (projects.some(p => p.id === id) || fs.lstatSync(safePath(id), { throwIfNoEntry: false }));
       const ws = workspacePath(workspace ?? path.join(projectsRoot, id), create || workspace === undefined);
       if (projects.some((p) => within(canonical(p.workspace), ws) || within(ws, canonical(p.workspace)))) throw fail(409, 'Workspace already registered or nested');
       const project = { id, name, workspace: ws, createdAt: new Date().toISOString() };
@@ -211,8 +244,7 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
   }
 
   // Check and write the attempt identity under the same registry lock as run acquisition.
-  function claimGoal(projectId, chatId, expected, runId, { tokenLimit, options } = {}) {
-    const chat = getChat(projectId, chatId);
+  function beginAttempt(chat, expected, runId, { tokenLimit, options } = {}) {
     if (!chat.goal || chat.goal.abandoned || chat.goal.runId !== expected)
       throw fail(409, 'Goal changed; inspect it with scranton goal status');
     // Record ownership before the first event. A killed process may leave no final result.
@@ -221,7 +253,13 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
     chat.goal = { ...chat.goal, attempts: chat.goal.attempts + 1, runId, outcome: null,
       attemptLog: history,
       ...(tokenLimit !== undefined ? { tokenLimit } : {}), ...(options ? { options } : {}) };
-    write(safePath(projectId, 'chats', chatId, 'chat.json'), chat);
+  }
+  function claimGoal(projectId, chatId, expected, runId, options) {
+    return locked(() => {
+      const chat = getChat(projectId, chatId);
+      beginAttempt(chat, expected, runId, options);
+      write(safePath(projectId, 'chats', chatId, 'chat.json'), chat);
+    });
   }
 
   function finishGoalAttempt(projectId, chatId, result, feedback, stats) {
@@ -272,47 +310,95 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
       write(path.join(safePath(projectId, 'chats', id), 'chat.json'), chat); return chat;
     });
   }
+  function saveChat(chat, changes) {
+    const { projectId, id } = chat;
+    if (changes.engine && changes.engine !== (chat.engine ?? 'team')) {
+      if (projectId === TASKS || !['team', 'pipeline'].includes(changes.engine)) throw fail(400, 'Invalid project run engine');
+      chat.mixed = true;
+      if (changes.engine === 'team') delete chat.engine;
+      else chat.engine = 'pipeline';
+    }
+    if (changes.title !== undefined) chat.title = label(changes.title, 120);
+    else if (chat.title === 'New chat' && changes.request) chat.title = derivedChatTitle(changes.request);
+    chat.updatedAt = new Date().toISOString();
+    write(path.join(safePath(projectId, 'chats', id), 'chat.json'), chat); return chat;
+  }
   function updateChat(projectId, id, changes) {
+    return locked(() => saveChat(getChat(projectId, id), changes));
+  }
+  // Admission, reservation and the title/engine change share one lock.
+  // Never wait on another writer while holding a lease before spawn.
+  function claimTeamChat(projectId, id, info, guard, goal) {
     return locked(() => {
       const chat = getChat(projectId, id);
-      if (changes.engine && changes.engine !== (chat.engine ?? 'team')) {
-        if (projectId === TASKS || !['team', 'pipeline'].includes(changes.engine)) throw fail(400, 'Invalid project run engine');
-        chat.mixed = true;
-        if (changes.engine === 'team') delete chat.engine;
-        else chat.engine = 'pipeline';
+      guard(chat);
+      if (goal) beginAttempt(chat, goal.runId, info.runId, goal);
+      const lease = acquireRunLease(chat.hiveDir, info);
+      try {
+        saveChat(chat, { request: info.request, ...(projectId !== TASKS && { engine: 'team' }) });
+        return lease;
+      } catch (error) {
+        releaseRunLease(chat.hiveDir, lease.token);
+        throw error;
       }
-      if (changes.title !== undefined) chat.title = label(changes.title, 120);
-      chat.updatedAt = new Date().toISOString();
-      write(path.join(safePath(projectId, 'chats', id), 'chat.json'), chat); return chat;
     });
   }
-  function removeChat(projectId, id, isRunning = () => false, cleanupChat = () => {}) {
-    return locked(() => {
+  const recheckWorkspaces = nonBlocking ? work => commitRegistry(() => locked(() => {
+    if (fs.realpathSync.native(data) !== realData) throw fail(409, 'Data location changed');
+    work(workspacePaths(listProjects({ required: true })));
+  })) : undefined;
+  function removalTargets(chat, cleanupChat) {
+    let targets;
+    const location = within(chat.hiveDir, data) ? path.join(realData, path.relative(data, chat.hiveDir)) : chat.hiveDir;
+    try { targets = isolationRemovalTargets(chat.hiveDir, location); }
+    catch (err) { throw fail(409, `Cannot remove isolation storage: ${err.message}`); }
+    return targets.concat(cleanupChat?.(chat) ?? []);
+  }
+  const pending = chat => chat.projectId !== TASKS && pipelinePending(data, chat);
+  function removeChat(projectId, id, isRunning = pending, cleanupChat) {
+    const plan = locked(() => {
+      if (fs.realpathSync.native(data) !== realData) throw fail(409, 'Data location changed');
       const chat = getChat(projectId, id);
-      if (readRunLease(chat.hiveDir) || isRunning(chat)) throw fail(409, 'Chat is running or requires recovery');
-      try { cleanupIsolationStorage(chat.hiveDir); }
-      catch (err) { throw fail(409, `Cannot remove chat isolation storage: ${err.message}`); }
-      cleanupChat(chat);
-      fs.rmSync(path.join(safePath(projectId, 'chats', id), 'chat.json'));
-      if (projectId === TASKS) fs.rmSync(taskWorkspace(id), { recursive: true, force: true });
+      const check = () => {
+        if (readRunLease(chat.hiveDir) || isRunning(chat, realData)) throw fail(409, 'Chat is running or requires recovery');
+      };
+      check();
+      const targets = removalTargets(chat, cleanupChat);
+      const dir = path.join(realData, 'projects', projectId, 'chats', id);
+      const metadata = path.join(dir, 'chat.json');
+      if (projectId === TASKS) targets.push({ source: path.join(dir, 'work'), directory: true });
+      return commitRemoval(realData, listProjects(), targets, () => {
+        check();
+        if (fs.realpathSync.native(metadata) !== metadata || fs.lstatSync(metadata).nlink !== 1)
+          throw fail(409, 'Cannot verify chat metadata');
+        fs.unlinkSync(metadata);
+      }, () => !fs.lstatSync(metadata, { throwIfNoEntry: false }), recheckWorkspaces);
     });
+    return finishRemoval(plan, nonBlocking);
   }
-  function removeProject(id, { deleteHistory = false, isRunning = () => false, cleanupChat = () => {} } = {}) {
-    return locked(() => {
+  function removeProject(id, { deleteHistory = false, isRunning = pending, cleanupChat, checkChats, snapshot } = {}) {
+    const plan = locked(() => {
+      if (fs.realpathSync.native(data) !== realData) throw fail(409, 'Data location changed');
       getProject(id);
       if (typeof deleteHistory !== 'boolean') throw fail(400, 'Invalid deleteHistory');
-      const chats = listChats(id);
-      if (chats.some((c) => c.error || readRunLease(c.hiveDir) || isRunning(c))) throw fail(409, 'Project has running chats or requires recovery');
-      if (deleteHistory) {
-        for (const chat of chats) {
-          try { cleanupIsolationStorage(chat.hiveDir); }
-          catch (err) { throw fail(409, `Cannot remove project isolation storage: ${err.message}`); }
-        }
-        for (const chat of chats) cleanupChat(chat);
-      }
-      write(file, { v: 1, projects: listProjects().filter((p) => p.id !== id) });
-      if (deleteHistory) fs.rmSync(safePath(id), { recursive: true, force: true });
+      return createDreamingStorage(realData, id).removing(() => {
+        const chats = [...chatRows(id, true, snapshot)].filter(Boolean);
+        checkChats?.(chats);
+        const busy = () => fail(409, 'Project has running chats or requires recovery');
+        if (chats.some(c => c.error)) throw busy();
+        const projects = listProjects(), next = projects.filter(p => p.id !== id);
+        const targets = deleteHistory ? chats.flatMap(chat => removalTargets(chat, cleanupChat)) : [];
+        if (deleteHistory) targets.push({ source: path.join(realData, 'projects', id), directory: true, history: true });
+        return commitRemoval(realData, projects, targets, () => {
+          if (chats.some(c => isRunning(c, realData) || readRunLease(c.hiveDir))) throw busy();
+          write(file, { v: 1, projects: next });
+        }, () => {
+          read(file);
+          return !listProjects().some(p => p.id === id);
+        }, recheckWorkspaces);
+      });
     });
+    return finishRemoval(plan, nonBlocking);
   }
   // Called only for desktop startup; existing history stays exactly where it is.
   function importLegacy(workspace) {
@@ -326,11 +412,15 @@ export function createProjectRegistry({ dataDir, projectsRoot = path.join(os.hom
     });
   }
   function dreaming(projectId, options = {}) {
-    getProject(projectId);
+    const registered = getProject(projectId);
+    const current = () => {
+      const project = getProject(projectId);
+      if (project.createdAt !== registered.createdAt || project.workspace !== registered.workspace) throw fail(409, 'Project changed');
+    };
     const source = createDreamingSources({ dataDir: data, projectId });
     const reflection = createDreamingReflectionSources({ dataDir: data, projectId });
-    return createDreaming({ dataDir: data, projectId, collect: source.collect, collectReflection: reflection.collectReflection,
+    return createDreaming({ dataDir: data, projectId, current, collect: source.collect, collectReflection: reflection.collectReflection,
       completeReflection: options.completeReflection ?? ((request) => completeDreaming({ ...request, dataDir: data })), isBusy: () => source.isBusy() || Boolean(options.isBusy?.()), ...(options.now ? { now: options.now } : {}) });
   }
-  return { dreaming, projectGoal, claimGoal, finishGoalAttempt, abandonGoal, get projectsRoot() { return path.resolve(projectsRoot); }, dataDir: data, locked, listProjects, getProject, getScope, taskWorkspace, addProject, renameProject, removeProject, listChats, getChat, createChat, updateChat, removeChat, importLegacy };
+  return { dreaming, projectGoal, claimGoal, finishGoalAttempt, abandonGoal, get projectsRoot() { return path.resolve(projectsRoot); }, dataDir: data, locked, listProjects, getProject, getScope, taskWorkspace, demoWorkspace, addProject, renameProject, removeProject, listScopes, walkScopes, checkCapacity, walkChats, listChats, getChat, createChat, updateChat, claimTeamChat, removeChat, importLegacy };
 }

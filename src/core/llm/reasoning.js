@@ -1,4 +1,6 @@
-const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const levels = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+export { levels as THINKING_LEVELS };
+
 export function reasoningLevel(model, requested = 'off') {
   if (!levels.includes(requested)) throw new Error('Invalid reasoning level');
   if (!model.reasoning) return 'off';

@@ -169,6 +169,7 @@ k.CloseHandle(h)
 def test_g_suspension_warning_and_log_are_diagnosable(grounded, monkeypatch, caplog):
     from scranton_pipeline import runner
     state, deps = grounded
+    state["run_id"] = deps.run_dir.name
     secret = 'very-private-token-value'
     from scranton_pipeline.tools.secrets import Redactor
     deps.redactor = Redactor([secret])

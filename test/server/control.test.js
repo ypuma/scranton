@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { tempDir } from '../core/helpers.js';
 import { cleanup } from '../core/fixture-cleanup.js';
 import { startVisualizerServer } from '../../src/server/visualizer-server.js';
-import { readRunLease, releaseRunLease } from '../../src/core/run-lease.js';
+import { acquireRunLease, readRunLease, releaseRunLease } from '../../src/core/run-lease.js';
 
 async function setup(t, control = {}) {
   const root = path.resolve('.scratch/suite-hang3/control');
@@ -203,10 +203,16 @@ test('chunked oversized body receives 413 rather than a disconnected socket', as
 
 test('alternate literal loopback bind supports control without accepting rebinding hosts', async (t) => {
   const dir = tempDir(t);
-  const srv = await startVisualizerServer({ hiveDir: path.join(dir, 'hive'), publicDir: dir, host: '127.0.0.2', port: 0, control: { workspace: dir } });
+  // A stock Mac has no 127.0.0.2 interface alias. Bind IPv6 there and
+  // exercise alternate IPv4 Host and Origin handling over that socket too.
+  const host = process.platform === 'darwin' ? '::1' : '127.0.0.2';
+  const srv = await startVisualizerServer({ hiveDir: path.join(dir, 'hive'), publicDir: dir, host, port: 0, control: { workspace: dir } });
   cleanup(t, () => srv.close());
   assert.equal((await request(srv, '/api/control')).status, 200);
   assert.equal((await request(srv, '/api/runs/stop', {}, { Origin: srv.url })).status, 409);
+  const alternate = '127.0.0.2:' + srv.port;
+  assert.equal((await request(srv, '/api/control', undefined, { Host: alternate })).status, 200);
+  assert.equal((await request(srv, '/api/runs/stop', {}, { Host: alternate, Origin: 'http://' + alternate })).status, 409);
   for (const Host of ['evil.test', '127.0.0.2.evil.test', '128.0.0.1']) {
     assert.equal((await request(srv, '/api/control', undefined, { Host })).status, 403);
   }
@@ -401,4 +407,244 @@ test('adaptive API fields reject invalid values and forward boundary values', as
   assert.equal(args[args.indexOf('--max-cycles') + 1], '50');
   assert.equal(args[args.indexOf('--max-stalled') + 1], '10');
   assert.equal(args[args.indexOf('--milestone-tokens') + 1], '0');
+});
+
+async function simulatedQuestion(t) {
+  const child = Object.assign(new EventEmitter(), { pid: 123, killOwnsTree: true, exitCode: null, stdout: new PassThrough(), stderr: new PassThrough() });
+  const { srv, hive } = await setup(t, { runner: () => child });
+  assert.equal((await request(srv, '/api/runs', { request: 'Question identity' })).status, 202);
+  cleanup(t, () => {
+    const lease = readRunLease(hive);
+    if (lease) releaseRunLease(hive, lease.token);
+    child.exitCode = 0;
+    child.emit('close', 0);
+  });
+  const { runId } = (await request(srv, '/api/control')).value.run;
+  const file = path.join(hive, 'events.jsonl');
+  const response = path.join(hive, 'human', 'response.json');
+  const post = (body = {}) => request(srv, '/api/hitl', { runId, requestSeq: 2, decision: 'retry', ...body });
+  const pending = async () => (await request(srv, '/api/control')).value.pendingHuman;
+  function log(seq, type) {
+    fs.appendFileSync(file, JSON.stringify({ seq, type, runId, reason: 'Reason ' + seq, options: ['retry', 'abort'] }) + '\n');
+  }
+  log(2, 'hitl_request');
+  return { file, log, post, pending, response, srv, child, hive, runId };
+}
+
+test('a late answer cannot be applied to a replacement question with the same options', async t => {
+  const { post, log, pending, response } = await simulatedQuestion(t);
+  assert.equal((await pending()).requestSeq, 2);
+  log(3, 'hitl_response');
+  log(4, 'hitl_request');
+  assert.equal((await post()).status, 409);
+  assert.equal((await post({ requestSeq: 4, runId: 'earlier-run' })).status, 409);
+  assert.equal(fs.existsSync(response), false);
+  assert.equal((await post({ requestSeq: 4 })).status, 202);
+  assert.equal((await post({ requestSeq: 4, decision: 'abort' })).status, 409);
+  assert.equal(JSON.parse(fs.readFileSync(response)).decision, 'retry');
+  assert.equal(JSON.parse(fs.readFileSync(response)).requestSeq, 4);
+});
+
+test('control tolerates non-event lines and retries a transient read without accepting stale data', async t => {
+  const { file, pending, log, post } = await simulatedQuestion(t);
+  fs.appendFileSync(file, 'null\n{not json}\n');
+  log(3, 'hitl_response');
+  log(4, 'hitl_request');
+  assert.equal((await pending()).requestSeq, 4);
+  const old = fs.openSync;
+  let faults = 1;
+  t.mock.method(fs, 'openSync', function (target, ...args) {
+    if (target === file && faults > 0) {
+      faults--;
+      throw Object.assign(Error('fixture busy'), { code: 'EBUSY' });
+    }
+    return old.call(fs, target, ...args);
+  });
+  log(5, 'agent_usage');
+  assert.equal((await post({ requestSeq: 4 })).status, 202);
+  assert.equal(faults, 0);
+});
+
+test('answers fail closed if the current question cannot be confirmed', async t => {
+  const { file, pending, log, post, response } = await simulatedQuestion(t);
+  assert.equal((await pending()).requestSeq, 2);
+  log(3, 'hitl_response');
+  const old = fs.openSync;
+  const stub = t.mock.method(fs, 'openSync', function (target, ...args) {
+    if (target === file) throw Object.assign(Error('private diagnostic'), { code: 'EIO' });
+    return old.call(fs, target, ...args);
+  });
+  const answer = await post();
+  assert.equal(answer.status, 503);
+  assert.doesNotMatch(answer.value.error, /private diagnostic/);
+  assert.equal(fs.existsSync(response), false);
+  stub.mock.restore();
+  assert.equal(await pending(), null);
+});
+
+test('a removed answer can be resent, but a consumed one stays final while the journal catches up', async t => {
+  const { post, pending, response } = await simulatedQuestion(t);
+  const { runId, requestSeq } = await pending();
+  assert.equal((await post()).status, 202);
+  fs.unlinkSync(response);
+  assert.equal((await post()).status, 202);
+  const archive = path.join(path.dirname(response), 'archive');
+  fs.mkdirSync(archive, { recursive: true });
+  const consumed = path.join(archive, `response-${runId}-${requestSeq}.json`);
+  fs.renameSync(response, consumed);
+  assert.equal((await post({ decision: 'abort' })).status, 409);
+  assert.equal(fs.existsSync(response), false);
+  assert.equal(JSON.parse(fs.readFileSync(consumed)).decision, 'retry');
+});
+
+test('an exited child cannot accept an answer while output pipes are still draining', async t => {
+  const { child, post, pending, response } = await simulatedQuestion(t);
+  assert.equal((await pending()).requestSeq, 2);
+  child.emit('exit', 1);
+  assert.equal((await post()).status, 409);
+  assert.ok(!fs.existsSync(response));
+  assert.equal(await pending(), null);
+});
+
+test('Stop checks the exact active owner before writing or setting a kill timer', async t => {
+  const { srv, hive, runId } = await simulatedQuestion(t);
+  const marker = path.join(hive, 'control', 'stop.json');
+  const stop = (id, tag) => request(srv, '/api/runs/stop', { runId: id }, tag ? { 'If-Match': '"' + tag + '"' } : {});
+  const timers = [];
+  const later = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', function (fn, delay, ...args) {
+    if (delay === 15000) timers.push(fn);
+    return later(fn, delay, ...args);
+  });
+  assert.equal((await stop('previous')).status, 409);
+  assert.equal((await stop(runId, 'older')).status, 412);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(timers.length, 0);
+  const { run } = (await request(srv, '/api/control')).value;
+  assert.match(run.revision, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(run).includes(readRunLease(hive).token));
+  assert.equal((await stop(runId, run.revision)).status, 202);
+  assert.equal(JSON.parse(fs.readFileSync(marker)).runId, runId);
+  assert.equal(JSON.parse(fs.readFileSync(marker)).instance, readRunLease(hive).instance);
+  assert.equal(timers.length, 1);
+});
+
+for (const action of ['stop', 'resend', 'exit', 'answer', 'chat']) test('a previous control cannot change the replacement owner on ' + action, async t => {
+  const { child, srv, hive, runId, post, response } = await simulatedQuestion(t);
+  const marker = path.join(hive, 'control', 'stop.json');
+  const stop = () => request(srv, '/api/runs/stop', { runId });
+  if (action === 'resend') assert.equal((await stop()).status, 202);
+  releaseRunLease(hive, readRunLease(hive).token);
+  const next = acquireRunLease(hive, { mode: 'run', runId });
+  const queued = { v: 1, runId, instance: next.instance, ts: new Date().toISOString() };
+  fs.writeFileSync(marker, JSON.stringify(queued));
+  if (action === 'stop') assert.equal((await stop()).status, 409);
+  if (action === 'resend') await sleep(350);
+  if (action === 'exit') child.emit('exit', 0);
+  if (action === 'answer') assert.equal((await post()).status, 409);
+  if (action === 'chat') {
+    fs.writeFileSync(path.join(hive, 'state.json'), JSON.stringify({ runId, instances: { michael: { status: 'working' } } }));
+    assert.equal((await request(srv, '/api/chat', { runId, to: 'michael', text: 'message' })).status, 409);
+  }
+  assert.equal(fs.existsSync(response), false);
+  assert.equal(fs.existsSync(path.join(hive, 'control', 'chat')), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker)), queued);
+});
+
+test('exit cleanup leaves the next startup request intact', async t => {
+  const { child, hive } = await simulatedQuestion(t);
+  releaseRunLease(hive, readRunLease(hive).token);
+  acquireRunLease(hive, { runId: 'later' });
+  const file = path.join(hive, 'control/request.json');
+  fs.writeFileSync(file, 'later request');
+  child.emit('exit', 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'later request');
+});
+
+test('exit display decodes both streams even when a character crosses chunks', async t => {
+  const { child, srv } = await simulatedQuestion(t);
+  for (const byte of Buffer.from('Zürich 🥷')) child.stdout.write(Buffer.from([byte]));
+  for (const byte of Buffer.from('試験')) child.stderr.write(Buffer.from([byte]));
+  child.emit('close', 1);
+  const { outputTail } = (await request(srv, '/api/control')).value.lastExit;
+  assert.match(outputTail, /Zürich 🥷/);
+  assert.match(outputTail, /試験/);
+  assert.ok(outputTail.isWellFormed());
+});
+
+test('exit display masks a launch credential and an interleaved diagnostic before clipping', async t => {
+  process.env.SCRANTON_TEST_KEY = 'synthetic-private-output-only';
+  const { child, srv, hive } = await simulatedQuestion(t);
+  delete process.env.SCRANTON_TEST_KEY;
+  const { token } = readRunLease(hive);
+  child.stderr.write('synthetic-private-');
+  child.stdout.write('Loaded module\n');
+  child.stderr.write('output-only\n');
+  child.stdout.write('startup ' + token + '\n');
+  child.stderr.write('Authorization: Bearer synthetic-diagnostic-test\n');
+  child.emit('close', 1);
+  const { outputTail } = (await request(srv, '/api/control')).value.lastExit;
+  assert.ok(!outputTail.includes(token));
+  assert.doesNotMatch(outputTail, /synthetic|private-|output-only/);
+  assert.match(outputTail, /redacted/i);
+  assert.match(outputTail, /Loaded module/);
+});
+
+test('broken diagnostic pipes cannot crash the server or trigger an early release', async t => {
+  const { child, srv } = await simulatedQuestion(t);
+  for (const pipe of [child.stdout, child.stderr]) {
+    assert.doesNotThrow(() => pipe.emit('error', Error('pipe failed')));
+    assert.ok((await request(srv, '/api/control')).value.run);
+  }
+  child.emit('close', 1);
+  const { lastExit } = (await request(srv, '/api/control')).value;
+  assert.match(lastExit.outputTail, /interrupted/);
+});
+
+test('exit diagnostics preserve the stderr cause, signal and a narrow stdout tail', async t => {
+  const { child, srv } = await simulatedQuestion(t);
+  child.stderr.write('first failure\n');
+  child.stdout.write('x'.repeat(20000) + 'last message\n');
+  child.emit('exit', null, 'SIGKILL');
+  child.emit('close', null, 'SIGKILL');
+  const { lastExit } = (await request(srv, '/api/control')).value;
+  assert.match(lastExit.outputTail, /first failure/);
+  assert.match(lastExit.outputTail, /last message/);
+  assert.equal(lastExit.signal, 'SIGKILL');
+  assert.equal(lastExit.exitCode, 1);
+  assert.ok(lastExit.outputTail.length <= 4096);
+});
+
+for (const released of [false, true]) test('a stop deadline can retry a failed kill on its own child, released=' + released, async t => {
+  const { child, srv, runId, hive } = await simulatedQuestion(t);
+  const timers = [];
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', function (fn, delay, ...args) {
+    if (delay === 15000) { timers.push(fn); return; }
+    return original(fn, delay, ...args);
+  });
+  let kills = 0;
+  child.kill = () => ++kills > 1;
+  if (released) releaseRunLease(hive, readRunLease(hive).token);
+  for (const n of [1, 2]) {
+    assert.equal((await request(srv, '/api/runs/stop', { runId })).status, 202);
+    assert.equal(timers.length, n);
+    timers[n - 1]();
+    assert.equal(kills, n);
+  }
+  if (released) assert.ok(!fs.existsSync(path.join(hive, 'control/stop.json')));
+  child.emit('close', null, 'SIGKILL');
+  assert.equal((await request(srv, '/api/control')).value.lastExit.stopRequested, true);
+});
+
+for (const stage of ['hitl', 'chat']) test('a stale revision cannot post to ' + stage + ' even for the right run', async t => {
+  const { srv, hive, response, runId } = await simulatedQuestion(t);
+  const control = await request(srv, '/api/control');
+  const body = stage === 'hitl' ? { runId, requestSeq: 2, decision: 'retry' } : { runId, to: 'michael', text: 'message' };
+  fs.writeFileSync(path.join(hive, 'state.json'), JSON.stringify({ runId, instances: { michael: { status: 'working' } } }));
+  const send = revision => request(srv, '/api/' + stage, body, { 'If-Match': '"' + revision + '"' });
+  assert.equal((await send('d'.repeat(64))).status, 412);
+  assert.equal(fs.existsSync(response), false);
+  assert.equal(fs.existsSync(path.join(hive, 'control/chat')), false);
+  assert.equal((await send(control.value.run.revision)).status, 202);
 });

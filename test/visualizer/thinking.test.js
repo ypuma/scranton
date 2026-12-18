@@ -3,9 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseThoughts, thoughtColumns, createThoughtLog } from '../../visualizer/public/js/thoughts.js';
+import { parseThoughts, thoughtColumns, pipelineThoughtColumns, createThoughtLog } from '../../visualizer/public/js/thoughts.js';
 import { parseLive } from '../../visualizer/public/js/activity-model.js';
 import { thinkingSummary, thinkingNote, THINK_NOTES } from '../../visualizer/public/js/thinking-view.js';
+import { VIEW_NAMES } from '../../visualizer/public/js/viewbar-store.js';
 import { workingAgents } from '../../visualizer/public/js/chat-live.js';
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
@@ -48,6 +49,21 @@ test('thoughtColumns: a column per agent, thoughts and tool calls in the order t
   // a server that saves nothing: the tail is all there is
   const old = parseLive({ runId: 'r1', instances: { 'dwight-m1': { agent: 'dwight', phase: 'text', thinking: 'Look first', text: 'Writing it' } } }).instances;
   assert.deepEqual(thoughtColumns({ agents, tails: old, saved: false })[1].open, { kind: 'answer', label: 'Answer', body: 'Writing it', cut: false });
+});
+
+test('pipeline: recorded messages retain lane and time, and only a streaming block is live', () => {
+  const message = { kind: 'message', body: 'Saved', cut: false };
+  const draft = { kind: 'answer', body: 'Writing', cut: false };
+  const agent = (id, status, text) => ({ id, name: id, status, live: true, busy: status === 'working', text });
+  const cols = pipelineThoughtColumns([
+    agent('planner', 'done', message), agent('implementer:a', 'working', draft), agent('implementer:b', 'error', null),
+  ], [
+    { type: 'agent_message', seq: 1, ts: 'then', data: { role: 'planner', text: 'Saved' } },
+    { type: 'agent_message', seq: 2, ts: 'later', lane: 'b', data: { role: 'implementer', text: 'Step B', truncated: true } },
+  ]);
+  assert.deepEqual(cols.map(c => [c.live, c.open, c.items.length]), [[false, null, 1], [true, draft, 0], [false, null, 1]]);
+  assert.deepEqual(cols[2].items[0], { id: 'm2', kind: 'message', ts: 'later', text: 'Step B', cut: true });
+  assert.equal(cols[0].items[0].ts, 'then');
 });
 
 test('thought log: asked only while the view is open, again while the run goes, once more after it ended; 404 of an ended run is "kept none"', async () => {
@@ -111,12 +127,14 @@ test('page: the live entries end the transcript, Thinking is the third view of t
   const bar = readFileSync(new URL('../../visualizer/src/viewbar/viewbar.jsx', import.meta.url), 'utf8');
   assert.match(bar, /<Toggle part="dash" [^\n]*\/>\s*<Toggle part="think" p=\{s\.think\} store=\{store\} name=\{NAMES\.think\} title=\{TITLES\.think\} \/>\s*<\/div>/);
   assert.match(bar, /const CONTROLS = \{ think: 'think-view',/);
-  assert.match(bar, /think: 'Thinking',/);
+  assert.match(bar, /import \{ VIEW_NAMES as NAMES \} from '\/js\/viewbar-store\.js'/);
+  assert.equal(VIEW_NAMES.think, 'Thinking');
   const css = read('styles.css');
   assert.match(css, /body\[data-think="open"\] :is\(\.main, \.rail, \.side\) \{ display: none; \}/, 'it takes the place of the chat');
-  assert.match(css, /\.think-cols \{[^}]*grid-auto-flow: column; grid-auto-columns: minmax\(min\(var\(--think-col\), 100%\), 1fr\);[^}]*overflow-x: auto;[^}]*scroll-snap-type: x proximity;/,
-    'a column per agent, side by side, wide enough to read and never wider than the window');
-  assert.match(css, /\.think \{ --think-col: 32rem;/);
+  const layout = read('../src/app.css');
+  assert.match(layout, /@container thinking \(min-width: 720px\)/);
+  assert.match(layout, /\.think-cols\[data-mode="compare"\] \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+  assert.match(layout, /@container thinking \(width < 720px\)[^}]*data-current="1"[^}]*display: none/);
   assert.match(css, /\.chat-live-body \{[^}]*max-height: 9\.6em; overflow: hidden;/);
   for (const file of ['js/chat-live.js', 'js/thinking-view.js', '../src/chat-view/chat-view.jsx', '../src/thinking/thinking.jsx']) {
     const js = read(file).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/.*$/gm, '$1');

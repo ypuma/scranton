@@ -54,7 +54,8 @@ function harness({ control, scoped = false, release } = {}) {
       const r = await server.release(body);
       return { ok: r.status < 300, status: r.status, json: async () => r.body };
     }
-    if (opts.method === 'POST') return { ok: true, status: 202, json: async () => ({ ok: true }) };
+    if (opts.method === 'POST') return server.send?.(body) ?? { ok: true, status: 202, json: async () => ({ ok: true }) };
+    if (server.fault) return { ok: false, status: server.fault };
     return { ok: true, status: 200, json: async () => structuredClone(server.control) };
   };
   const stub = { setHumanWhere() {}, setRunMode() {} };
@@ -302,11 +303,14 @@ test('while the release is in flight both recovery buttons are disabled and a se
   assert.equal(h.$('recovery-stop').disabled, true, 'no stop request while the chat is being released');
   h.confirm.cancel();
   await h.$('recovery-release').fire('click');
-  assert.equal(h.confirm.open, false, 'no second dialog');
+  assert.equal(h.confirm.open, true, 'the pending confirmation stays open');
+  assert.equal(h.confirm.busy, true, 'no second dialog');
+  await h.confirm.accept();
   assert.equal(h.posts().length, 1);
   h.server.control = FREE;
   answer({ status: 200, body: { ok: true, warnings: [] } });
   await done;
+  assert.equal(h.confirm.open, false);
   assert.equal(shown(h.$('recovery')), false);
 });
 
@@ -369,4 +373,159 @@ test('read-only and no-control views offer no release; an active run keeps its S
   assert.equal(shown(live.$('recovery')), false, 'a live run of this server is never an orphan');
   assert.equal(live.$('stop-run').hidden, false);
   assert.equal(live.$('stop-run').textContent, 'Stop run');
+});
+
+test('confirmation cannot send a decision when the question has changed', async t => {
+  const question = requestSeq => ({ ...BASE, run: RUN,
+    pendingHuman: { runId: RUN.runId, requestSeq, milestoneId: 'm1', reason: 'Blocked', options: ['abort', 'retry'] } });
+  const h = harness({ control: question(31) });
+  t.after(() => h.panel.setMode('demo'));
+  await h.start();
+  await h.$('hitl-actions').querySelector('[data-decision="abort"]').click();
+  assert.equal(h.confirm.open, true);
+  h.server.control = question(36);
+  await h.panel.refresh();
+  await h.confirm.accept();
+  assert.deepEqual(h.posts(), []);
+  assert.match(h.confirm.error, /question changed/i);
+  await h.confirm.cancel();
+  await h.$('hitl-actions').querySelector('[data-decision="abort"]').click();
+  await h.confirm.accept();
+  assert.deepEqual(h.posts().map(r => r.body), [{ decision: 'abort', runId: RUN.runId, requestSeq: 36 }]);
+});
+
+const tag = 'a'.repeat(64), changed = 'b'.repeat(64);
+const waiting = (seq = 1) => ({ ...BASE, run: { ...RUN, revision: tag },
+  pendingHuman: { runId: RUN.runId, requestSeq: seq, milestoneId: 'm1', reason: 'Blocked', options: ['feedback', 'retry', 'abort'] } });
+
+for (const id of ['stop-run', 'recovery-stop', 'recovery-release']) {
+  const snapshot = revision => id === 'stop-run' ? { ...BASE, run: { ...RUN, revision } } :
+    orphanDoc({ owner: 'unknown', revision, host: 'dev-mac' });
+  test(id + ' confirms an exact owner and does not send for its replacement', async t => {
+    const h = harness({ control: snapshot(tag) });
+    t.after(() => h.panel.setMode('demo'));
+    await h.start();
+    await h.$(id).fire('click');
+    assert.equal(h.confirm.open, true);
+    h.server.control = snapshot(changed);
+    await h.panel.refresh();
+    await h.confirm.accept();
+    assert.deepEqual(h.posts(), []);
+    assert.match(h.confirm.error, /changed/i);
+    await h.confirm.cancel();
+    await h.$(id).fire('click');
+    await h.confirm.accept();
+    const [post] = h.posts();
+    assert.deepEqual(post.body, { runId: id === 'stop-run' ? RUN.runId : '2dda5818' });
+    assert.equal(post.headers['If-Match'], '"' + changed + '"');
+  });
+  test(id + ' stays read only after navigating to an archive mid-confirmation', async t => {
+    const h = harness({ control: snapshot(tag) });
+    t.after(() => h.panel.setMode('demo'));
+    await h.start();
+    await h.$(id).fire('click');
+    h.panel.setReadOnly(true);
+    await h.confirm.accept();
+    assert.deepEqual(h.posts(), []);
+  });
+}
+
+test('recovery does not offer a Team stop to a different engine or an undo', async t => {
+  for (const mode of ['pipeline', 'undo']) {
+    const h = harness({ control: orphanDoc({ mode, owner: 'alive', host: 'dev-mac', revision: tag }) });
+    t.after(() => h.panel.setMode('demo'));
+    await h.start();
+    assert.ok(h.$('recovery-stop').hidden);
+    assert.ok(h.$('recovery-release').hidden);
+    const recovery = h.panel.panels.snapshot().recovery;
+    assert.equal(recovery.host, 'dev-mac');
+    assert.match(recovery.detail, new RegExp(mode, 'i'));
+    assert.doesNotMatch(recovery.detail, /request a stop/i);
+  }
+});
+
+test('a failed refresh cannot turn an owned chat into a free one', async t => {
+  const h = harness({ control: UNKNOWN });
+  t.after(() => h.panel.setMode('demo'));
+  await h.start();
+  h.server.fault = 503;
+  await h.$('recovery-check').fire('click');
+  assert.equal(h.$('recovery').hidden, false);
+  assert.match(h.$('recovery-status').textContent, /check|could not|unavailable/i);
+  assert.doesNotMatch(h.$('recovery-status').textContent, /free again/i);
+  h.server.fault = 0;
+  h.server.control = orphanDoc({ owner: 'unknown', runId: 'replacement' });
+  await h.panel.refresh();
+  assert.equal(h.$('recovery-status').textContent, '');
+});
+
+test('a cancelled draft stays on this question and never appears on another', async t => {
+  const h = harness({ control: waiting(), scoped: true });
+  t.after(() => h.panel.setMode('demo'));
+  await h.start();
+  const field = h.$('hitl-text');
+  const open = () => h.panel.panels.act('decide', 'feedback');
+  open();
+  field.value = 'Use the local copy';
+  await h.$('hitl-cancel').fire('click');
+  open();
+  assert.equal(field.value, 'Use the local copy');
+  await h.panel.refresh();
+  assert.equal(field.value, 'Use the local copy');
+  h.server.control = waiting(2);
+  await h.panel.refresh();
+  open();
+  assert.equal(field.value, '');
+  await h.$('hitl-feedback').fire('submit');
+  assert.equal(field.getAttribute('aria-invalid'), 'true');
+  h.switchTo('b');
+  await h.tick();
+  open();
+  assert.equal(field.getAttribute('aria-invalid'), null);
+  field.value = 'only in b';
+  h.switchTo('c');
+  await h.tick();
+  open();
+  assert.equal(field.value, '');
+});
+
+for (const success of [false, true]) test('a late response cannot clobber the next draft, success=' + success, async t => {
+  const h = harness({ control: waiting(), scoped: true });
+  t.after(() => h.panel.setMode('demo'));
+  await h.start();
+  const pending = Promise.withResolvers();
+  h.server.send = () => pending.promise;
+  const store = h.panel.panels;
+  store.act('decide', 'feedback');
+  store.act('setFeedback', 'old');
+  const sent = store.act('sendFeedback');
+  await store.act('sendFeedback');
+  assert.equal(h.posts().length, 1);
+  h.server.control = waiting(2);
+  await h.panel.refresh();
+  assert.equal(store.snapshot().hitl.disabled, false);
+  store.act('decide', 'feedback');
+  store.act('setFeedback', 'new');
+  const focus = store.snapshot().focus;
+  pending.resolve({ ok: success, status: success ? 202 : 409, json: async () => ({ error: 'old error' }) });
+  await sent;
+  assert.equal(store.snapshot().hitl.feedback.text, 'new');
+  assert.equal(store.snapshot().hitl.status.text, '');
+  assert.deepEqual(store.snapshot().focus, focus);
+});
+
+test('missing controls, a failed connection and a run awaiting launch are distinct', async t => {
+  const h = harness({ control: FREE });
+  t.after(() => h.panel.setMode('demo'));
+  h.server.fault = 500;
+  await h.start();
+  assert.equal(h.panel.panels.snapshot().empty.kind, 'offline');
+  h.server.fault = 404;
+  await h.panel.panels.act('retryControl');
+  assert.equal(h.panel.panels.snapshot().empty.enabled, false);
+  assert.notEqual(h.panel.panels.snapshot().empty.kind, 'offline');
+  h.server.fault = 0;
+  h.server.control = { ...BASE, run: { ...RUN, starting: true } };
+  await h.panel.refresh();
+  assert.equal(h.$('stop-run').getAttribute('aria-disabled'), 'true');
 });

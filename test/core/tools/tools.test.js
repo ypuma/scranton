@@ -193,15 +193,18 @@ test('injected rg argv, deterministic sort and injected fd path workaround', asy
     seen = { file, args, options };
     const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
     queueMicrotask(() => {
-      child.stdout.end(file === 'rg-test' ? JSON.stringify({ type: 'match', data: { path: { text: './a.txt' }, line_number: 1, lines: { text: 'hit\n' } } }) + '\n' : path.join(f.root, 'a.txt') + '\n');
+      child.stdout.end(file === 'rg-test' ? './a.txt\0' + '1:1:hit\n' : path.join(f.root, 'a.txt') + '\0');
       child.emit('close', 0);
     });
     return child;
   };
   assert.equal(ok(await f.call('grep', { pattern: 'hit' }, { spawn, binaries: { rg: 'rg-test' } })).content, 'a.txt:1: hit');
+  for (const flag of ['--null', '--column', '--no-heading', '--no-ignore-parent', '--no-ignore-global']) assert.ok(seen.args.includes(flag));
   assert.ok(seen.args.includes('--sort')); assert.ok(seen.args.includes('path')); assert.ok(seen.args.includes('!**/node_modules/**'));
   assert.equal(ok(await f.call('find', { pattern: '**/*.txt' }, { spawn, binaries: { fd: 'fd-test' } })).content, 'a.txt');
   assert.ok(seen.args.includes('--hidden'));
+  assert.ok(seen.args.includes('--print0'));
+  assert.ok(seen.args.includes('--no-ignore-parent'));
 });
 
 test('child environment strips secrets and preserves unrelated variables', () => {
@@ -234,6 +237,48 @@ for (const name of ['bash', 'powershell']) {
     finally { clearTimeout(timer); }
   });
 }
+
+test('shell output handlers never re-encode the accumulated tail for every pipe fragment', async t => {
+  const f = fixture(t), repeats = 8192, unit = Buffer.from('🔧');
+  let copied = 0;
+  const from = Buffer.from;
+  const stub = t.mock.method(Buffer, 'from', function (value, ...args) {
+    if (typeof value === 'string') copied += Buffer.byteLength(value);
+    return from.call(Buffer, value, ...args);
+  });
+  const spawn = () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      for (let i = 0; i < repeats; i++) child.stdout.emit('data', unit);
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const result = await f.call('bash', { command: 'ignored' }, { spawn, shells: { bash: { file: 'mock', args: [] } }, limits: { maxBytes: 255 } });
+  stub.mock.restore();
+  assert.ok(copied < repeats * unit.length * 3, 'bytes copied ' + copied);
+  assert.equal(result.content.split('\n')[0], '🔧'.repeat(63));
+  assert.equal(result.details.truncated, true);
+});
+
+test('shell output keeps split characters separate when a large chunk displaces an unfinished prefix', async t => {
+  const f = fixture(t), mark = Buffer.from('🍎');
+  const spawn = () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      child.stderr.emit('data', mark.subarray(0, 3));
+      child.stdout.emit('data', mark.subarray(0, 2));
+      child.stdout.emit('data', Buffer.concat([mark.subarray(2), Buffer.alloc(32769, 'x'), Buffer.from('\nEnd'), mark.subarray(0, 1)]));
+      child.stderr.emit('data', mark.subarray(3));
+      child.stdout.emit('data', mark.subarray(1));
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const r = ok(await f.call('bash', { command: 'ignored' }, { spawn, shells: { bash: { file: 'mock', args: [] } }, limits: { maxBytes: 13 } }));
+  assert.equal(r.content.split('\n')[0], 'End🍎🍎');
+  assert.equal(r.details.truncated, true);
+});
 
 test('shell tail truncation retains chunk-boundary newlines without spill', async (t) => {
   const f = fixture(t);
@@ -335,4 +380,78 @@ test('edit misses name the likely cause and the nearest line, without guessing a
   assert.ok(indented);
   assert.doesNotMatch(bad(await f.call('edit', { path: 'cli.js', edits: [{ oldText: 'nowhere in this file', newText: 'x' }] })).content, /resembles|escape/);
   assert.equal(f.get('cli.js'), usage, 'a miss never changes the file');
+});
+
+test('search stops a live helper only after the limit is proven and trailing context is complete', async t => {
+  const f = fixture(t); f.put('a.txt', 'hit😀\nhit\nlast\n');
+  let stopped = 0, emitted = 0;
+  const spawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.kill = () => { stopped++; queueMicrotask(() => child.emit('close', null)); };
+    queueMicrotask(() => {
+      for (const [i, text] of ['hit😀', 'hit', 'last', 'later'].entries()) {
+        if (stopped) return;
+        emitted++;
+        const line = './a.txt\0' + (i + 1) + (i === 2 ? '-' : ':1:') + text;
+        for (const byte of Buffer.from(line + '\n')) child.stdout.write(Buffer.from([byte]));
+      }
+      child.stdout.end(); child.stderr.end(); child.emit('close', 0);
+    });
+    return child;
+  };
+  const result = ok(await f.call('grep', { pattern: 'hit', context: 2, limit: 1 }, { spawn, binaries: { rg: 'test' } }));
+  assert.match(result.content, /^a.txt:1: hit😀\na.txt-2- hit\na.txt-3- last\n\n\[1 matches/);
+  assert.equal(stopped, 1);
+  assert.equal(emitted, 3);
+  assert.equal(result.details.truncated, true);
+});
+
+test('native search and the helper preserve every context line around overlapping windows', async t => {
+  const f = fixture(t);
+  const text = ['before', 'hit', 'hit', 'gap', 'last', 'hit', 'after', 'trailing', 'gap', 'hit'];
+  f.put('a.txt', text.join('\n'));
+  for (const context of [0, 1, 2, 5]) for (const limit of [1, 2, 4, 5]) {
+    const matches = text.flatMap((s, i) => s === 'hit' ? [i] : []).slice(0, limit);
+    const expected = text.flatMap((s, i) => matches.includes(i) ? ['a.txt:' + (i + 1) + ': ' + s] :
+      matches.some(m => Math.abs(m - i) <= context) ? ['a.txt-' + (i + 1) + '- ' + s] : []).join('\n');
+    for (const binaries of rg ? [{}, { rg }] : [{}]) {
+      const result = ok(await f.call('grep', { pattern: 'hit', context, limit }, { binaries }));
+      assert.equal(result.content.split('\n\n[')[0], expected, JSON.stringify({ binaries, context, limit }));
+      assert.equal(result.details.truncated, limit < 4);
+    }
+  }
+});
+
+test('file and search truncation include explicit ranges, count limits and long lines', async t => {
+  const f = fixture(t);
+  f.put('a.txt', 'a\n' + 'x'.repeat(800)); f.put('b.txt', 'b');
+  for (const [tool, args] of [['ls', { limit: 1 }], ['find', { pattern: '*.txt', limit: 1 }],
+    ['read', { path: 'a.txt', limit: 1 }], ['grep', { pattern: 'x' }]]) {
+    assert.equal(ok(await f.call(tool, args)).details.truncated, true, tool);
+  }
+  assert.equal(ok(await f.call('read', { path: 'b.txt' })).details.truncated, false);
+});
+
+test('an incomplete search keeps found lines but cannot claim success or no matches', async t => {
+  const f = fixture(t); f.put('a.txt', 'evidence');
+  let matched = true;
+  const spawn = () => {
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    queueMicrotask(() => {
+      if (matched) child.stdout.write('./a.txt\0' + '1:1:evidence\n');
+      child.stdout.end(); child.stderr.end('unreadable file'); child.emit('close', 2);
+    });
+    return child;
+  };
+  const search = () => f.call('grep', { pattern: 'evidence' }, { spawn, binaries: { rg: 'test' } });
+  const result = await search();
+  assert.ok(result.isError);
+  assert.match(result.content, /^a.txt:1: evidence[\s\S]*incomplete/i);
+  assert.equal(result.details.truncated, true);
+  matched = false;
+  const empty = await search();
+  assert.ok(empty.isError);
+  assert.match(empty.content, /unreadable file/);
+  assert.doesNotMatch(empty.content, /No matches found/);
 });

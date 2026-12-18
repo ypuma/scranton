@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { PACKAGE_ROOT, parseCommandSpec } from './config.js';
-import { killTree } from './process-tree.js';
+import { monitorPipelineChild } from './pipeline-process.js';
+import { knownSecrets } from './diagnostic-secrets.js';
+import { childEnv } from './tools/environment.js';
+import { PROVIDER_ENV_NAMES } from './credentials/environment.js';
 import { credentialsDirectory } from './credentials/store.js';
 
 export function resolvePipelineCommand({ env = process.env, root = PACKAGE_ROOT, platform = process.platform, arch = process.arch } = {}) {
@@ -57,56 +60,75 @@ function bundledFile(runtime, relative) {
 
 export function pipelineChildEnv(env = process.env) {
   // Do not propagate unrelated provider credentials into the engine or its checks.
-  const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !/API_KEY|TOKEN|SECRET|PASSWORD|^SCRANTON_PIPELINE_KEY_|^SCRANTON_PROVIDER_.*_KEY$|^SCRANTON_(RUN_LEASE|PARENT_GUARD)$/i.test(k)));
-  if (env.SCRANTON_CREDENTIALS_DIR) childEnv.SCRANTON_CREDENTIALS_DIR = credentialsDirectory({ env });
-  return childEnv;
+  const filtered = childEnv(env);
+  if (env.SCRANTON_CREDENTIALS_DIR) filtered.SCRANTON_CREDENTIALS_DIR = credentialsDirectory({ env });
+  return filtered;
 }
 export function spawnPipeline(spec, args, env = process.env) {
+  // Bind provider aliases alongside the helper. Python can then scope the
+  // bridge's environment without keeping a second provider catalogue.
+  const aliases = Object.entries(PROVIDER_ENV_NAMES).map(([id, names]) =>
+    [id, names.filter(name => env[name])]).filter(([, names]) => names.length);
   // Resume rebinds saved bridge paths after upgrades without rewriting the audited config.
   return spawn(spec.argv[0], [...spec.argv.slice(1), ...args], { cwd: PACKAGE_ROOT, env: {
     ...env, // Includes the same SCRANTON_SANDBOX_HELPER override that Team inherits from Tauri.
+    SCRANTON_PIPELINE_BRIDGE_ENV: JSON.stringify(Object.fromEntries(aliases)),
     SCRANTON_PIPELINE_COMPLETION_COMMAND: JSON.stringify([process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-complete.js')]),
     SCRANTON_PIPELINE_NATIVE_COMMAND: JSON.stringify([process.execPath, path.join(PACKAGE_ROOT, 'tools/pipeline-sandbox.js')]),
   }, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
 }
-export function execPipeline(spec, args, { env = process.env, timeoutMs = 15000, signal } = {}) {
-  return new Promise((resolve) => {
-    if (signal?.aborted) { resolve({ code: null, value: null, error: 'Pipeline command cancelled', stderr: '' }); return; }
-    const child = spawnPipeline(spec, args, pipelineChildEnv(env));
-    let stdout = '', stderr = '', error = null;
-    const stop = (message) => { error = message; void killTree(child); };
-    const abort = () => stop('Pipeline command cancelled');
-    signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => stop(args[0] === 'sandbox' && args[1] === 'check'
-      ? args[2] === '--mode' && args[3] === 'scranton' ? 'Scranton sandbox did not answer in time' : 'Docker did not answer in time'
-      : 'Pipeline command timed out'), timeoutMs);
-    child.stdin.on('error', () => {}); child.stdin.end();
-    child.stdout.on('data', (d) => { stdout = (stdout + d).slice(-1024 * 1024); });
-    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-8192); });
-    child.on('error', () => { error = 'Pipeline command could not start'; });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      let value = null;
-      try { value = JSON.parse(stdout.trim()); } catch {}
-      resolve({ code, value, error: error ?? (value ? null : 'Pipeline command returned invalid JSON'), stderr });
-    });
-  });
+export async function execPipeline(spec, args, { env = process.env, timeoutMs = 15000, signal } = {}) {
+  if (signal?.aborted) return { code: null, value: null, error: 'Pipeline command cancelled', stderr: '' };
+  const child = spawnPipeline(spec, args, pipelineChildEnv(env));
+  const timeoutMessage = args[0] === 'sandbox' && args[1] === 'check'
+    ? args[2] === '--mode' && args[3] === 'scranton' ? 'Scranton sandbox did not answer in time' : 'Docker did not answer in time'
+    : 'Pipeline command timed out';
+  return monitorPipelineChild(child, { timeoutMs, timeoutMessage, signal, diagnosticValues: knownSecrets(env) });
 }
-const probes = new Map();
+
+const probes = new WeakMap();
+const PROBE_TTL = 30000;
+function probeKey(spec, env) {
+  // Probe again on replacement even if the command path stayed the same.
+  // The short expiry also covers changes to the interpreter's dependencies.
+  const paths = spec.argv.filter(arg => path.isAbsolute(arg) || /^\.{1,2}[/\\]/.test(arg));
+  if (spec.source === 'bundled') paths.push(path.resolve(spec.argv[0], process.platform === 'win32' ? '../..' : '../../..', 'launch.json'));
+  const stamps = paths.map(file => {
+    try {
+      const s = fs.statSync(path.resolve(PACKAGE_ROOT, file));
+      return [s.dev, s.ino, s.mode, s.size, s.ctimeMs, s.mtimeMs];
+    } catch { return null; }
+  });
+  return JSON.stringify([spec.source, spec.argv, stamps, env.PATH ?? env.Path, env.PYTHONPATH, env.PYTHONHOME]);
+}
+
 export async function probePipeline(options = {}) {
+  const { env = process.env, signal, timeoutMs } = options;
   let spec;
   try { spec = resolvePipelineCommand(options); }
   catch (e) { return { available: false, reason: e.message, version: null, source: null }; }
-  const key = JSON.stringify(spec.argv);
-  if (probes.has(key)) return probes.get(key);
-  const pending = execPipeline(spec, ['version'], options).then((r) => {
-    const available = r.code === 0 && typeof r.value?.version === 'string';
-    if (!available) probes.delete(key);
+  if (signal?.aborted) return { available: false, reason: 'Pipeline command cancelled', version: null, source: spec.source };
+  const key = probeKey(spec, env);
+  let cache = probes.get(env);
+  if (!cache) probes.set(env, cache = new Map());
+  const previous = cache.get(key);
+  if (previous?.until > performance.now()) return { ...previous.result };
+  if (previous?.pending && previous.signal === signal && previous.timeoutMs === timeoutMs) return { ...await previous.pending };
+  const check = async () => {
+    const r = await execPipeline(spec, ['version'], options);
+    const available = !r.error && r.code === 0 && typeof r.value?.version === 'string' && Boolean(r.value.version.trim());
     return { available, reason: available ? null : r.error ?? 'Pipeline version probe failed', version: available ? r.value.version : null, source: spec.source };
-  });
-  probes.set(key, pending);
-  return pending;
+  };
+  // Callers with different deadlines/cancellation signals never share a child.
+  if (previous?.pending) return check();
+  const entry = { pending: check(), signal, timeoutMs };
+  cache.set(key, entry);
+  if (cache.size > 16) cache.delete(cache.keys().next().value);
+  try {
+    const result = await entry.pending;
+    if (result.available && cache.get(key) === entry) cache.set(key, { result, until: performance.now() + PROBE_TTL });
+    return { ...result };
+  } finally { if (cache.get(key) === entry) cache.delete(key); }
 }
 
 export async function probePipelineSandbox(spec, { image, ...options } = {}) {
@@ -136,10 +158,12 @@ export async function probePipelineNative(spec, { windowsMode, ...options } = {}
     }
     const result = unavailablePipelineNative(fallback, native.platform);
     for (const mode of windowsMode ? [windowsMode] : ['low', 'strict']) {
-      const linux = native.platform === 'linux';
-      const p = native[mode], backend = linux ? 'bubblewrap' : mode === 'low' ? 'low-integrity' : 'appcontainer', checkNetwork = linux || mode === 'strict' ? 'none' : 'allow';
+      const p = native[mode];
+      const backend = native.platform === 'linux' ? 'bubblewrap' : native.platform === 'darwin' ? 'seatbelt'
+        : mode === 'low' ? 'low-integrity' : 'appcontainer';
+      const checkNetwork = native.platform === 'win32' && mode === 'low' ? 'allow' : 'none';
       if (p?.protocol !== 1 || p.windows_mode !== mode) continue;
-      if (['win32', 'linux'].includes(native.platform) && p.available === true && p.reason === null && p.backend === backend && p.check_network === checkNetwork && p.setup_network_allowed === (mode === 'low')) {
+      if (['win32', 'linux', 'darwin'].includes(native.platform) && p.available === true && p.reason === null && p.backend === backend && p.check_network === checkNetwork && p.setup_network_allowed === (mode === 'low')) {
         result.modes[mode] = { available: true, reason: null, backend, checkNetwork, setupNetworkAllowed: p.setup_network_allowed };
       } else if (p.available === false && typeof p.reason === 'string' && p.reason.trim()) {
         result.modes[mode].reason = p.reason.trim().slice(0, 1024);

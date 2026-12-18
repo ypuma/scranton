@@ -1,13 +1,14 @@
 """Content-addressed evidence and deterministic trace scoring (no model or clock)."""
 import hashlib
+import io
 import json
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from scranton_pipeline.observability import _append, _rows
+from scranton_pipeline.observability import _append, _append_rows, _rows, _stamp, iter_rows
 from scranton_pipeline.tools._locking import file_lock
 from scranton_pipeline.tools.secrets import Redactor
 
@@ -29,20 +30,23 @@ def check_id(item: dict[str, Any], stage: str, commit: str) -> str:
         "status": item["status"], "exit_code": item["exit_code"], "sha256": hashlib.sha256(item.get("output_tail", "").encode()).hexdigest()})
 
 
-def diff_hunks(diff: str) -> list[dict[str, Any]]:
+def diff_hunks(diff: str, *, paths: Sequence[str] = ()) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    structured = iter(paths)
     path = ""
     header: list[str] = []
     chunk: list[str] = []
-    def finish() -> None:
-        if chunk:
+    def finish(*, file_end: bool = False) -> None:
+        if chunk or (file_end and header and header[0].startswith("diff --git ")):
             text = "".join(header + chunk)
             result.append({"evidence_id": evidence_id("H", {"path": path, "content": text}), "path": path, "content": text})
-    for line in diff.splitlines(keepends=True):
+    # Only LF separates Git records. CR and Unicode line separators can
+    # occur inside an ordinary source line, including before "diff --git".
+    for line in io.StringIO(diff):
         if line.startswith("diff --git "):
-            finish()
+            finish(file_end=True)
             header, chunk = [line], []
-            path = line.rstrip().split(" b/", 1)[-1].strip('"')
+            path = next(structured, line.rstrip().split(" b/", 1)[-1].strip('"'))
         elif line.startswith("@@"):
             finish()
             chunk = [line]
@@ -50,18 +54,51 @@ def diff_hunks(diff: str) -> list[dict[str, Any]]:
             chunk.append(line)
         else:
             header.append(line)
-    finish()
+    finish(file_end=True)
     return result
 
 
+class GroundingJournal:
+    """One run's ID set and record count. Lanes share these under the file locks."""
+
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
+        self._evidence_version: tuple[int, ...] | None = None
+        self._ids: set[str] = set()
+        self._trace_version: tuple[int, ...] | None = None
+        self._count = 0
+
+    def register(self, rows: Iterable[dict[str, Any]]) -> None:
+        path = self.run_dir / "evidence.jsonl"
+        with file_lock(path.with_suffix(".lock")):
+            version = _stamp(path)
+            if version != self._evidence_version:
+                self._ids = {r["id"] for r in iter_rows(path)}
+                self._evidence_version = version
+            fresh: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                if row["id"] not in self._ids:
+                    fresh.setdefault(row["id"], row)
+            if fresh:
+                _append_rows(path, list(fresh.values()))
+                self._ids.update(fresh)
+                self._evidence_version = _stamp(path)
+
+    def append_trace(self, row: dict[str, Any]) -> int:
+        path = self.run_dir / "grounding.jsonl"
+        with file_lock(path.with_suffix(".lock")):
+            if _stamp(path) != self._trace_version:
+                # The legacy sequence counts valid records, including settings.
+                self._count = sum(1 for _ in iter_rows(path))
+            seq = self._count + 1
+            _append(path, {"seq": seq, **row})
+            self._count = seq
+            self._trace_version = _stamp(path)
+            return seq
+
+
 def register(run_dir: Path, rows: Iterable[dict[str, Any]]) -> None:
-    path = run_dir / "evidence.jsonl"
-    with file_lock(path.with_suffix(".lock")):
-        seen = {r["id"] for r in _rows(path)}
-        for row in rows:
-            if row["id"] not in seen:
-                _append(path, row)
-                seen.add(row["id"])
+    GroundingJournal(run_dir).register(rows)
 
 
 def registry_row(item: dict[str, Any], *, kind: str, stage: str = "", commit: str = "") -> dict[str, Any]:
@@ -75,10 +112,8 @@ def registry_row(item: dict[str, Any], *, kind: str, stage: str = "", commit: st
         "truncated": item.get("truncated", False), "ok": item.get("ok", item.get("status", "passed") == "passed")}
 
 
-def append_trace(run_dir: Path, row: dict[str, Any]) -> None:
-    path = run_dir / "grounding.jsonl"
-    with file_lock(path.with_suffix(".lock")):
-        _append(path, {"seq": len(_rows(path)) + 1, **row})
+def append_trace(run_dir: Path, row: dict[str, Any]) -> int:
+    return GroundingJournal(run_dir).append_trace(row)
 
 
 def score_trace(rows: Iterable[dict[str, Any]], *, answer: float | None = None) -> dict[str, Any]:

@@ -30,18 +30,23 @@ const controlFor = (runId) => parseControl({
 function harness() {
   const page$ = installDom();
   globalThis.CSS = { escape: (s) => s };
-  const scope = { chat: 'a' };
+  const scope = { chat: 'a', revision: 'a'.repeat(64) };
   const stream = [];
-  const posts = [];
+  const posts = [], headers = [];
   let answer;
   globalThis.fetch = async (url, opts = {}) => {
     posts.push({ url, body: JSON.parse(opts.body) });
+    headers.push(opts.headers);
     const data = await new Promise((resolve) => { answer = resolve; });
     return { ok: true, status: 202, json: async () => data };
   };
   const panel = createChatPanel({
     getState: () => liveState(`run-${scope.chat}`, stream),
-    getControl: () => ({ control: controlFor(`run-${scope.chat}`), mode: 'live', gates: { on: true, alive: true }, gone: false }),
+    getControl: () => {
+      const control = controlFor(`run-${scope.chat}`);
+      control.run.revision = scope.revision;
+      return { control, mode: 'live', gates: { on: true, alive: true }, gone: false };
+    },
     url: (suffix) => `/api/projects/core/chats/${scope.chat}/${suffix}`,
   });
   // the composer and the transcript are islands: their ids are answered from the stores
@@ -55,7 +60,7 @@ function harness() {
     scope.chat = chat;
     panel.reset();
   };
-  return { $, panel, posts, stream, draft, switchTo, answer: (data) => answer(data), tick: () => new Promise((r) => setTimeout(r, 10)) };
+  return { $, panel, posts, headers, scope, stream, draft, switchTo, answer: (data) => answer(data), tick: () => new Promise((r) => setTimeout(r, 10)) };
 }
 
 // reset() also clears the outbox stale timer, which would keep the test process alive for 20 s
@@ -132,4 +137,31 @@ test('an answer that arrives after a chat switch is ignored', async (t) => {
   h.answer({ id: 'msg-4', delivery: 'queued' });
   await next;
   assert.deepEqual(ids(h), ['queued']);
+});
+
+test('messages name the owner, and editing ahead of the acknowledgement keeps the new draft', async t => {
+  const h = start(t);
+  h.draft('first message');
+  const sent = h.$('chat-form').fire('submit');
+  h.draft('next message');
+  h.answer({ id: 'm', delivery: 'queued' });
+  await sent;
+  assert.equal(h.$('chat-text').value, 'next message');
+  assert.equal(h.headers[0]['If-Match'], '"' + h.scope.revision + '"');
+  assert.deepEqual(ids(h), ['queued']);
+});
+
+test('a replaced owner cannot receive an old draft or a late delivery', async t => {
+  const h = start(t);
+  h.draft('old run only');
+  const sent = h.$('chat-form').fire('submit');
+  h.scope.revision = 'b'.repeat(64);
+  h.panel.render();
+  assert.equal(h.$('chat-text').value, '');
+  assert.equal(h.$('chat-send').disabled, false);
+  h.draft('new run only');
+  h.answer({ id: 'm', delivery: 'queued' });
+  await sent;
+  assert.equal(h.$('chat-text').value, 'new run only');
+  assert.deepEqual(ids(h), []);
 });

@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { sampleLocation } from './workspace-path.js';
+import { createBriefCache } from './brief-cache.js';
+import { createJournalReader } from './journal-file.js';
 import { canonicalDirectory, checkScopedPath } from './context/paths.js';
 import { LIMITS } from './context/limits.js';
 import { isRelativeFile } from './context/shared.js';
+import { projectChanges } from '../../visualizer/public/js/project-changes.js';
+import { toolHistory, tracked } from '../../visualizer/public/js/tool-results.js';
 import { sameFileIdentity } from './context/file-identity.js';
 
 const text = (value) => typeof value === 'string' ? value : '';
@@ -34,7 +39,13 @@ export function boundedRead(file, max = MAX_HISTORY_BYTES, hardened = false) {
     return bytes.toString('utf8', 0, size);
   } finally { fs.closeSync(fd); }
 }
-const stamp = (file, hardened) => { try { if (hardened) checkPath(file, hardened); const s = fs.statSync(file); return [s.ino, s.size, s.mtimeMs, s.ctimeMs]; } catch { return null; } };
+const stamp = (file, hardened) => {
+  try {
+    if (hardened) checkPath(file, hardened);
+    const s = fs.statSync(file, { throwIfNoEntry: false });
+    return s ? [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs] : null;
+  } catch { return null; }
+};
 const linesWithin = (lines, max) => {
   const result = [];
   let size = 0;
@@ -46,24 +57,57 @@ const linesWithin = (lines, max) => {
   return result.join('\n');
 };
 
-function readRun(dir, fallbackId = null, hardened = false, caps = {}) {
+// The sidebar needs only the run envelope and milestone outcomes. Context
+// packing below still uses its own path checks, byte budget and tool evidence.
+const headers = new Set(['run_started', 'plan_ready', 'milestone_started', 'milestone_finished', 'run_reply', 'run_finished']);
+const summaryEvents = createJournalReader(() => {
+  const events = [], last = new Map();
+  return {
+    add(event) {
+      const id = text(event.runId);
+      if (!id) return;
+      if (Number.isSafeInteger(event.seq)) {
+        if ((last.get(id) ?? 0) >= event.seq) return;
+        last.set(id, event.seq);
+      }
+      if (headers.has(event.type)) events.push(event);
+      else if (!events.length) events.push({ runId: id });
+    },
+    snapshot: () => events,
+  };
+}, { limit: 16, maxBytes: MAX_HISTORY_BYTES });
+
+function signatureFor(dir, hardened, caps) {
+  const stamps = ['state.json', 'events.jsonl', 'michael/plan.json'].map(name => stamp(path.join(dir, name), hardened));
+  return { stamps, signature: JSON.stringify([hardened ? caps : null, ...stamps]) };
+}
+
+function readRun(dir, fallbackId = null, hardened = false, caps = {}, briefs = null, fingerprint = signatureFor(dir, hardened, caps)) {
   const key = dir, selectedCache = hardened ? contextCache : cache;
   let degraded = false;
   const failed = (error) => { if (error.code !== 'ENOENT') degraded = true; };
-  const signature = JSON.stringify([hardened ? caps : null, ...['state.json', 'events.jsonl', 'michael/plan.json'].map((name) => stamp(path.join(dir, name), hardened))]);
+  const { stamps, signature } = fingerprint;
   const readJson = (name) => { try { return JSON.parse(boundedRead(path.join(dir, name), hardened ? caps[name] ?? 0 : 1048576, hardened)); } catch (error) { failed(error); return null; } };
-  const prior = selectedCache.get(key);
-  if (prior?.signature === signature) return prior.run;
+  const prior = (briefs?.previous ?? selectedCache).get(key);
+  if (prior?.signature === signature) {
+    if (briefs) briefs.retain(key, prior);
+    return prior.run;
+  }
   const remember = (run, context = null) => {
+    if (briefs) {
+      if (!degraded) briefs.retain(key, { signature, run });
+      return run;
+    }
     selectedCache.delete(key); selectedCache.set(key, { signature, run, context, degraded });
     if (selectedCache.size > (hardened ? 1024 : 512)) selectedCache.delete(selectedCache.keys().next().value);
     return run;
   };
-  const state = readJson('state.json');
-  const planFile = readJson('michael/plan.json');
+  const state = !briefs || stamps[0] ? readJson('state.json') : null;
+  const planFile = !briefs || stamps[2] ? readJson('michael/plan.json') : null;
   let events = [];
   try {
-    events = boundedRead(path.join(dir, 'events.jsonl'), hardened ? caps['events.jsonl'] ?? 0 : MAX_HISTORY_BYTES, hardened).split('\n').flatMap((raw) => {
+    const file = path.join(dir, 'events.jsonl');
+    events = briefs && !stamps[1] ? [] : !hardened ? summaryEvents(file) ?? [] : boundedRead(file, caps['events.jsonl'] ?? 0, hardened).split('\n').flatMap((raw) => {
       try { const event = JSON.parse(raw); if (event && typeof event === 'object') return [event]; if (hardened) degraded = true; return []; }
       catch { if (hardened && raw.trim()) degraded = true; return []; }
     });
@@ -76,6 +120,9 @@ function readRun(dir, fallbackId = null, hardened = false, caps = {}) {
   const plan = planFile?.runId === runId ? planFile : null;
   const start = events.find((e) => e.type === 'run_started');
   const finish = events.findLast((e) => e.type === 'run_finished');
+  const status = text(finish?.status) || text(snapshot?.status) || 'unknown';
+  const startedAt = text(start?.ts) || null, endedAt = text(finish?.ts) || (['finished', 'failed', 'aborted'].includes(status) ? text(snapshot?.updatedAt) || null : null);
+  if (briefs) return remember({ runId, status, startedAt, endedAt });
   const published = events.findLast((e) => e.type === 'plan_ready');
   const milestones = new Map();
   for (const source of [plan?.milestones, snapshot?.milestones, published?.milestones]) {
@@ -90,7 +137,6 @@ function readRun(dir, fallbackId = null, hardened = false, caps = {}) {
     }
   }
   const goal = text(start?.request) || text(snapshot?.request) || text(plan?.request);
-  const status = text(finish?.status) || text(snapshot?.status) || 'unknown';
   const summary = linesWithin([
     `Outcome: ${line(status).slice(0, 80)}${line(finish?.summary) ? ` — ${line(finish.summary).slice(0, 600)}` : ''}`,
     ...[...milestones.values()].map((m) => `- ${line(m.title).slice(0, 180)}: ${line(m.status) || 'pending'}`)
@@ -99,26 +145,80 @@ function readRun(dir, fallbackId = null, hardened = false, caps = {}) {
   const reply = stored && ['answer', 'report', 'summary'].includes(stored.kind) && typeof stored.text === 'string'
     ? { kind: stored.kind, text: stored.text.slice(0, 4000), ...(stored.truncated || stored.text.length > 4000 ? { truncated: true } : {}) } : null;
   const usage = snapshot?.usage ? { tokens: snapshot.usage.tokens, cost: snapshot.usage.cost } : snapshot?.agents ? Object.values(snapshot.agents).reduce((sum, a) => ({ tokens: sum.tokens + (a?.totals?.input ?? 0) + (a?.totals?.output ?? 0), cost: sum.cost + (a?.totals?.cost ?? 0) }), { tokens: 0, cost: 0 }) : null;
-  const startedAt = text(start?.ts) || null, endedAt = text(finish?.ts) || (['finished', 'failed', 'aborted'].includes(status) ? text(snapshot?.updatedAt) || null : null);
-  const files = [...new Set(events.filter((e) => e.type === 'agent_tool' && e.agent === 'dwight' && ['write', 'edit'].includes(e.tool))
-    .map((e) => text(e.targetFile)).filter(isRelativeFile))].slice(0, 30);
+  const simulated = start?.execution?.simulated === true || snapshot?.execution?.simulated === true;
+  const record = { runId, goal, status, reply, usage, startedAt, endedAt, summary, ...(simulated && { simulated: true }) };
+  const integrated = projectChanges(finish?.integrated ?? snapshot?.integrated);
+  if (simulated) {
+    // Older registry demos and standalone demos may have integrated actual
+    // files. Retain the paths as a reminder to inspect them, never a fake QA result.
+    if (!integrated?.paths.length || sampleLocation(start?.workspace ?? snapshot?.workspace, runId)) return remember(record);
+    record.demoFiles = integrated.paths;
+    return remember(record, { id: runId, engine: 'team', startedAt, endedAt, status: 'simulated',
+      request: 'Scripted demo', outcome: 'Demo files written. Check current contents.', plan: [],
+      files: integrated.paths, integratedCount: integrated.total, reply: null });
+  }
+  if (!hardened) return remember(record);
+  const targets = new Set();
+  // Older journals and shared folders provide only tool evidence.
+  if (!integrated) for (const [call, result] of toolHistory(events)) {
+    if (call.agent !== 'dwight' || !['write', 'edit'].includes(call.tool)) continue;
+    if (tracked(call) && result?.outcome !== 'ok') continue;
+    if (isRelativeFile(text(call.targetFile))) targets.add(call.targetFile);
+    if (targets.size === LIMITS.files) break;
+  }
+  const files = integrated?.paths ?? [...targets];
   const context = { id: runId, engine: 'team', startedAt, endedAt, status: finish && ['success', 'partial', 'failed', 'aborted'].includes(finish.status) ? finish.status : 'interrupted',
     request: goal, outcome: text(finish?.summary) || (reply?.kind === 'answer' ? 'answered' : finish ? text(finish.status) : 'Interrupted'),
     plan: [...milestones.values()].slice(0, 32).map((m) => ({ title: text(m.title), status: text(m.status) || 'pending' })), files,
+    ...(integrated && { integratedCount: integrated.total }),
     reply: stored && ['answer', 'report', 'summary'].includes(stored.kind) && typeof stored.text === 'string' ? { kind: stored.kind, text: stored.text, truncated: Boolean(stored.truncated || stored.text.length > 16000) } : null };
-  return remember({ runId, goal, status, reply, usage, startedAt, endedAt, summary }, context);
+  return remember(record, context);
+}
+
+export function createRunBriefs(limit = 65536, maxChars = 20 * 1024 * 1024) {
+  const cache = createBriefCache(limit, maxChars);
+  return function begin(cancelled) {
+    const briefs = cache();
+    const { previous } = briefs;
+    function *history(hive) {
+      const runs = [];
+      for (const [dir, id] of directories(hive)) {
+        const files = signatureFor(dir);
+        if (files.stamps[1]?.[2] > 131072 && previous.get(dir)?.signature !== files.signature) {
+          const journal = path.join(dir, 'events.jsonl');
+          // readRun applies the same fallback to saved state for broken or oversized history.
+          yield summaryEvents.warm(journal, '', { slice: 131072, cancelled }).catch(() => {});
+        }
+        const run = readRun(dir, id, false, {}, briefs, files);
+        if (!id) return orderedRuns(runs, run);
+        if (run) runs.push(run);
+        yield;
+      }
+    }
+    history.complete = briefs.complete;
+    return history;
+  };
+}
+
+function *directories(hive) {
+  try {
+    for (const entry of fs.readdirSync(path.join(hive, 'runs'), { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) yield [path.join(hive, 'runs', entry.name), entry.name];
+    }
+  } catch { /* a new chat may have no archive */ }
+  yield [hive, null];
 }
 
 export function listRuns(hiveDir) {
   const runs = [];
-  try {
-    for (const entry of fs.readdirSync(path.join(hiveDir, 'runs'), { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const run = readRun(path.join(hiveDir, 'runs', entry.name), entry.name);
-      if (run) runs.push(run);
-    }
-  } catch {}
-  const current = readRun(hiveDir);
+  for (const [dir, id] of directories(hiveDir)) {
+    const run = readRun(dir, id);
+    if (!id) return orderedRuns(runs, run);
+    if (run) runs.push(run);
+  }
+}
+
+function orderedRuns(runs, current) {
   if (current) {
     const duplicate = runs.findIndex((r) => r.runId === current.runId);
     if (duplicate >= 0) runs.splice(duplicate, 1);
@@ -132,7 +232,8 @@ export function formatThreadContext(runs, { maxChars = 8000 } = {}) {
   const kept = [];
   let remaining = max;
   for (const run of [...runs].reverse()) {
-    const lines = [
+    if (run.simulated && !run.demoFiles?.length) continue;
+    const lines = run.simulated ? ['Scripted demo wrote files. Check current contents of ' + run.demoFiles.map(line).join(', ')] : [
       `Run ${line(run.runId)} | ${line(run.status)}`,
       `Goal: ${line(run.goal)}`,
       ...(run.reply ? [`Reply (${line(run.reply.kind)}): ${line(run.reply.text).slice(0, 1500)}`] : []),

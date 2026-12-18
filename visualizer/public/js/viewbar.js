@@ -1,4 +1,4 @@
-// The view bar on the right edge: the two views of a chat, the side panels, the setup dialogs and Settings. It is an
+// The workspace toolbar: the two views of a chat, the side panels, the setup dialogs and Settings. It is an
 // island drawn from viewbar-store.js. Chat, Dashboard, Agents and Accounts already have their owners and their rules
 // (who may open what, what a pipeline chat calls its second view): this fills their parts from the chat header's
 // switch (chat-head-store.js) and the top bar's handles (topbar-store.js) and presses them, so there is one place

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { commitContext } from '../../src/core/context/writer.js';
 import { createContextStore, normalizeNotes } from '../../src/core/context/store.js';
 import { replaceDuringRead } from './fixtures/replace-during-read.js';
 
@@ -19,7 +21,7 @@ test('missing/corrupt/oversized files default independently; atomic writes leave
   assert.deepEqual(s.settings(), { crossChat: true, budget: { mode: 'percent', value: 10 }, models: {} }); assert.equal(s.notes().updatedAt, null); assert.deepEqual(c.state(), { resetAt: null });
   s.configure({ crossChat: false }); s.setNotes('text'); c.setReset('2026-01-01T00:00:00Z');
   assert.deepEqual(s.settings(), { crossChat: false, budget: { mode: 'percent', value: 10 }, models: {} }); assert.equal(c.state().resetAt, '2026-01-01T00:00:00.000Z');
-  const root = path.join(data, 'projects/project/context'); assert.deepEqual(fs.readdirSync(root).sort(), ['notes.md', 'settings.json']);
+  const root = path.join(data, 'projects/project/context'); assert.deepEqual(fs.readdirSync(root).sort(), ['.writer.sqlite', 'notes.md', 'settings.json']);
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(root, 'notes.md')).mode & 0o777, 0o600);
   fs.writeFileSync(path.join(root, 'notes.md'), 'x'.repeat(65537)); assert.equal(s.notes().text, '');
   fs.writeFileSync(path.join(root, 'settings.json'), '{broken'); assert.deepEqual(s.settings(), { crossChat: true, budget: { mode: 'percent', value: 10 }, models: {} });
@@ -109,5 +111,95 @@ test('settings refuse lone-surrogate override ids instead of consuming JSON esca
     assert.throws(() => s.configure({ models: { [key]: rule } }), { status: 400 });
     const file = path.join(data, 'projects/project/context/settings.json'); fs.writeFileSync(file, JSON.stringify({ v: 2, crossChat: false, models: { [key]: rule } }));
     const read = createContextStore(data, 'project'); assert.equal(read.settings().crossChat, true); assert.equal(read.degraded, true);
+  }
+});
+
+test('conditional edits do not replace damaged context with fallback defaults', (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project');
+  s.configure({ crossChat: false });
+  const target = path.join(data, 'projects/project/context/settings.json');
+  fs.writeFileSync(target, '{bad');
+  assert.throws(() => s.configure({ crossChat: false }, { crossChat: true }), { status: 409 });
+  assert.equal(fs.readFileSync(target, 'utf8'), '{bad');
+  s.setNotes('a separate field can still be saved');
+  assert.equal(s.notes().text, 'a separate field can still be saved');
+});
+
+test('a contended save retries asynchronously, checks fresh state and leaves no journal', async (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project');
+  s.configure({ crossChat: false });
+  const root = path.join(data, 'projects/project/context'), gate = path.join(root, '.writer.sqlite');
+  const db = new DatabaseSync(gate);
+  db.exec('PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE');
+  try {
+    assert.throws(() => s.configure({ crossChat: true }), { status: 409, code: 'CONTEXT_BUSY' });
+    assert.throws(() => s.setNotes('will not land'), { status: 409 });
+    assert.equal(s.settings().crossChat, false);
+    assert.equal(s.notes().text, '');
+    const pending = commitContext(() => s.configure({ crossChat: true }, { crossChat: false }));
+    setTimeout(() => db.exec('ROLLBACK'), 35);
+    await pending;
+  } finally { db.close(); }
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.writer.sqlite', 'settings.json']);
+  assert.equal(fs.statSync(gate).size, 0);
+  assert.equal(s.settings().crossChat, true);
+});
+
+test('the lock is never opened over a populated, linked or unexpected lock artifact', (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project');
+  s.setNotes('preserve');
+  const root = path.join(data, 'projects/project/context'), gate = path.join(root, '.writer.sqlite');
+  const refuses = () => assert.throws(() => s.setNotes('ignore'), { status: 409 });
+  fs.writeFileSync(gate + '-journal', 'not ours');
+  refuses();
+  assert.equal(fs.readFileSync(gate + '-journal', 'utf8'), 'not ours');
+  fs.unlinkSync(gate + '-journal');
+  fs.linkSync(gate, gate + '-alias');
+  refuses();
+  fs.unlinkSync(gate + '-alias');
+  fs.writeFileSync(gate, 'not ours');
+  refuses();
+  assert.equal(fs.readFileSync(gate, 'utf8'), 'not ours');
+  assert.equal(s.notes().text, 'preserve');
+});
+
+test('a condition covering the project rule cannot lose a new override for the selected recipient', (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project'), other = createContextStore(data, 'project');
+  const expected = { budget: s.settings().budget, models: { m: null } };
+  const rule = { value: 24, mode: 'percent' };
+  other.configure({ models: { m: rule } });
+  assert.throws(() => s.configure({ budget: rule }, expected), { status: 409 });
+  assert.deepEqual(s.settings(), { crossChat: true, budget: expected.budget, models: { m: rule } });
+});
+
+for (const phase of ['open', 'read']) test('bounded retries take a fresh snapshot after a concurrent rename at ' + phase, (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project', undefined, { retryReplacement: true });
+  s.setNotes('original');
+  const file = path.join(data, 'projects/project/context/notes.md');
+  const replaced = replaceDuringRead(t, file, phase, false);
+  fs.writeFileSync(file + '.replacement', 'switched');
+  assert.equal(s.notes().text, 'switched');
+  assert.equal(replaced(), true);
+  assert.equal(s.degraded, false);
+});
+
+test('unconditional repairs preserve malformed bytes privately and never replace oversized files', (t) => {
+  const data = fixture(t), s = createContextStore(data, 'project');
+  s.setNotes('ok');
+  const root = path.join(data, 'projects/project/context');
+  for (const [file, write] of [['settings.json', () => s.configure({ crossChat: false })], ['notes.md', () => s.setNotes('fixed')]]) {
+    const target = path.join(root, file);
+    const invalid = Buffer.from([255, 0, 97]);
+    fs.writeFileSync(target, invalid);
+    write();
+    const matches = fs.readdirSync(root).filter((entry) => entry.startsWith(file + '.') && entry.endsWith('.invalid'));
+    assert.equal(matches.length, 1);
+    const backup = path.join(root, matches[0]);
+    assert.deepEqual(fs.readFileSync(backup), invalid);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(backup).mode & 0o777, 0o600);
+    const excess = Buffer.alloc(65537, 'x');
+    fs.writeFileSync(target, excess);
+    assert.throws(write, { status: 409 });
+    assert.deepEqual(fs.readFileSync(target), excess);
   }
 });

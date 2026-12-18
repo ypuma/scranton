@@ -23,7 +23,7 @@ function fakeFetch(t, answer) {
   const calls = [];
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
-    const call = { method: init.method ?? 'GET', url, body: init.body ? JSON.parse(init.body) : undefined };
+    const call = { method: init.method ?? 'GET', url, revision: new Headers(init.headers).get('if-match'), body: init.body ? JSON.parse(init.body) : undefined };
     calls.push(call);
     const r = await answer(call, calls.length);
     return r instanceof Response ? r : Response.json(r);
@@ -219,4 +219,147 @@ test('the project row of the sidebar opens the Skills drawer and leaves the chat
   await nav.view.act.row('skills', 'project', { project: 'core', chat: null });
   assert.deepEqual(opened, ['core']);
   assert.deepEqual(moved, [], 'no navigation');
+});
+
+test('a project update follows the saved mode unless the operator has an unapplied draft', async t => {
+  let answer = doc();
+  const { store } = setup(t, () => answer);
+  store.open('core'); await settle();
+  answer = doc({}, { mode: 'observe', revision: 4 });
+  await store.load();
+  assert.equal(store.snapshot().content.switch.mode, 'observe');
+  store.setMode('propose');
+  answer = doc({}, { mode: 'auto', revision: 5 });
+  await store.load();
+  const sw = store.snapshot().content.switch;
+  assert.equal(sw.mode, 'propose');
+  assert.equal(sw.current, 'auto');
+  assert.ok(sw.dirty);
+  store.setMode('auto');
+  assert.ok(!store.snapshot().content.switch.dirty);
+});
+
+for (const edit of ['body', 'locked', 'status', 'revision']) test('confirming disable requires the same reviewed ' + edit, async t => {
+  let answer = doc({}, { skills: SKILLS });
+  const { store, asked, calls } = setup(t, () => answer);
+  store.open('core'); await settle();
+  store.disable('cite-seen');
+  const patch = { locked: true, body: 'New text', status: 'active' };
+  const skill = edit === 'revision' ? SKILLS[0] : { ...SKILLS[0], [edit]: patch[edit] };
+  answer = doc({}, { skills: [skill], revision: edit === 'revision' ? 4 : 3 });
+  await store.load();
+  assert.match((await asked[0].action()).error, /changed/i);
+  assert.ok(!calls.some(c => c.method === 'POST'));
+});
+
+test('each write names its revision, and a 412 refresh never retries a mutation automatically', async t => {
+  let revision = 0;
+  const { store, calls } = setup(t, c => {
+    if (c.method === 'POST') {
+      revision = 1;
+      return Response.json({ error: 'Library changed' }, { status: 412 });
+    }
+    return revision ? doc({}, { revision, mode: 'observe' }) : RECORDING;
+  });
+  store.open('core'); await settle();
+  const result = await store.turnOn();
+  assert.match(result.error, /changed/i);
+  assert.deepEqual(calls.map(c => c.method), ['GET', 'POST', 'GET']);
+  assert.equal(calls[1].revision, '"skills-0"');
+  assert.equal(store.snapshot().content.switch.current, 'observe');
+});
+
+test('the first refresh after a mutation holds controls locked and failure requires a fresh read', async t => {
+  let release, posted = false, fixed = false;
+  const { store, asked, calls } = setup(t, c => {
+    if (c.method === 'POST') { posted = true; return { revision: 4 }; }
+    if (posted && !fixed) return new Promise(resolve => { release = resolve; });
+    return doc({}, { skills: SKILLS });
+  });
+  store.open('core'); await settle();
+  store.disable('cite-seen');
+  const pending = store.approve('new-one');
+  await settle();
+  assert.ok(store.snapshot().content.switch.disabled);
+  assert.match((await asked[0].action()).error, /wait|progress|refresh/i);
+  release(Response.json({ error: 'Refresh failed' }, { status: 500 }));
+  await pending;
+  assert.ok(store.snapshot().stale);
+  assert.match(store.snapshot().error, /Refresh failed/);
+  assert.ok(store.snapshot().content.skills.every(k => k.actions.every(a => a.disabled)));
+  assert.match((await store.approve('new-one')).error, /refresh/i);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+  fixed = true;
+  store.retry(); await settle();
+  assert.ok(!store.snapshot().stale && !store.snapshot().content.switch.disabled);
+});
+
+test('a removed project cannot retain a busy indicator, a previous error, or a working confirmation', async t => {
+  let pending = false, finish;
+  const { store, asked } = setup(t, c => pending ? new Promise(resolve => { finish = resolve; })
+    : c.method === 'POST' ? Response.json({ error: 'Old rejection' }, { status: 400 }) : doc({}, { skills: SKILLS }));
+  store.open('core'); await settle();
+  await store.lock('cite-seen');
+  store.disable('cite-seen');
+  pending = true;
+  const read = store.load();
+  store.projects({ mode: 'registry', projects: [] });
+  finish(doc());
+  await read;
+  assert.equal(store.snapshot().loading, false);
+  assert.match(store.snapshot().error, /project/i);
+  assert.doesNotMatch(store.snapshot().error, /Old rejection/);
+  assert.match((await asked[0].action()).error, /project|closed/i);
+});
+
+test('an invalid revision never offers unguarded approval controls', async t => {
+  const { store } = setup(t, () => doc({}, { revision: 'three', skills: SKILLS }));
+  store.open('core'); await settle();
+  assert.ok(store.snapshot().retry && !store.snapshot().content);
+});
+
+test('rollback cannot use a stale journal while a revision is loading or after the read failed', async t => {
+  let release, stuck = false;
+  const { store, asked } = setup(t, c => !c.url.includes('/journal') ? doc() : stuck
+    ? new Promise(resolve => { release = resolve; }) : { journal: [{ revision: 1 }] });
+  store.open('core'); await settle();
+  store.toggleHistory(true); await settle();
+  store.rollback();
+  stuck = true;
+  await store.load();
+  assert.ok(store.snapshot().content.history.rollbackDisabled);
+  release(Response.json({ error: 'Missing history' }, { status: 500 }));
+  await settle();
+  assert.ok(store.snapshot().content.history.rollbackDisabled);
+  assert.match((await asked[0].action()).error, /refresh|changed/i);
+});
+
+test('invalid journal rows never turn into a rollback of the entire library to revision zero', async t => {
+  let journal = [{ revision: null }, {}, { revision: '2' }, { revision: -1 }];
+  const { store, asked } = setup(t, c => c.url.includes('/journal') ? { journal } : doc());
+  store.open('core'); await settle();
+  store.toggleHistory(true); await settle();
+  const h = store.snapshot().content.history;
+  assert.ok(h.error && h.rollbackDisabled);
+  assert.deepEqual(h.choices, []);
+  store.rollback();
+  assert.equal(asked.length, 0);
+  journal = [{ revision: 0 }];
+  await store.retryHistory();
+  assert.deepEqual(store.snapshot().content.history.choices, [{ value: '0', label: 'revision 0' }]);
+});
+
+test('observe needs no learning model, and a later external change clears a superseded success message', async t => {
+  let revision = 2;
+  const { store } = setup(t, c => c.method === 'POST' ? { revision: ++revision } :
+    doc({}, { revision, mode: revision === 4 ? 'off' : revision === 3 ? 'observe' : 'auto' }));
+  store.open('core'); await settle();
+  store.setMode('observe');
+  assert.match(store.snapshot().content.switch.cost, /no model call/i);
+  await store.turnOn();
+  assert.match(store.snapshot().status, /on/);
+  revision++;
+  await store.load();
+  assert.equal(store.snapshot().status, '');
+  assert.equal(store.snapshot().content.switch.current, 'off');
 });

@@ -64,6 +64,22 @@ test('multi-attempt preview follows the projected file states in undo order with
   assert.equal((await previewUndo({ ...f, history })).totals.undone, 4);
 });
 
+test('a newer private demo leaves real workspace undo and goal preview independent', async t => {
+  const f = fixture(t);
+  const demoWorkspace = id => path.join(f.root, 'projects', 'core', 'chats', 'a', 'demo-' + id);
+  const sample = { ...f, workspace: demoWorkspace('b') };
+  fs.mkdirSync(sample.workspace, { recursive: true });
+  for (const [scope, id] of [[f, 'a'], [sample, 'b']]) {
+    record(scope, id);
+    write(scope.workspace, 'file', 'after');
+  }
+  const history = [{ runId: 'a', number: 1 }];
+  assert.equal((await previewUndo({ ...f, history, demoWorkspace })).totals.restore, 1);
+  assert.deepEqual((await undoRun({ ...f, runId: 'a', demoWorkspace })).restored, ['file']);
+  assert.equal(read(sample.workspace, 'file'), 'after');
+  assert.equal(read(f.workspace, 'file'), 'before');
+});
+
 test('a later changed file blocks earlier attempt operations until the later conflict clears', async t => {
   const f = fixture(t);
   record(f, 'a', 'earlier');
@@ -245,6 +261,24 @@ test('newest ten points retained; list is newest first; default undo skips undon
   assert.equal(fs.existsSync(path.dirname(manifestPath(f, 'run-00'))), false);
   write(f.workspace, 'file', 'after'); await undoRun({ hiveDir: f.hiveDir });
   write(f.workspace, 'file', 'after'); assert.equal((await undoRun({ hiveDir: f.hiveDir })).runId, 'run-10');
+});
+
+test('private sample history does not evict real project backups', t => {
+  const f = fixture(t);
+  const demoWorkspace = id => path.join(f.root, 'projects', 'core', 'chats', 'a', 'demo-' + id);
+  for (let i = 0; i < 10; i++) record(f, 'p' + i);
+  for (let i = 0; i < 12; i++) {
+    const id = 's' + String(i).padStart(2, '0');
+    fs.mkdirSync(demoWorkspace(id), { recursive: true });
+    record({ ...f, workspace: demoWorkspace(id) }, id);
+  }
+  const points = listRestorePoints(f.hiveDir, { demoWorkspace });
+  assert.equal(points.filter(p => !p.sample).length, 10);
+  assert.equal(points.filter(p => p.sample).length, 10);
+  assert.ok(points.some(p => p.runId === 'p0'));
+  assert.ok(!points.some(p => p.runId === 's00'));
+  record(f, 'project');
+  assert.equal(listRestorePoints(f.hiveDir, { demoWorkspace }).length, 20);
 });
 
 test('no integration changes means no restore point; user integration conflict still writes nothing', async (t) => {

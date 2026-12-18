@@ -63,9 +63,13 @@ Set the mode using **Permissions: Ask / Auto-approve / Bypass**, `--permissions 
 ```powershell
 node bin/scranton.js run "Check the change" --hive .scranton-hive --sandbox scranton --sandbox-network allow --approve write,edit --approval-timeout 600
 node bin/scranton.js watch WORKFLOW-ID --hive .scranton-hive
-node bin/scranton.js approve WORKFLOW-ID CALL-ID --yes --hive .scranton-hive
+node bin/scranton.js approve WORKFLOW-ID CALL-ID --step tool:0:0 --yes --hive .scranton-hive
 # To deny, use --no instead of --yes.
 ```
+
+Use the step printed with your request. The example uses the first tool of the first turn. A model may repeat a call ID, so a command copied from an earlier step can no longer approve a later request. Old commands without `--step` still work for the first approval of each ID.
+
+In the app, open **Proposed edits** to compare each replacement or **Create or overwrite** to read the proposed file. Scranton uses the arguments supplied by the agent. It does not open the target file to build the preview. Long requests have pages. A sent answer confirms delivery. Check the tool result to see what happened, especially when another person has the same request open.
 
 Additional approvals are opt-in in `ask` (`approvals.tools:[]` by default). `auto` grants configured tool approvals automatically; `bypass` skips them. Neither mode removes the protected-path clicks or permits direct writes to Scranton state. External access requests follow the separate rules above. The timeout defaults to 600 seconds. Denial or timeout becomes a model-visible tool error. Without a TTY, the CLI prints the separate approval command. For registry scope use `--data DIR --project ID --chat ID`. `watch` reads one workflow, not the whole run.
 

@@ -2,20 +2,19 @@
 // Plan, Checks, Review, Changes, Result and Activity sections, each only once it has something to show. A store:
 // the polling, the decisions and what the sections say; the island (visualizer/src/pipeline/) draws them, and
 // every text there is text (plans, diffs, reports and events quote the repository and the models).
-import { CLIENT_HEADERS } from './control.js';
+import { diffOf } from './diff.js';
+import { CLIENT_HEADERS, NOTIFY_MAX_AGE_MS } from './control.js';
 import { postJson } from './control-panel.js';
 import {
-  parseRunList, parseRunDoc, mergeEvents, runChoices, pickRun, runLine, stepper, lastWorkNode, announcement,
-  canCancel, canResume, createPoller, classifyDiff, diffFiles, buildDecision, reportLimitations, pipelineUrl,
-  runUrl, launchText, TERMINAL, RUN_STATUS, RUN_ID_RE, laneRows, evidenceView, activityEvents, EVENTS_PAGE,
-  CHAT_EVENTS_KEPT,
+  parseRunList, parseRunDoc, parseReply, phaseOfNode, mergeEvents, runChoices, pickRun, runLine, stepper, lastWorkNode, announcement,
+  canCancel, canResume, createPoller, buildDecision, reportLimitations, pipelineUrl,
+  runUrl, launchText, TERMINAL, RUN_STATUS, RUN_ID_RE, laneRows, evidenceView, activityEvents, CHAT_EVENTS_KEPT,
 } from './pipeline-model.js';
 import { pipelineChatEvent } from './chat-adapter-pipeline.js';
 import { parseUsage, parseLive, foldCalls } from './activity-model.js';
 import { detailError } from './scope.js';
 import { statusTone } from './status-tone.js';
 
-export const EVENTS_SHOWN = 300;
 const FRESH_MS = 15000;
 const MOVED = 'Another chat is on screen now. Nothing was sent.';
 // an earlier run opened in the Chat view is read page by page, up to this many pages
@@ -36,7 +35,7 @@ async function getDoc(url) {
 // confirm(opts): the shared confirm dialog. openRun(target, onStarted, { task, problem }): the New run drawer for
 // this chat's next run. onUpdate({ history }): what chat() returns may have changed; history: it is a run as the
 // page found it, not news. timers: setTimeout/clearTimeout (tests pass fakes).
-export function createPipelineView({ confirm, openRun, onChange, onUpdate, timers = globalThis } = {}) {
+export function createPipelineView({ confirm, openRun, onChange, onUpdate, onReview, timers = globalThis } = {}) {
   const listeners = new Set();
   // msg: the message line; announce: the polite line; focus: where the focus goes once drawn ('pv-msg', a gate's
   // title or status, a section heading); snap: what the island draws
@@ -85,7 +84,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   let expected = null;
   const currentId = () => (expected && !list?.runs.some((r) => r.runId === expected) ? null : pickRun(list, picked));
   // the next run may start once nothing in this chat is still going
-  const canStart = () => Boolean(list) && !list.active && !canCancel(run?.status);
+  const canStart = () => Boolean(list) && !list.active && !run?.live && !canCancel(run?.status);
 
   function say(text, tone = '') {
     autoShown = false;
@@ -107,10 +106,28 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     return true;
   }
 
+  // Only announce a transition we observed in this run. Opening a chat or an
+  // earlier run with an outstanding decision should never send an OS alert.
+  function reviewAlert(previous, id, mine) {
+    if (!onReview || previous?.runId !== id || previous.status !== 'running' || previous.simulated) return;
+    const gate = run?.status?.pending;
+    if (!gate) return;
+    const current = () => {
+      const s = run?.status;
+      return mine === gen && !historyOnly && !picked && !listError && currentId() === id
+        && s?.runId === id && s.status === 'awaiting_approval' && !s.simulated && !deciding && !busy
+        && !list.runs.find(r => r.runId === id)?.simulated
+        && s.pending?.gate === gate.gate && s.pending.digest === gate.digest
+        && Math.abs(Date.now() - Date.parse(s.updatedAt)) <= NOTIFY_MAX_AGE_MS;
+    };
+    if (current()) onReview(gate.gate, current);
+  }
+
   async function load() {
     const mine = gen;
     const seq = ++loadSeq;
-    const prevStatus = run?.status?.status ?? null;
+    const previous = run?.status;
+    const prevStatus = previous?.status ?? null;
     if (!list || !run?.status || TERMINAL.has(prevStatus) || !currentId()) await loadList();
     if (mine !== gen) return null;
     if (expected && list?.runs.some((r) => r.runId === expected)) expected = null;
@@ -145,14 +162,21 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     }
     runError = '';
     const fresh = seq > actionAt;
+    const changedPlan = parsed.status?.pending?.gate === 'plan' && parsed.status.pending.digest !== run?.status?.pending?.digest;
+    if (changedPlan) comment = '';
+    if (parsed.status?.pending?.digest !== run?.status?.pending?.digest) openFolds.delete('diff');
     run = {
       runId: id, status: parsed.status, live: parsed.live,
+      cancelling: fresh ? parsed.cancelling : run?.cancelling,
+      cancelError: fresh ? parsed.cancelError : run?.cancelError,
       launchError: fresh ? parsed.launchError : run?.launchError ?? null,
       events: mergeEvents(run?.events ?? [], parsed.events),
       chat: mergeEvents(run?.chat ?? [], parsed.events.filter(pipelineChatEvent), CHAT_EVENTS_KEPT),
       settled: run?.settled ?? id === startedHere,
       lastSeq: parsed.lastSeq ?? run?.lastSeq ?? 0,
-      plan: parsed.plan ?? run?.plan ?? null, review: parsed.review ?? run?.review ?? null, stderrTail: parsed.stderrTail,
+      plan: parsed.plan ?? (parsed.status?.pending?.gate === 'plan' || parsed.planError ? null : run?.plan ?? null),
+      planError: parsed.planError, planMasked: parsed.planMasked,
+      review: parsed.review ?? run?.review ?? null, stderrTail: parsed.stderrTail,
       // what the live panels read (activity-model.js). calls: the llm_call events folded as they come, for a server
       // that sends no usage; they are kept apart from `events`, which drops its oldest.
       stepsDone: parsed.stepsDone, stepsDoneExact: parsed.stepsDoneExact, usage: parseUsage(parsed.usage),
@@ -173,8 +197,9 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     }
     if (parsed.status) fetchArtifacts(mine);
     render();
-    // a full page means the run has more events than one answer carries: the rest is asked for right away
-    if (parsed.events.length >= EVENTS_PAGE) poller.now();
+    if (fresh) reviewAlert(previous, id, mine);
+    // A byte-limited page can be short. Never spin on a non-advancing cursor.
+    if (parsed.hasMore && parsed.lastSeq > after) poller.now();
     else run.settled = true;
     return { live: run.live, status: nextStatus };
   }
@@ -197,7 +222,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       doc = parsed;
       events = mergeEvents(events, parsed.events.filter(pipelineChatEvent), CHAT_EVENTS_KEPT);
       const next = parsed.lastSeq ?? after;
-      if (parsed.events.length < EVENTS_PAGE || next <= after) break;
+      if (!parsed.hasMore || next <= after) break;
       after = next;
     }
     details.set(runId, { runId, status: doc.status, events, plan: doc.plan, review: doc.review });
@@ -244,22 +269,37 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   function fetchArtifacts(mine) {
     const id = run.runId;
     const at = run.status.updatedAt;
-    for (const [name, key] of wanted(run.status)) {
+    const requests = wanted(run.status);
+    for (const name of artifacts.keys()) if (!requests.some(([key]) => key === name)) artifacts.delete(name);
+    for (const [name, key] of requests) {
       const have = artifacts.get(name);
       // a failed one is asked for again only once the run changed
       if (have && have.key === key && (!have.error || have.failedAt === at)) continue;
-      if (have?.loading) continue;
-      artifacts.set(name, { key, loading: true, content: have?.content ?? '', truncated: false, error: '' });
+      // A new gate is a distinct revision. Never show or accept a late response for the old one.
+      const atDelivery = name === 'diff' && run.status.pending?.gate === 'delivery';
+      const keepReport = name === 'report' && have?.content;
+      const request = { key, loading: true, content: keepReport ? have.content : '', truncated: keepReport ? have.truncated : false, error: '' };
+      artifacts.set(name, request);
       getDoc(runUrl(scope, id, `artifacts/${name}`)).then(({ status, doc }) => {
-        if (mine !== gen || run?.runId !== id) return;
-        const ok = doc && typeof doc.content === 'string';
+        if (mine !== gen || run?.runId !== id || artifacts.get(name) !== request) return;
+        const stale = name === 'diff' && (status === 409 || doc && (atDelivery ? doc.gateDigest !== key : Boolean(doc.gateDigest)));
+        const ok = !stale && doc && typeof doc.content === 'string';
         artifacts.set(name, {
-          key, loading: false, content: ok ? doc.content : '', truncated: ok && doc.truncated === true,
-          error: ok ? '' : `It could not be loaded (HTTP ${status}).`, failedAt: ok ? null : at,
+          key, loading: false, verified: Boolean(atDelivery && ok), masked: ok && doc.masked === true,
+          stale: Boolean(stale), content: ok ? doc.content : '', truncated: ok && doc.truncated === true,
+          error: ok ? '' : stale ? 'The patch changed. Refresh to see the current version.' : `It could not be loaded (HTTP ${status}).`, failedAt: ok ? null : at,
         });
         render();
       });
     }
+  }
+
+  function retryChanges() {
+    if (!run?.status || !artifacts.get('diff')?.error) return;
+    artifacts.delete('diff');
+    fetchArtifacts(gen);
+    render();
+    wake();
   }
 
   // ------------------------------------------------------------ actions
@@ -269,8 +309,23 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     return { where, stale: () => at !== gen };
   }
 
-  async function decide(gate, decision) {
+  function canApprove(gate) {
+    if (!gate) return false;
+    if (gate.gate === 'plan') return Boolean(run?.plan?.steps.length && !run.planError);
+    const diff = artifacts.get('diff');
+    return Boolean(diff?.verified && diff.key === gate.digest);
+  }
+
+  async function decide(gate, decision, shown) {
     const s = run?.status;
+    if (run?.cancelling || run?.cancelError || busy || deciding && !deciding.error) return;
+    if (shown && (shown.runId !== run?.runId || shown.digest !== s?.pending?.digest || s?.pending?.gate !== gate)) {
+      say('The review changed. Nothing was sent. Check the current version before deciding.', 'error');
+      render();
+      wake();
+      return;
+    }
+    if (decision === 'approve' && s?.pending?.gate === gate && !canApprove(s.pending)) return;
     const b = buildDecision({ gate, decision, comment: gate === 'plan' ? comment : '' }, s?.pending);
     if (b.error) {
       deciding = { gate, digest: s?.pending?.digest ?? '', decision, error: b.error };
@@ -313,7 +368,12 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       poller.now();
       return { error: r.error };
     }
-    say(what === 'cancel' ? 'Cancel requested. The run stops at the next step boundary.' : 'Resuming the run...', 'busy');
+    if (what === 'cancel' && run?.runId === id && canCancel(run.status)) {
+      run.cancelling = true;
+      run.cancelError = null;
+      run.status = { ...run.status, pending: null };
+    }
+    say(what === 'cancel' ? 'Cancellation requested.' : 'Resuming the run...', 'busy');
     poller.now();
     focusOn({ to: 'pv-msg' });
     render();
@@ -321,18 +381,18 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   }
 
   function cancel() {
-    if (!canCancel(run?.status) || busy) return;
+    if (!canCancel(run?.status) || run.cancelling || busy) return;
     const to = pinned();
     confirm?.({
-      title: 'Cancel this pipeline run?',
-      detail: 'The engine stops at the next step boundary and finishes the run as cancelled. The project folder is not changed.',
-      ok: 'Cancel run',
+      title: run.cancelError ? 'Retry cancellation?' : 'Cancel this pipeline run?',
+      detail: run.cancelError ? 'Ask the engine to finish stopping this run and cleaning up its workspace.' : 'The engine stops at the next safe point. Changes already applied to the project stay in place.',
+      ok: run.cancelError ? 'Retry cancellation' : 'Cancel run',
       scoped: to,
       action: () => (to.stale() ? { error: MOVED } : control('cancel')),
     });
   }
   function resume() {
-    if (canResume(run?.status) && !busy) control('resume');
+    if (canResume(run?.status) && !busy && !run.cancelling && !run.cancelError) control('resume');
   }
   // the run selector: the newest run is the live one, and picking it follows whatever runs next
   function pick(v) {
@@ -389,7 +449,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   // What the Chat view says in place of the message line it does not show: what went wrong, and a run on its way.
   function note() {
     const { tone, text } = msg;
-    if (!text || !(tone === 'error' || tone === 'critical' || expected)) return null;
+    if (!text || !(tone === 'error' || tone === 'critical' || expected || run?.cancelling)) return null;
     return { text, tone: tone === 'critical' ? 'error' : tone };
   }
 
@@ -410,9 +470,10 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     const line = runLine(s);
     const none = list && !list.runs.length && !expected;
     // the last engine call ended without a new status: said in the run line, inverted, instead of waiting
-    const failed = launchFailed();
+    const failed = run?.cancelError ? run.cancelError.message.slice(0, 600) : run?.cancelling ? '' : launchFailed();
+    if (run?.cancelling || run?.cancelError) line.label = run.cancelling ? 'Cancelling' : 'Cancellation failed';
     const auto = listError && !list ? [listError, 'error'] : runError ? [runError, 'error']
-      : failed ? [failed, 'critical'] : expected ? ['Starting the run...', 'busy']
+      : failed ? [failed, 'critical'] : run?.cancelling ? ['Cancellation requested. Waiting for the engine to finish.', 'busy'] : expected ? ['Starting the run...', 'busy']
         : !list || (currentId() && !run) ? ['Loading the pipeline run...', 'busy'] : null;
     if (auto) {
       say(...auto);
@@ -421,7 +482,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       say('');
       autoShown = false;
     }
-    const news = failed || announcement(s);
+    const news = failed || (run?.cancelling ? 'Cancelling the run' : announcement(s));
     if (news !== announced) {
       // the first look at a run is not news; changes after it are, and so is a failed engine call
       if ((announced || failed) && news) announceText = news;
@@ -430,11 +491,15 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
     snap = {
       shown: true, version, line, tone: statusTone(RUN_STATUS[line.status]?.chat ?? line.status), status: Boolean(s),
       choices: runChoices(list?.runs ?? []), current: currentId() ?? '',
-      cancel: { shown: canCancel(s), busy: Boolean(busy), label: busy === 'cancel' ? 'Cancelling...' : 'Cancel run' },
-      resume: { shown: canResume(s), busy: Boolean(busy), label: busy === 'resume' ? 'Resuming...' : 'Resume' },
+      task: s?.task || list?.runs.find(r => r.runId === currentId())?.task || '',
+      phases: new Set((run?.events ?? []).map(ev => phaseOfNode(ev.node)).filter(Boolean)),
+      source: s?.sourceDir, sandbox: s?.sandbox, deliveryMode: s?.deliveryMode,
+      started: s?.createdAt, ended: s && TERMINAL.has(s.status) ? s.updatedAt : null,
+      cancel: { shown: canCancel(s), busy: Boolean(busy || run?.cancelling), label: busy === 'cancel' || run?.cancelling ? 'Cancelling...' : run?.cancelError ? 'Retry cancellation' : 'Cancel run' },
+      resume: { shown: canResume(s) && !run?.cancelError && !run?.cancelling, busy: Boolean(busy), label: busy === 'resume' ? 'Resuming...' : 'Resume' },
       empty: Boolean(none), msg, announce: announceText,
       steps: s ? stepper(s, lastWorkNode(run.events)) : null,
-      ...sections(s), deciding, comment, openTails: new Set(openTails), openFolds: new Set(openFolds), focus,
+      ...sections(s), deciding, comment, decisionBlocked: Boolean(busy || run?.cancelling || run?.cancelError), openTails: new Set(openTails), openFolds: new Set(openFolds), focus,
     };
     notify();
     onUpdate?.({ history: Boolean(run) && !run.settled });
@@ -448,7 +513,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       if (s.progress.lanes.length) main.push(['lanes', { rows: laneRows(s.progress.lanes) }]);
       const plan = run.plan;
       const planGate = s.pending?.gate === 'plan' ? s.pending : null;
-      if (plan || planGate) main.push(['plan', { plan, gate: planGate, stepIndex: s.progress.stepIndex, terminal: TERMINAL.has(s.status) }]);
+      if (plan || planGate) main.push(['plan', { plan, gate: planGate, failure: s.failure?.message, canApprove: canApprove(planGate), planError: run.planError, planMasked: run.planMasked, stepIndex: s.progress.stepIndex, terminal: TERMINAL.has(s.status) }]);
       if (s.checks.length) main.push(['checks', { checks: s.checks }]);
       const diff = artifacts.get('diff');
       const deliveryGate = s.pending?.gate === 'delivery' ? s.pending : null;
@@ -459,17 +524,21 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
       const decided = Boolean(evidence?.criteria.length);
       if (run.review) main.push(['review', { review: run.review, decided }]);
       if (deliveryGate || diff?.content || diff?.loading || diff?.error || s.delivery?.applied === true || s.delivery?.conflicts.length) {
-        const lines = diff?.content ? classifyDiff(diff.content) : [];
-        const files = deliveryGate?.files.length ? deliveryGate.files.map((f) => ({ ...f, action: f.action })) : diffFiles(lines);
-        main.push(['changes', { diff, lines, files, gate: deliveryGate, status: s.status, delivery: s.delivery, deliveryMode: s.deliveryMode, sourceDir: s.sourceDir, evidence: deliveryGate ? evidence : null }]);
+        const patch = diffOf(diff);
+        const lines = patch?.lines ?? [];
+        const files = deliveryGate?.files.length ? deliveryGate.files : patch?.stats ?? [];
+        main.push(['changes', { diff, lines, files, gate: deliveryGate, simulated: s.simulated, failure: s.failure?.message, canApprove: canApprove(deliveryGate), status: s.status, delivery: s.delivery, deliveryMode: s.deliveryMode, sourceDir: s.sourceDir, evidence: deliveryGate ? evidence : null }]);
       }
       if (finished) {
         const report = artifacts.get('report');
         const limits = artifacts.get('report-json');
-        main.push(['result', { s, report, limitations: limits?.content ? reportLimitations(limits.content) : [], evidence: deliveryGate ? null : evidence }]);
+        const reply = s.reply ?? parseReply(run.chat.find(e => e.type === 'run_reply')?.data)
+          ?? list?.runs.find(r => r.runId === run.runId)?.reply;
+        main.push(['result', { s, reply, report, limitations: limits?.content ? reportLimitations(limits.content) : [], evidence: deliveryGate ? null : evidence }]);
       }
       const observe = s.grounding?.mode === 'observe';
-      if (run.events.length || run.stderrTail) side = { events: activityEvents(run.events), stderr: run.stderrTail, observe };
+      const events = activityEvents(run.events);
+      if (events.length || run.stderrTail.trim()) side = { events, stderr: run.stderrTail, observe };
     }
     return { sections: main, side };
   }
@@ -492,6 +561,7 @@ export function createPipelineView({ confirm, openRun, onChange, onUpdate, timer
   return {
     // the diff of the run on screen, as the Changes side panel shows it: { key, loading, content, truncated, error } or null
     changes: () => artifacts.get('diff') ?? null,
+    retryChanges,
     // s: { project, chat }; ws: the project folder
     show(s, ws = '', historical = false) {
       if (scope && s && scope.project === s.project && scope.chat === s.chat && historyOnly === historical) return;

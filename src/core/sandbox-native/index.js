@@ -4,12 +4,15 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawn as hostSpawn, spawnSync } from 'node:child_process';
-import { hasCredentialName } from './protected.js';
+import { credentialLocations, marker, protection, within } from './roots.js';
+import { privateEnvironmentName } from '../tools/environment.js';
+import { commandGroups } from './command-groups.js';
+import { developerDirectory, macCommandDefaults, seatbeltProfile } from './seatbelt.js';
+export { credentialLocations };
+export { pipelineSeatbeltProfile, seatbeltProfile } from './seatbelt.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const marker = '.scranton-sandbox-owned';
 const bashUnavailable = 'bash is unavailable in Windows low mode: MSYS2 shares a Medium-integrity object namespace with host Git Bash (NtCreateDirectoryObject STATUS_ACCESS_DENIED). Use powershell; no Medium-integrity fallback is permitted.';
-const within = (parent, child) => { const relative = path.relative(parent, child); return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)); };
 
 export function createOwnedDirectory(dir) {
   if (!path.isAbsolute(dir)) throw new Error('Owned directory must be absolute');
@@ -44,56 +47,6 @@ export function resolveSandboxHelper({ env = process.env, platform = process.pla
     return file;
   }
   return [path.join(root, 'src-tauri/binaries', `scranton-sandbox-helper-${target}${suffix}`), path.join(root, '.scratch/sandbox-helper-target/release', `scranton-sandbox-helper${suffix}`)].find((file) => fs.existsSync(file) && fs.statSync(file).isFile()) ?? null;
-}
-
-export function credentialLocations({ platform = process.platform, home = os.homedir(), env = process.env, credentialsDir } = {}) {
-  let own = credentialsDir ?? env.SCRANTON_CREDENTIALS_DIR;
-  if (own?.startsWith('~' + path.sep) || own?.startsWith('~/')) own = path.join(home, own.slice(2));
-  own ??= platform === 'win32' ? path.join(env.APPDATA ?? path.join(home, 'AppData/Roaming'), 'dev.scranton.desktop/credentials') : platform === 'darwin' ? path.join(home, 'Library/Application Support/dev.scranton.desktop/credentials') : path.join(env.XDG_DATA_HOME ?? path.join(home, '.local/share'), 'dev.scranton.desktop/credentials');
-  return [...new Set([path.resolve(own), ...['.ssh', '.aws', '.config/gcloud', '.pi'].map((p) => path.join(home, p)), ...(platform === 'darwin' ? [path.join(home, 'Library/Keychains')] : [])])];
-}
-
-function protection({ credentials, protectedRoots, extraRoots }) {
-  const configured = [...new Set([...credentials, ...protectedRoots.filter(r => r.category === 'credentials').map(r => r.path)])];
-  const state = [...new Set(protectedRoots.filter(r => r.category === 'scranton-state' && extraRoots.some(g => within(g.path, r.path) || within(r.path, g.path))).map(r => r.path))];
-  const approved = extraRoots.filter(g => g.protected === 'credentials' && (configured.some(dir => within(dir, g.path)) || hasCredentialName(g.path)));
-  const discovered = extraRoots.flatMap(g => g.shellMasks ?? []).map(mask => mask.path);
-  return { state, approved, credentials: [...new Set([...configured, ...discovered])] };
-}
-
-const scheme = (value) => JSON.stringify(value);
-const subpath = dir => `(subpath ${scheme(dir)})`;
-function deniedSubpaths(roots, exceptions) {
-  return roots.flatMap(dir => {
-    if (exceptions.some(root => within(root, dir))) return [];
-    const children = exceptions.filter(root => within(dir, root));
-    return children.length ? [`(require-all ${subpath(dir)} ${children.map(root => `(require-not ${subpath(root)})`).join(' ')})`] : [subpath(dir)];
-  });
-}
-
-export function seatbeltProfile({ worktree, tempDir, network = true, credentials = credentialLocations({ platform: 'darwin' }), extraRoots = [], protectedRoots = [] }) {
-  extraRoots = extraRoots.filter(g => g.shellMasks !== null);
-  const protectedPaths = protection({ credentials, protectedRoots, extraRoots });
-  const credentialReads = deniedSubpaths(protectedPaths.credentials, protectedPaths.approved.map(g => g.path));
-  const credentialWrites = deniedSubpaths(protectedPaths.credentials, protectedPaths.approved.filter(g => g.mode === 'write').map(g => g.path));
-  // The private worktree and temp may live below the Hive's isolation directory.
-  const stateExceptions = grants => protectedPaths.state.flatMap(dir => deniedSubpaths([dir], [...[worktree, tempDir].filter(p => p !== dir), ...grants.filter(g => within(dir, g.path)).map(g => g.path)]));
-  const deniedReads = [...credentialReads, ...stateExceptions(extraRoots.filter(g => g.protected))];
-  const deniedWrites = [...credentialWrites, ...stateExceptions(protectedPaths.approved.filter(g => g.mode === 'write'))];
-  return [
-    '(version 1)', '(deny default)', '(allow process-exec)', '(allow process-fork)',
-    '(allow signal (target same-sandbox))', '(allow process-info* (target same-sandbox))', '(allow sysctl-read)',
-    `(allow file-read* ${['/System', '/usr', '/bin', '/sbin', '/Library', '/opt', '/private/etc', '/dev'].map((dir) => `(subpath ${scheme(dir)})`).join(' ')} (literal "/"))`,
-    `(allow file-read* file-write* (subpath ${scheme(worktree)}) (subpath ${scheme(tempDir)}))`,
-    '(allow file-write-data (literal "/dev/null"))',
-    '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.SystemConfiguration.configd") (global-name "com.apple.system.mDNSResponder"))',
-    network ? '(allow network*)' : '(deny network*)',
-    '(deny mach-lookup (global-name-prefix "com.apple.coreservices.") (global-name-prefix "com.apple.lsd.") (global-name-prefix "com.apple.ae") (global-name "com.apple.launchservicesd") (global-name "com.apple.launchd") (global-name "com.apple.xpc.launchd"))',
-    '(deny appleevent-send)',
-    ...extraRoots.map(root => `(allow file-read*${root.mode === 'write' ? ' file-write*' : ''} (subpath ${scheme(root.path)}))`),
-    ...(deniedReads.length ? [`(deny file-read* ${deniedReads.join(' ')})`] : []),
-    ...(deniedWrites.length ? [`(deny file-write* ${deniedWrites.join(' ')})`] : []),
-  ].join('\n');
 }
 
 function safeStat(dir) {
@@ -218,7 +171,8 @@ export function createSandbox({ mode = 'scranton', worktree, tempDir, network = 
   const limitNames = { timeoutMs: '--timeout-ms', memoryMb: '--memory-mb', processes: '--processes', cpuMs: '--cpu-ms' };
   for (const [key, value] of Object.entries(limits)) if (!limitNames[key] || !Number.isSafeInteger(value) || value <= 0 || value > 0xfffffffe) throw new Error(`Invalid sandbox limit: ${key}`);
   if (platform !== 'win32' && Object.keys(limits).some((key) => key !== 'timeoutMs')) throw new Error('Resource limits other than timeoutMs require the Windows helper');
-  let prepared = false, disposed = false, helper, profile, profileSid;
+  let prepared = false, disposed = false, incomplete = false;
+  let helper, profile, profileSid, developer, groups, privateRoots;
   const children = new Set();
   const credentials = credentialLocations({ platform, env, credentialsDir });
   function prepare() {
@@ -248,13 +202,24 @@ export function createSandbox({ mode = 'scranton', worktree, tempDir, network = 
         }
       }
     } else if (platform === 'linux') run('bwrap', bubblewrapArgs({ worktree, tempDir, network, credentials, env }, '/bin/true'));
-    else if (platform === 'darwin') run('/usr/bin/sandbox-exec', ['-p', seatbeltProfile({ worktree, tempDir, network, credentials }), '/usr/bin/true']);
+    else if (platform === 'darwin') {
+      developer = developerDirectory();
+      groups = commandGroups(tempDir);
+      privateRoots = [worktree, tempDir].map(dir => ({ dir, original: fs.lstatSync(dir, { bigint: true }) }));
+      run('/usr/bin/sandbox-exec', ['-p', seatbeltProfile({ worktree, tempDir, network, credentials }), '/usr/bin/true']);
+    }
     else throw new Error(`Unsupported sandbox platform: ${platform}`);
     prepared = true;
   }
   function spawn(file, argv = [], options = {}) {
     if (!prepared || disposed) throw new Error('Sandbox must be prepared and not disposed');
     if (options.shell || options.windowsVerbatimArguments || options.uid !== undefined || options.gid !== undefined) throw new Error('Unsafe spawn option for native sandbox');
+    for (const { dir, original } of privateRoots ?? []) {
+      const current = fs.lstatSync(checkedDirectory(dir, true), { bigint: true });
+      if (current.ino !== original.ino || current.dev !== original.dev || current.birthtimeNs !== original.birthtimeNs) {
+        throw Error('A private sandbox directory changed.');
+      }
+    }
     const cwd = checkedDirectory(options.cwd ?? worktree);
     const allGrants = typeof extraRoots === 'function' ? extraRoots() : extraRoots;
     const grants = platform === 'win32' ? allGrants : allGrants.filter(g => {
@@ -265,29 +230,68 @@ export function createSandbox({ mode = 'scranton', worktree, tempDir, network = 
     if (!within(worktree, cwd) && !grants.some(root => within(root.path, cwd))) throw new Error('Sandbox cwd must stay inside worktree');
     if (!path.isAbsolute(file)) throw new Error('Sandbox executable must be absolute');
     if (platform === 'win32' && windowsMode === 'low' && /^(bash|sh)(\.exe)?$/i.test(path.basename(file))) throw new Error(bashUnavailable);
-    const childEnv = Object.fromEntries(Object.entries(options.env ?? env).filter(([key]) => !/^(TEMP|TMP|TMPDIR)$/i.test(key)));
+    const childEnv = Object.fromEntries(Object.entries(options.env ?? env).filter(([key]) => !privateEnvironmentName(key) && !/^(TEMP|TMP|TMPDIR)$/i.test(key)));
     Object.assign(childEnv, { TEMP: tempDir, TMP: tempDir, TMPDIR: tempDir });
-    let executable, args;
+    let executable, args, macPrefix;
     if (platform === 'win32') {
       executable = helper;
       args = ['exec', '--mode', windowsMode, '--cwd', cwd, '--network', network ? 'allow' : 'none', ...(profile ? ['--profile', profile] : []), ...(pipelineStatus ? ['--pipeline-status', pipelineStatus, '--pipeline-env', Object.keys(childEnv).join('\n')] : []), ...Object.entries(limits).flatMap(([key, value]) => [limitNames[key], String(value)]), '--', file, ...argv];
     } else if (platform === 'darwin') {
-      executable = '/usr/bin/sandbox-exec'; args = ['-p', seatbeltProfile({ worktree, tempDir, network, credentials, protectedRoots, extraRoots: grants }), file, ...argv];
+      macCommandDefaults(childEnv, tempDir, developer, grants);
+      executable = '/usr/bin/sandbox-exec';
+      macPrefix = ['-p', seatbeltProfile({ worktree, tempDir, network, credentials, protectedRoots, extraRoots: grants })];
+      args = [...macPrefix, file, ...argv];
     } else { executable = 'bwrap'; args = bubblewrapArgs({ worktree, tempDir, cwd, network, credentials, env: childEnv, protectedRoots, extraRoots: grants }, file, argv); }
-    const child = hostSpawn(executable, args, { ...options, shell: false, cwd, env: childEnv, detached: platform !== 'win32', windowsHide: true });
+    const { trackCommand, ...settings } = options;
+    Object.assign(settings, { shell: false, cwd, env: childEnv, detached: platform !== 'win32', windowsHide: true });
+    const child = groups && trackCommand
+      ? groups.start((guard, fd) => {
+        const stdio = settings.stdio ?? ['pipe', 'pipe', 'pipe'];
+        if (!Array.isArray(stdio) || stdio.length !== 3) throw Error('Invalid command stdio.');
+        return hostSpawn(executable, [...macPrefix, ...guard, file, ...argv], { ...settings, stdio: [...stdio, fd] });
+      })
+      : hostSpawn(executable, args, settings);
     const kill = child.kill.bind(child);
-    child.kill = (signal = 'SIGTERM') => { if (platform !== 'win32') { try { process.kill(-child.pid, signal); return true; } catch {} } return kill(signal); };
+    child.kill = (signal = 'SIGTERM') => {
+      if (platform !== 'win32') {
+        if (child.exitCode != null || child.signalCode != null) {
+          if (!child.stopGroup) return false;
+          child.stopGroup();
+          return true;
+        }
+        if (child.pid > 1) try { process.kill(-child.pid, signal); return true; } catch {}
+      }
+      return kill(signal);
+    };
     child.killOwnsTree = true;
     children.add(child);
     const timer = limits.timeoutMs && platform !== 'win32' ? setTimeout(() => child.kill('SIGKILL'), limits.timeoutMs) : null;
-    child.once('close', () => { clearTimeout(timer); children.delete(child); });
+    child.once('close', () => {
+      if (groups && child.terminationUnknown) incomplete = true;
+      clearTimeout(timer);
+      children.delete(child);
+    });
     return child;
   }
   async function dispose() {
     disposed = true; prepared = false;
-    await Promise.all([...children].map((child) => new Promise((resolve) => {
-      child.once('close', resolve); child.kill('SIGKILL');
-    })));
+    const stops = [...children].map(child => new Promise((resolve, reject) => {
+      // A detached session may hold inherited output after its leader exits.
+      const timer = groups && setTimeout(() => {
+        incomplete = child.terminationUnknown = true;
+        child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
+        child.unref?.();
+        children.delete(child);
+        reject(Error('Command output still open. Cleanup was not confirmed.'));
+      }, 2000);
+      child.once('close', () => { clearTimeout(timer); resolve(); });
+      child.kill('SIGKILL');
+    }));
+    if (groups) stops.push(groups.dispose());
+    const results = await Promise.allSettled(stops);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    if (incomplete) throw Error('Command cleanup was not confirmed.');
     return cleanupProfile();
   }
   function cleanupProfile() {

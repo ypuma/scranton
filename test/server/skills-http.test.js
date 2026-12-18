@@ -3,16 +3,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createProjectRegistry } from '../../src/core/projects.js';
 import { createPipelineSupervisor } from '../../src/core/pipeline-supervisor.js';
 import { startVisualizerServer } from '../../src/server/visualizer-server.js';
 
 const FAKE = JSON.stringify([process.execPath, path.resolve('tools/fake-pipeline.js')]);
 
-async function setup(t) {
+async function setup(t, overrides = {}) {
   const base = path.resolve('.scratch/skills-node/http'); fs.mkdirSync(base, { recursive: true });
   const dir = fs.mkdtempSync(path.join(base, 'http-')), invocations = path.join(dir, 'invocations.jsonl');
-  const changes = { SCRANTON_PIPELINE_COMMAND: FAKE, FAKE_PIPELINE_INVOCATIONS: invocations, FAKE_PIPELINE_SKILLS_FAIL: '0', TEMP: path.join(dir, 'tmp'), TMP: path.join(dir, 'tmp'), TMPDIR: path.join(dir, 'tmp') };
+  const changes = { SCRANTON_PIPELINE_COMMAND: FAKE, FAKE_PIPELINE_INVOCATIONS: invocations, FAKE_PIPELINE_SKILLS_FAIL: '0', TEMP: path.join(dir, 'tmp'), TMP: path.join(dir, 'tmp'), TMPDIR: path.join(dir, 'tmp'), ...overrides };
   fs.mkdirSync(changes.TEMP);
   const previous = Object.fromEntries(Object.keys(changes).map((k) => [k, process.env[k]])); Object.assign(process.env, changes);
   const dataDir = path.join(dir, 'data'), workspace = path.join(dir, 'source'); fs.mkdirSync(workspace);
@@ -138,4 +139,63 @@ test('Skills: engine commands are refused once the supervisor is closing', async
   const supervisor = createPipelineSupervisor({ dataDir: path.join(dir, 'data'), env: { ...process.env, SCRANTON_PIPELINE_COMMAND: FAKE }, agentsMd: true });
   await supervisor.close();
   await assert.rejects(supervisor.skillsCommand(['status', '--library', path.join(dir, 'lib')]), { status: 409, message: 'Server is closing' });
+});
+
+const match = value => ({ 'X-Scranton-Client': '1', 'If-Match': value });
+
+test('Skills decisions use the reviewed revision, including an empty library at revision zero', async t => {
+  const f = await setup(t);
+  const initial = await f.req(f.route, { action: 'on', mode: 'observe' }, match('"skills-0"'));
+  assert.equal(initial.code, 200);
+  assert.deepEqual(f.engine().at(-1).slice(-2), ['--expected-revision', '0']);
+  const before = fs.readFileSync(path.join(f.lib, 'library.json'), 'utf8');
+  for (const body of [{ action: 'on' }, { action: 'disable', id: 'existing' }, { action: 'rollback', to: 0 }, { action: 'off' }]) {
+    const stale = await f.req(f.route, body, match('"skills-0"'));
+    assert.equal(stale.code, 412, JSON.stringify(stale.value));
+    assert.match(stale.value.error, /changed/i);
+  }
+  assert.equal(fs.readFileSync(path.join(f.lib, 'library.json'), 'utf8'), before);
+  const off = await f.req(f.route, { action: 'off' }, match('"skills-1"'));
+  assert.equal(off.code, 200);
+  assert.equal(off.value.mode, 'off');
+  assert.equal(off.value.revision, 2);
+});
+
+test('malformed Skills preconditions never become unconditional writes or start the engine', async t => {
+  const f = await setup(t);
+  for (const invalid of ['*', '', 'skills-1', '"1"', '"skills--1"', '"skills-03"', '"skills-9007199254740992"', '"skills-1", "skills-2"']) {
+    assert.equal((await f.req(f.route, { action: 'on' }, match(invalid))).code, 400, invalid);
+  }
+  assert.equal((await f.req(f.route, { action: 'learn' }, match('"skills-1"'))).code, 400);
+  assert.equal(f.engine().length, 0);
+});
+
+test('a late configuration process cannot recreate a removed project', async t => {
+  const f = await setup(t, { FAKE_PIPELINE_CONFIGURE_MS: '550' });
+  const deciding = f.req(f.route, { action: 'on' }, match('"skills-0"'));
+  for (let n = 0; n < 300 && !f.engine().length; n++) await sleep(10);
+  assert.equal(f.engine().at(-1)?.[1], 'configure');
+  const removal = f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true });
+  await sleep(50);
+  const late = await f.req(f.route, { action: 'on' });
+  assert.ok([404, 409].includes(late.code));
+  assert.equal((await removal).code, 200);
+  assert.equal((await deciding).code, 200);
+  assert.equal(fs.existsSync(path.dirname(f.lib)), false);
+  assert.equal(f.engine().length, 1);
+});
+
+test('Skills status is consistent if learning is enabled while the first read is starting', async t => {
+  const f = await setup(t, { FAKE_PIPELINE_SKILLS_STATUS_MS: '300' });
+  const result = f.req(f.route);
+  for (let n = 0; n < 300 && !f.engine().length; n++) await sleep(10);
+  assert.equal(f.engine().at(-1)?.[1], 'status');
+  fs.mkdirSync(f.lib, { recursive: true });
+  fs.writeFileSync(path.join(f.lib, 'library.json'), JSON.stringify({ schema: 1, revision: 1, settings: { mode: 'observe' }, skills: [] }));
+  const r = await result;
+  assert.equal(r.code, 200);
+  assert.equal(r.value.status.mode, 'observe');
+  assert.equal(r.value.status.revision, 1);
+  assert.equal(r.value.enabled, true);
+  assert.equal(r.value.recording, false);
 });

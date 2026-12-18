@@ -7,15 +7,16 @@ import {
   AGENTS_URL, PROMPT_MAX_BYTES, INSTRUCTION_MAX, CUSTOM_MAX, parseAgents, promptUrl, agentUrl, utf8Bytes, missingKeywords, missingNote,
   roleView, buildPrompt, isDirty, resetConfirm, discardConfirm, discardSettingsConfirm, deleteConfirm, promptError, probeDelay,
   defaultKeywords, idProblem, buildNewAgent, buildAgentPatch, modelValueKey, instructionText, canResetInstruction, agentErrorField, agentError,
-  customCount, formTools, THINKING_LEVELS,
+  customCount, formTools, toolsLocked, THINKING_LEVELS, TOOLS,
 } from './agents.js';
 import { parseModels, modelGroups, AUTOMATIC } from './accounts.js';
 import { sendJson } from './control-panel.js';
-import { getJson } from './accounts-store.js';
+import { latestRead } from './latest-read.js';
+import { getJson } from './request.js';
 import { stripBidi } from './format.js';
 
 export const ID_HINT = '2-20 characters, a letter first. Fixed once created.';
-export const TOOL_NAMES = ['read', 'grep', 'find', 'ls', 'bash'];
+export const TOOL_NAMES = TOOLS;
 const lines = (t) => String(t ?? '').replace(/\r\n?/g, '\n');
 const capital = (t) => `${t.charAt(0).toUpperCase()}${t.slice(1)}`;
 // the server's own words for a refused request; the run-state wording of sendJson does not fit here
@@ -41,9 +42,13 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   let isOpen = false;
   // the roles document while the drawer is open, null otherwise
   let doc = null;
-  let loading = null;
+  // A refresh may update the list under an editor. Keep the form bound to the
+  // exact role the user opened so a draft cannot overwrite a more recent edit.
+  let base = null;
+  let conflict = false;
   // GET /api/models while the drawer is open: the options of the model selects (null: Automatic only)
   let catalog = null;
+  let modelsUnavailable = false;
   // what is open: the prompt editor of a role, the settings of a role, or New agent; at most one of them
   let editing = null;
   let settingsFor = null;
@@ -65,7 +70,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   let snap = null;
 
   const on = () => Boolean(getControl()?.gates.on);
-  const role = (id) => doc?.roles.find((r) => r.id === id) ?? null;
+  const role = (id) => base && base.id === id ? base : doc?.roles.find((r) => r.id === id) ?? null;
   const want = (to) => { focus = { to, seq: focus.seq + 1 }; };
   // a focus target for the shared confirm dialog, which focuses what an action hands back
   const target = (to) => (to ? { hidden: false, focus: () => { want(to); changed(); } } : null);
@@ -85,7 +90,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
       options: g.options.map((o) => ({ value: o.value, label: o.text, description: o.title, disabled: g.disabled })),
     }))];
     if (value && !groups.some((g) => g.options.some((o) => o.value === value)) && current) {
-      options.push({ value, label: `${stripBidi(current.provider)}/${stripBidi(current.model)} (not in the model list)` });
+      options.push({ value, label: `${stripBidi(current.provider)}/${stripBidi(current.model)} (${modelsUnavailable ? 'model list unavailable' : !catalog ? 'loading models' : 'not in the model list'})` });
     }
     return options;
   }
@@ -100,7 +105,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     const v = roleView(r);
     return {
       id: r.id, name: r.name, title: r.title, description: r.description ?? '', source: { text: v.source, tone: v.sourceTone }, kind: v.kind,
-      keywords: r.keywords, tools: v.tools, model: v.model, builtin: r.builtin, promptSource: r.prompt.source,
+      keywords: r.keywords, tools: v.tools, toolCount: r.tools.length, shell: r.tools.some((name) => name === 'bash' || name === 'powershell'), model: v.model, builtin: r.builtin, promptSource: r.prompt.source,
       edit: { label: v.action, aria: `${v.action} of ${r.inText}`, open: editing === r.id, disabled: busy },
       settings: { aria: `Settings of ${r.inText}`, open: settingsFor === r.id, disabled: busy },
     };
@@ -118,8 +123,8 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
       for: r.id, title: `${capital(r.inText)}'s system prompt`, text: prompt.text, readOnly: !editable,
       count: { text: editable ? `${bytes} / ${PROMPT_MAX_BYTES} bytes` : `${bytes} bytes`, tone: bytes > PROMPT_MAX_BYTES ? 'error' : '' },
       note: v.note, warning: missingNote(missing), error: prompt.error, status: prompt.note, invalid: prompt.invalid,
-      save: editable ? { disabled: busy || !promptDirty() } : null,
-      reset: editable && r.prompt.source === 'custom' ? { label: r.builtin ? 'Reset to built-in' : 'Reset to starter', disabled: busy } : null,
+      save: editable ? { disabled: busy || conflict || !promptDirty() } : null,
+      reset: editable && r.prompt.source === 'custom' ? { label: r.builtin ? 'Reset to built-in' : 'Reset to starter', disabled: busy || conflict } : null,
       cancel: { label: editable ? 'Cancel' : 'Close', disabled: busy }, disabled: busy,
     };
   }
@@ -131,12 +136,14 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     return {
       for: r.id, title: `${capital(r.inText)}'s settings`, identity: !r.builtin, gate: r.gate, fields: settings.fields,
       modelOptions: modelOptions(settings.fields.model, r.model.value), thinkingOptions: thinkingOptions(settings.fields.thinking),
+      toolsLocked: toolsLocked(r), tools: r.tools, originalTools: formTools(r),
+      toolsNote: r.toolsPinned ? 'Set in scranton.config.json' : r.builtin ? 'Fixed by role' : toolsLocked(r) ? 'Some tools require a newer editor' : '',
       modelPinned: r.model.pinned, thinkingPinned: r.thinking.pinned,
       modelNote: pinnedNote(r, 'model', r.model), thinkingNote: pinnedNote(r, 'thinking', r.thinking),
       count: { text: `${n} / ${INSTRUCTION_MAX}`, tone: n > INSTRUCTION_MAX ? 'error' : '' },
       resetInstruction: r.gate && canResetInstruction(r, settings.fields.instruction),
       error: settings.error, invalid: settings.invalid, status: settings.note,
-      delete: r.builtin ? null : { disabled: busy }, save: { disabled: busy || !settingsDirty() }, disabled: busy,
+      delete: r.builtin ? null : { disabled: busy || conflict }, save: { disabled: busy || conflict || !settingsDirty() }, disabled: busy,
     };
   }
 
@@ -161,14 +168,14 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     return {
       button: { shown: on() && support === 'yes' },
       open: isOpen,
-      error, status,
-      empty: doc ? '' : support === 'no' ? 'This server does not offer agent settings.' : loading ? 'Loading agents...' : '',
+      error, status, conflict, modelsUnavailable, loading: agents.loading(),
+      empty: doc ? '' : support === 'no' ? 'This server does not offer agent settings.' : agents.loading() ? 'Loading agents...' : '',
       warnings: doc?.warnings ?? [],
       rows: doc ? doc.roles.map(rowView) : null,
       editor: editorView(),
       settings: settingsView(),
       create: createView(),
-      createRow: doc ? { disabled: busy || full, open: creating, limit: full ? `${CUSTOM_MAX} custom agents is the most there can be. Delete one to add another.` : '' } : null,
+      createRow: doc ? { disabled: busy || conflict || full, open: creating, limit: full ? `${CUSTOM_MAX} custom agents is the most there can be. Delete one to add another.` : '' } : null,
       foot: dirty() ? 'Unsaved changes' : '',
       busy,
       focus,
@@ -176,58 +183,109 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   }
 
   function changed() {
-    // a role deleted elsewhere takes its open form with it
-    if (doc && editing && !role(editing)) closeEditor({ force: true, focusBack: false });
-    if (doc && settingsFor && !role(settingsFor)) closeSettings({ force: true, focusBack: false });
     snap = compute();
     for (const fn of listeners) fn();
   }
 
   // ------------------------------------------------------------ server
   // Only an open drawer holds the document; the probe for the button drops the prompt texts at once.
-  function load() {
-    if (loading) return loading;
-    loading = getJson(AGENTS_URL).then((answer) => {
-      loading = null;
-      if (answer === null) {
-        support = 'no';
-        doc = null;
-        probeAttempt = 0;
-      } else if (answer !== undefined && parseAgents(answer)) {
-        support = 'yes';
-        probeAttempt = 0;
-        doc = isOpen ? parseAgents(answer) : null;
-        if (isOpen) error = '';
-      } else if (isOpen) {
-        error = 'The agents could not be loaded. Close and open the drawer to try again.';
+  const agents = latestRead((signal) => getJson(AGENTS_URL, signal), (answer) => {
+    const next = answer && parseAgents(answer);
+    if (answer === null) {
+      support = 'no';
+      probeAttempt = 0;
+      if (!base && !creating) doc = null;
+      else conflict = true;
+    } else if (next) {
+      support = 'yes';
+      probeAttempt = 0;
+      if (isOpen) {
+        const updated = base && next.roles.find((r) => r.id === base.id);
+        // Keep a deleted role visible until the user can copy their draft.
+        if (base && (!updated || updated.revision !== base.revision)) conflict = true;
+        if (base && !updated) next.roles.push(base);
+        doc = next;
+        error = '';
       }
-      // no definitive answer yet (network error, 5xx): ask again, like the Accounts panel, until there is one
-      if (support === 'unknown' && on()) {
-        timers.clearTimeout(probeTimer);
-        probeTimer = timers.setTimeout(() => {
-          if (support === 'unknown' && on()) load();
-        }, probeDelay(probeAttempt++));
-      }
-      render();
-    });
+    } else if (isOpen) {
+      if (!base && !creating) doc = null;
+      else conflict = true;
+      error = 'Could not load agents. Reload to try again.';
+    }
+    if (support === 'unknown' && on()) {
+      timers.clearTimeout(probeTimer);
+      probeTimer = timers.setTimeout(() => {
+        if (support === 'unknown' && on()) load();
+      }, probeDelay(probeAttempt++));
+    }
+    render();
+  });
+
+  function load(fresh = false) {
+    const request = agents.run(fresh);
     changed();
-    return loading;
+    return request;
   }
 
-  // The model list of the New run drawer, for the model selects here; without it only Automatic is offered.
-  function loadModels() {
-    return getJson('/api/models').then((answer) => {
-      const next = answer ? parseModels(answer) : null;
-      if (!isOpen || !next) return;
-      catalog = next;
-      changed();
+  const models = latestRead((signal) => getJson('/api/models', signal), (answer) => {
+    if (!isOpen) return;
+    catalog = answer ? parseModels(answer) : null;
+    modelsUnavailable = !catalog;
+    changed();
+  });
+
+  function reload() {
+    if (!isOpen || busy) return;
+    guard(() => {
+      closeOthers(null);
+      conflict = false;
+      doc = null;
+      status = '';
+      error = '';
+      modelsUnavailable = false;
+      models.run(true);
+      load(true);
+      return 'status';
     });
+  }
+
+  // A write outlives its drawer. Never apply its feedback to a new form,
+  // but do refresh the list in a reopened drawer after a successful write.
+  async function mutate(method, url, body, notify = false) {
+    const at = gen;
+    busy = true;
+    changed();
+    const res = await sendJson(method, url, body, base?.revision);
+    if (res.ok && notify) onChange();
+    if (at !== gen || !isOpen) {
+      if (res.ok && isOpen) load(true);
+      return null;
+    }
+    if (!res.ok) {
+      busy = false;
+      if (res.status === 412) conflict = true;
+    }
+    return res;
+  }
+
+  async function saved(close, message, focusAfter) {
+    const back = close({ force: true, focusBack: false });
+    const at = gen;
+    status = message;
+    await load(true);
+    if (at !== gen || !isOpen) return null;
+    busy = false;
+    const to = !doc ? 'reload' : focusAfter ?? back ?? 'status';
+    want(to);
+    changed();
+    return to;
   }
 
   function render() {
     if (!on()) {
       // nothing can be saved without control: the drawer closes, unsaved text included
       if (isOpen) closeDrawer();
+      agents.cancel();
       if (wasOn) support = 'unknown';
       wasOn = false;
       timers.clearTimeout(probeTimer);
@@ -245,11 +303,12 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   // Runs next() at once, or after the human agreed to drop unsaved edits.
   function guard(next) {
     if (!dirty()) return next();
+    const at = gen;
     const ask = promptDirty() ? discardConfirm(role(editing)) : discardSettingsConfirm(settingsFor ? role(settingsFor) : null);
     confirm({
       ...ask,
       action: () => {
-        prompt = { ...prompt, text: '' };
+        if (gen !== at || !isOpen) return {};
         return { focus: target(next() ?? null) };
       },
     });
@@ -269,6 +328,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     if (!r) return null;
     closeOthers('prompt');
     gen += 1;
+    base = r;
     editing = id;
     prompt = { text: r.prompt.text, error: '', note: QUIET, invalid: false };
     want('prompt-text');
@@ -278,13 +338,14 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
 
   // force: no question about unsaved edits (they were saved, reset or cannot be kept); -> the focus target it leaves
   function closeEditor({ force = false, focusBack = true } = {}) {
-    if (!editing) return null;
+    if (!editing || (busy && !force)) return null;
     if (!force && dirty()) {
       guard(() => closeEditor({ force: true, focusBack }));
       return null;
     }
     const id = editing;
     gen += 1;
+    base = null;
     editing = null;
     prompt = { text: '', error: '', note: QUIET, invalid: false };
     const back = `row:${id}:edit`;
@@ -295,64 +356,39 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
 
   async function savePrompt() {
     const r = role(editing);
-    if (busy || !r || !promptDirty()) return;
+    if (busy || conflict || !r || !promptDirty()) return;
     const built = buildPrompt(prompt.text, r);
     if (built.error) {
       prompt = { ...prompt, error: built.error, invalid: true };
       want('prompt-text');
       return changed();
     }
-    busy = true;
-    const at = gen;
     prompt = { ...prompt, note: { text: 'Saving...', tone: 'busy' } };
-    changed();
-    const res = await sendJson('PUT', promptUrl(r.id), built.body);
-    // closed (and maybe reopened on another prompt) meanwhile: this reply belongs to an editor that is gone; a
-    // reopened drawer only gets its rows refreshed, its editor is left alone
-    if (at !== gen || !isOpen) {
-      if (res.ok && isOpen) load();
-      return;
-    }
-    busy = false;
-    prompt = { ...prompt, note: QUIET };
+    const res = await mutate('PUT', promptUrl(r.id), built.body);
+    if (!res) return;
     if (!res.ok) {
-      prompt = { ...prompt, error: promptError(res.status, res.error, r), invalid: true };
+      prompt = { ...prompt, note: QUIET, error: promptError(res.status, serverMessage(res) || res.error, r), invalid: true };
       want('prompt-text');
       return changed();
     }
-    await load();
-    if (at !== gen || !isOpen) return;
-    const back = closeEditor({ force: true, focusBack: false });
-    status = `Saved ${r.inText}'s prompt. Runs started from now on use it.`;
-    want(back ?? 'status');
-    changed();
+    await saved(closeEditor, `Saved ${r.inText}'s prompt. Runs started from now on use it.`);
   }
 
   function resetPrompt() {
     const r = role(editing);
-    if (busy || !r) return;
+    if (busy || conflict || !r) return;
     confirm({
       ...resetConfirm(r),
       action: async () => {
-        busy = true;
-        const at = gen;
-        changed();
-        const res = await sendJson('DELETE', promptUrl(r.id));
-        if (at !== gen || !isOpen) {
-          if (res.ok && isOpen) load();
-          return {};
-        }
-        busy = false;
+        if (busy || conflict || r !== base || !editing) return {};
+        const res = await mutate('DELETE', promptUrl(r.id));
+        if (!res) return {};
         if (!res.ok) {
           changed();
-          return { error: promptError(res.status, res.error, r) };
+          return { error: promptError(res.status, serverMessage(res) || res.error, r) };
         }
-        await load();
-        if (at !== gen || !isOpen) return {};
-        const back = closeEditor({ force: true, focusBack: false });
-        status = `${capital(r.inText)}'s prompt is the ${r.builtin ? 'built-in' : 'starter'} one again.`;
-        changed();
-        return { focus: target(back ?? 'status') };
+        const to = await saved(closeEditor, `${capital(r.inText)}'s prompt is the ${r.builtin ? 'built-in' : 'starter'} one again.`);
+        return { focus: target(to) };
       },
     });
   }
@@ -363,6 +399,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     if (!r) return null;
     closeOthers('settings');
     gen += 1;
+    base = r;
     settingsFor = id;
     const d = defaultKeywords(r.id);
     const boxes = r.builtin ? [] : formTools(r);
@@ -383,13 +420,14 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   }
 
   function closeSettings({ force = false, focusBack = true } = {}) {
-    if (!settingsFor) return null;
+    if (!settingsFor || (busy && !force)) return null;
     if (!force && dirty()) {
       guard(() => closeSettings({ force: true, focusBack }));
       return null;
     }
     const id = settingsFor;
     gen += 1;
+    base = null;
     settingsFor = null;
     settings = null;
     const back = `row:${id}:settings`;
@@ -399,39 +437,26 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   }
 
   function setSettings(name, value) {
-    if (!settings) return;
+    if (busy || !settings || (name === 'tools' && toolsLocked(base))) return;
     settings = { ...settings, fields: { ...settings.fields, [name]: name === 'instruction' ? lines(value) : value }, error: '', invalid: settings.invalid === name ? null : settings.invalid };
     changed();
   }
 
   async function saveSettings() {
     const r = role(settingsFor);
-    if (busy || !r) return;
+    if (busy || conflict || !r) return;
     const built = buildAgentPatch(settings.fields, r, doc.roles, levels());
     if (built.error) return fail('settings', built);
     if (!Object.keys(built.body).length) return closeSettings({ force: true });
-    busy = true;
-    const at = gen;
     settings = { ...settings, note: { text: 'Saving...', tone: 'busy' } };
-    changed();
-    const res = await sendJson('PATCH', agentUrl(r.id), built.body);
-    if (res.ok) onChange();
-    if (at !== gen || !isOpen) {
-      if (res.ok && isOpen) load();
-      return;
-    }
-    busy = false;
-    settings = { ...settings, note: QUIET };
+    const res = await mutate('PATCH', agentUrl(r.id), built.body, true);
+    if (!res) return;
     if (!res.ok) {
+      settings = { ...settings, note: QUIET };
       const msg = serverMessage(res);
       return fail('settings', { error: agentError(res.status, msg, r), field: agentErrorField(msg, SETTINGS_FIELDS) });
     }
-    await load();
-    if (at !== gen || !isOpen) return;
-    const back = closeSettings({ force: true, focusBack: false });
-    status = `Saved ${r.inText}'s settings. Runs started from now on use them.`;
-    want(back ?? 'status');
-    changed();
+    await saved(closeSettings, `Saved ${r.inText}'s settings. Runs started from now on use them.`);
   }
 
   // a check that failed: the message in the form, the field it is about marked and focused
@@ -446,32 +471,19 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
 
   function deleteAgent() {
     const r = role(settingsFor);
-    if (busy || !r || r.builtin) return;
+    if (busy || conflict || !r || r.builtin) return;
     confirm({
       ...deleteConfirm(r),
       action: async () => {
-        busy = true;
-        const at = gen;
-        changed();
-        const res = await sendJson('DELETE', agentUrl(r.id));
-        if (res.ok) onChange();
-        if (at !== gen || !isOpen) {
-          if (res.ok && isOpen) load();
-          return {};
-        }
-        busy = false;
+        if (busy || conflict || r !== base || !settingsFor) return {};
+        const res = await mutate('DELETE', agentUrl(r.id), undefined, true);
+        if (!res) return {};
         if (!res.ok) {
           changed();
           return { error: agentError(res.status, serverMessage(res), r) };
         }
-        // closed first: the reload would close the form of the agent that is gone and look like a newer request
-        closeSettings({ force: true, focusBack: false });
-        const after = gen;
-        await load();
-        if (after !== gen || !isOpen) return {};
-        status = `Deleted ${r.name}. Runs started from now on cannot use it.`;
-        changed();
-        return { focus: target(snap.createRow && !snap.createRow.disabled ? 'create-open' : 'status') };
+        const to = await saved(closeSettings, `Deleted ${r.name}. Runs started from now on cannot use it.`, 'create-open');
+        return { focus: target(to) };
       },
     });
   }
@@ -493,7 +505,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   }
 
   function closeCreate({ force = false, focusBack = true } = {}) {
-    if (!creating) return null;
+    if (!creating || (busy && !force)) return null;
     if (!force && dirty()) {
       guard(() => closeCreate({ force: true, focusBack }));
       return null;
@@ -507,53 +519,41 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
   }
 
   function setCreate(name, value) {
-    if (!create) return;
+    if (busy || !create) return;
     create = { ...create, fields: { ...create.fields, [name]: name === 'instruction' ? lines(value) : value }, error: '', invalid: create.invalid === name ? null : create.invalid };
     changed();
   }
 
   async function submitCreate() {
-    if (busy || !creating || !doc) return;
+    if (busy || conflict || !creating || !doc) return;
     const built = buildNewAgent(create.fields, doc.roles, levels());
     if (built.error) return fail('create', built);
-    busy = true;
-    const at = gen;
     create = { ...create, note: { text: 'Creating...', tone: 'busy' } };
-    changed();
-    const res = await sendJson('POST', AGENTS_URL, built.body);
-    if (res.ok) onChange();
-    if (at !== gen || !isOpen) {
-      if (res.ok && isOpen) load();
-      return;
-    }
-    busy = false;
-    create = { ...create, note: QUIET };
+    const res = await mutate('POST', AGENTS_URL, built.body, true);
+    if (!res) return;
     if (!res.ok) {
+      create = { ...create, note: QUIET };
       const msg = serverMessage(res);
-      // a duplicate id is the only 409 about a field; too many agents is about none
       const field = res.status === 409 && /exist|duplicate|taken|already/i.test(msg) ? 'id' : agentErrorField(msg, CREATE_FIELDS);
       return fail('create', { error: agentError(res.status, msg), field });
     }
-    await load();
-    if (at !== gen || !isOpen) return;
-    closeCreate({ force: true, focusBack: false });
-    status = `Created ${built.body.name}. Turn it on for a run under New run, Workflow.`;
-    want(`row:${built.body.id}:settings-or-status`);
-    changed();
+    await saved(closeCreate, `Created ${built.body.name}. Turn it on for a run under New run, Workflow.`, `row:${built.body.id}:settings-or-status`);
   }
 
   // ------------------------------------------------------------ drawer
   function open() {
     if (support !== 'yes' || !on()) return false;
+    if (isOpen) return true;
     isOpen = true;
     error = '';
     status = '';
     doc = null;
     catalog = null;
     want('close');
-    const loaded = load();
-    loadModels();
-    loaded.then(() => {
+    const loaded = load(true);
+    models.run(true);
+    loaded.then((current) => {
+      if (!current) return;
       // the first row's button once the list is there, unless the human already moved on
       if (isOpen && doc?.roles.length && !editing && !settingsFor && !creating) {
         want(`row:${doc.roles[0].id}:edit`);
@@ -567,6 +567,12 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     // nothing of the prompts or forms outlives the drawer, and no reply still on its way may act on the next one
     gen += 1;
     isOpen = false;
+    agents.cancel();
+    models.cancel();
+    modelsUnavailable = false;
+    settingsSnap = createSnap = '';
+    conflict = false;
+    base = null;
     editing = null;
     settingsFor = null;
     creating = false;
@@ -594,7 +600,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
-    render, open, requestClose,
+    render, open, requestClose, reload,
     available: () => support === 'yes' && on(),
     editing: () => editing,
     settings: () => settingsFor,
@@ -606,6 +612,7 @@ export function createAgentsStore({ getControl, confirm, onChange = () => {}, ti
     },
     closeEditor: () => closeEditor(),
     setPrompt(text) {
+      if (busy || !editing) return;
       prompt = { ...prompt, text, error: '', invalid: false };
       changed();
     },

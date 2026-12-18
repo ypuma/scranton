@@ -229,3 +229,38 @@ test('actual scripted Python CLI clean and feedback resume events preserve auton
     assert.equal(episodes.some((e) => e.observations.length > 0), !row.data.has_feedback);
   }
 });
+
+test('local history selection tolerates long inventories and excludes malformed, aliased or mismatched sources', (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 129; i++) f.team('run' + i);
+  const chats = path.dirname(path.dirname(f.chat.hiveDir));
+  f.write(path.join(chats, 'broken', 'chat.json'), '[');
+  const files = f.source.collect();
+  assert.equal(files.episodes.length, 129);
+  assert.ok(files.limitations.length);
+  assert.throws(() => f.source.isBusy(), /cannot establish project idle/);
+  fs.rmSync(path.join(chats, 'broken'), { recursive: true });
+  const mismatch = f.team('wrong');
+  fs.writeFileSync(mismatch, fs.readFileSync(mismatch, 'utf8').replaceAll('"wrong"', '"another"'));
+  const hard = f.team('aliased');
+  fs.linkSync(hard, path.join(f.dir, 'other'));
+  const internal = f.team('internal');
+  fs.writeFileSync(internal, fs.readFileSync(internal, 'utf8').replace('"run_started"', '"run_started","internal":true'));
+  const result = f.source.collect();
+  assert.equal(result.episodes.length, 129);
+  assert.ok(result.limitations.length);
+});
+
+test('an unrelated malformed chat cannot hide valid structural evidence', (t) => {
+  const f = fixture(t); f.team();
+  f.write(path.join(path.dirname(path.dirname(f.chat.hiveDir)), 'broken', 'chat.json'), '{');
+  assert.equal(f.source.collect().episodes.length, 1);
+});
+
+test('conflicting Pipeline identities and terminal outcomes cannot enter structural memory', (t) => {
+  const f = fixture(t);
+  const a = f.pipe('newer'), b = f.pipe('different');
+  f.write(path.join(a, 'run.json'), { run_id: 'other', task: 'Not this task' });
+  f.rewritePipe(b, (rows) => { rows.at(-1).data.status = 'succeeded'; return rows; });
+  assert.equal(f.source.collect().episodes.length, 0);
+});

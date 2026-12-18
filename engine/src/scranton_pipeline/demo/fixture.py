@@ -17,10 +17,35 @@ REVIEW = {"verdict": "approve", "summary": "Addition corrected and verified", "c
     {"id": "sum", "status": "met", "evidence": "Unit tests pass"}], "findings": []}
 
 
+def demo_python(sandbox: str) -> str:
+    if sandbox == "docker":
+        return "python"
+    if sys.platform == "darwin" and sandbox == "scranton":
+        from scranton_pipeline.tools.native_sandbox import binding
+
+        # A development adapter cannot read a private venv or a separate
+        # app's Python distribution. Only the scripted demo can substitute
+        # an interpreter. Project check argument vectors remain untouched.
+        python = Path(sys.executable).resolve()
+        adapter = binding()
+        if adapter and adapter[0].endswith(".app/Contents/MacOS/scranton-node"):
+            runtime = Path(adapter[0]).parents[1] / "Resources/app/engine-runtime/python"
+            if python.is_relative_to(runtime):
+                return str(python)
+        roots = ("/usr", "/Library", "/opt")
+        if not any(python.is_relative_to(root) for root in roots):
+            for name in ("/Library/Developer/CommandLineTools/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"):
+                tool = Path(name)
+                if tool.is_file() and any(tool.resolve().is_relative_to(root) for root in roots):
+                    return name
+        return str(python)
+    return sys.executable
+
+
 def config(run_dir: Path, *, sandbox: str = "scranton", image: str | None = None, scenario: str = "basic", windows_mode: str = "low") -> EngineConfig:
     return EngineConfig.model_validate({"models": {role: {"provider": "scripted", "model": "demo",
         "script_path": str(run_dir / "artifacts" / f"{role}.json")} for role in ("planner", "implementer", "reviewer")},
-        "sandbox": {"mode": sandbox, "windows_mode": windows_mode, "docker": {"image": image}}, "checks": [{"id": "unit", "kind": "test", "argv": ["python" if sandbox == "docker" else sys.executable, "-m", "unittest", "-q"], "timeout_s": 30}],
+        "sandbox": {"mode": sandbox, "windows_mode": windows_mode, "docker": {"image": image}}, "checks": [{"id": "unit", "kind": "test", "argv": [demo_python(sandbox), "-m", "unittest", "-q"], "timeout_s": 30}],
         "approvals": {"plan": "always"}, "execution": {"max_parallel_steps": 2 if scenario == "parallel" else 1}})
 
 
@@ -85,10 +110,10 @@ def run_demo(run_root: Path, *, run_id: str | None = None, workspace_root: Path 
     # same-size edit lands in the same second as the baseline compile.
     if scenario == "parallel":
         from scranton_pipeline.config import CheckConfig
-        cfg = cfg.model_copy(update={"checks": [CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."]), cfg.checks[0].model_copy(update={"scope": "final"})]})
+        cfg = cfg.model_copy(update={"checks": [CheckConfig(id="syntax", kind="syntax", argv=[demo_python(sandbox), "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."]), cfg.checks[0].model_copy(update={"scope": "final"})]})
     if scenario == "evidence":
         from scranton_pipeline.config import CheckConfig
-        cfg = cfg.model_copy(update={"checks": [*cfg.checks, CheckConfig(id="syntax", kind="syntax", argv=["python" if sandbox == "docker" else sys.executable, "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."])]})
+        cfg = cfg.model_copy(update={"checks": [*cfg.checks, CheckConfig(id="syntax", kind="syntax", argv=[demo_python(sandbox), "-m", "compileall", "--invalidation-mode", "checked-hash", "-q", "."])]})
     return start(source=run_dir / "demo-source", task="What does add(a, b) currently do?" if scenario == "answer" else "Fix independent arithmetic bugs so the unit tests pass." if scenario == "parallel" else "Fix addition so the unit test passes.", cfg=cfg,
                  run_root=run_root, run_id=run_id, workspace_root=workspace_root, delivery=delivery,
                  trust_host=True, demo=True, demo_scenario=scenario, guarded=guarded)

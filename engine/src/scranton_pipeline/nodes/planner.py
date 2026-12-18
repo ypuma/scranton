@@ -9,6 +9,7 @@ from scranton_pipeline.errors import EngineError, FailureClass
 from scranton_pipeline.models import ConversationPlannerTurn, Plan, PlannerTurn
 from scranton_pipeline.nodes.common import Dependencies, planning_key
 from scranton_pipeline.nodes.grounding import evaluate, repair_evidence
+from scranton_pipeline.privacy import write_artifact
 from scranton_pipeline.state import PipelineState, counter, initial_planning
 from scranton_pipeline.tools.fs import is_dependency_manifest, write_bytes_atomic
 
@@ -61,9 +62,8 @@ def invalid(state: PipelineState, deps: Dependencies, node: str, key: str, error
 def plan(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
     try:
         prompt = build_planner_prompt(state, deps.cfg, graph=deps.procedure, skills=deps.skills)
-        system, user = prompt
         deps.procedure_event("planner", state, prompt.skills)
-        turn = cast(PlannerTurn | ConversationPlannerTurn, deps.gateway.complete("planner", system=system, user=user, schema=ConversationPlannerTurn if deps.cfg.conversation and initial_planning(state) else PlannerTurn, guidance_bytes=prompt.guidance_bytes, instructions_bytes=prompt.instructions_bytes, skills_bytes=prompt.skills_bytes).parsed)
+        turn = cast(PlannerTurn | ConversationPlannerTurn, prompt.complete(deps.gateway, "planner", ConversationPlannerTurn if deps.cfg.conversation and initial_planning(state) else PlannerTurn))
         evaluation = evaluate(state, deps, "planner", prompt, turn.model_dump(mode="json"))
         if evaluation.reject(deps):
             return {**invalid(state, deps, "plan", planning_key(state, "repairs"), str(evaluation.violations) + " Valid IDs: " + str(prompt.shown)),
@@ -98,7 +98,7 @@ def plan(state: PipelineState, deps: Dependencies) -> dict[str, Any]:
                 if step["depends_on"] is not None:
                     step["depends_on"] = [renamed[s] for s in step["depends_on"]]
         encoded = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
-        write_bytes_atomic(deps.run_dir / "artifacts" / "plan.json", encoded)
+        write_artifact(deps.run_dir / "artifacts" / "plan.json", encoded)
         write_bytes_atomic(deps.run_dir / "artifacts" / f"plan-r{revision}.json", encoded)
         revisions.append({"revision": revision, "plan": raw, "replaced_reason": None})
         paths = {f.path for s in turn.plan.steps for f in s.files}

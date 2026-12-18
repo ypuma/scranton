@@ -46,7 +46,7 @@ for (const backend of ['sqlite', 'dbos']) {
       return 'done';
     });
     runtime.registerWorkflow('terminal', async wf => { await wf.writeStream('output', 'last'); });
-    runtime.registerWorkflow('cancel', async wf => { await wf.setEvent('ready', true); await wf.recv('blocked', { timeoutSeconds: backend === 'dbos' ? 120 : 5 }); return 'not reached'; });
+    runtime.registerWorkflow('cancel', async wf => { await wf.writeStream('output', 'before'); await wf.setEvent('ready', true); await wf.recv('blocked', { timeoutSeconds: backend === 'dbos' ? 120 : 5 }); return 'not reached'; });
     runtime.registerWorkflow('failure', async wf => wf.runStep(async () => { throw new Error('expected'); }, { name: 'fail', retries: { maxAttempts: 5, intervalSeconds: 0, shouldRetry: () => false } }));
     runtime.registerWorkflow('at-most-once', async wf => wf.runStep(async () => 'once', { name: 'once', atMostOnce: true }));
     await runtime.launch();
@@ -84,6 +84,7 @@ for (const backend of ['sqlite', 'dbos']) {
       const tail = [];
       for await (const chunk of client.readStream(handle.workflowId, 'output', { fromOffset: 2 })) tail.push(chunk);
       assert.deepEqual(tail, values.slice(2));
+      for (const skip of [0, 1, 2, 3, 10, Number.MAX_SAFE_INTEGER]) assert.equal(await client.seekStream(handle.workflowId, 'output', skip), Math.min(skip, 3));
       await client.send(handle.workflowId, true, 'finish'); assert.equal(await handle.getResult(), 'done');
     });
     await t.test('terminal workflow ends an unclosed stream', async () => {
@@ -94,9 +95,29 @@ for (const backend of ['sqlite', 'dbos']) {
     });
     await t.test('cancellation takes effect at the next checkpoint', async () => {
       const handle = await start('cancel'); await client.getEvent(handle.workflowId, 'ready');
+      assert.equal(await client.seekStream(handle.workflowId, 'output', 100), 1);
+      assert.equal(await client.seekStream(handle.workflowId, 'absent', 99), 0);
+      let calls = 0;
+      const available = await Array.fromAsync(client.readStream(handle.workflowId, 'output', { onIdle: () => ++calls < 2 }));
+      assert.deepEqual(available, [{ offset: 0, value: 'before' }]);
+      assert.equal(calls, 2);
+      assert.equal((await handle.getStatus()).status, 'PENDING');
       await runtime.cancelWorkflow(handle.workflowId);
       await assert.rejects(handle.getResult(), /cancel/i);
       assert.equal((await handle.getStatus()).status, 'CANCELLED');
+    });
+    await t.test('workflow filters are literal and exact, including SQL wildcard characters', async () => {
+      const first = id('file_/%2F/'), other = id('file1/ab2F/');
+      for (const prefix of [first, other]) {
+        const handle = await runtime.startWorkflow('terminal', { workflowId: prefix + 'one' });
+        await handle.getResult();
+      }
+      const filtered = async options => (await client.listWorkflows(options)).map(row => row.workflowId);
+      assert.deepEqual(await filtered({ prefixes: [first] }), [first + 'one']);
+      assert.deepEqual(await filtered({ workflowId: other + 'one' }), [other + 'one']);
+      assert.deepEqual((await filtered({ prefixes: [other, first, other], status: 'SUCCESS' })).sort(), [first + 'one', other + 'one'].sort());
+      assert.deepEqual(await filtered({ prefixes: [other], status: 'PENDING' }), []);
+      for (const prefixes of [[], [''], ['bad'], 'path/']) await assert.rejects(filtered({ prefixes }), /prefix/);
     });
     await t.test('errors and shouldRetry predicate', async () => {
       const handle = await start('failure'); await assert.rejects(handle.getResult(), /expected/);

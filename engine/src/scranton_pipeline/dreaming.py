@@ -45,6 +45,8 @@ def attempt_observation(state: PipelineState, deps: Dependencies, *, rejected: b
     passed = False
     if not rejected:
         rows = results or []
+        if any(r.get("batch_modified_tracked") for r in rows):
+            return None
         if not required or any(r.get("id") not in {c.id for c in deps.cfg.checks} for r in rows):
             return None
         observed = [r for r in rows if r.get("id") in required]

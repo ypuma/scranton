@@ -60,6 +60,8 @@ Use two trusted, checksum-verified releases on the corresponding platform and ar
 node scripts/desktop-package-smoke.mjs --upgrade "<older root>" "<newer root>"
 ```
 
+The default checks a private sample and an empty registered project. If the **older** build predates demo isolation, append `--legacy-project-demo` to check for its four delivered files in the original project instead. The location is chosen before launching the older build and must match after restart. A missing sample never triggers a fallback to the project. The four checked files are `README.md`, `cli.js`, `todo.js` and `test/todo.test.js`.
+
 The check requires a version increase. It creates a private profile in `.scratch/desktop-upgrade/`, runs the older bundled app server, completes a scripted demo and executes the generated tests. After clean shutdown, the newer server must show the same project, chat, run and file hashes. Its bundled Node must pass the tests again. This passed for both Linux x64 package formats and the emulated arm64 AppImages. The ordinary packaged server smoke check also repeats the project check on a same-version restart. Neither server check installs packages or exercises the GUI updater.
 
 ## Native host checklist

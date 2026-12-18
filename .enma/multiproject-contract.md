@@ -14,13 +14,19 @@ Research: `.scratch/multiproject-research/findings.md`. User choice: chats are t
 - All existing unscoped routes (`/events`, `/api/state`, `/api/runs`, `/api/chat`, `/api/hitl`, `/api/control`, `/api/stop`...) keep working exactly as today in single mode. In registry mode they act on the most recently active chat, except `GET /api/control`, which aggregates across all chats in the shape the desktop tray reads (src-tauri/src/main.rs pending_human) plus `{ running, pendingHuman }` counts.
 
 ## Routes (registry and single mode; same hardening as control routes, GETs need `X-Scranton-Client: 1`)
-- `GET /api/projects` -> `{ mode:'registry'|'single', maxConcurrentRuns, running, projects:[{ id, name, workspace, chats:[{ id, title, status:'idle'|'running'|'needs_human'|'done'|'failed'|'stopped', updatedAt, runs }] }] }`
+- `GET /api/projects` -> `{ mode:'registry'|'single', maxConcurrentRuns, running, projects:[{ id, name, workspace, chats:[{ id, title, status:'idle'|'running'|'needs_human'|'done'|'failed'|'stopped'|'error', updatedAt, runs }] }] }`
 - `POST /api/projects { name, workspace?, create? }` -> 201 `{ project }` (workspace omitted = create under default root; `create:true` creates a missing folder).
-- `POST /api/projects/rename { id, name }`, `POST /api/projects/remove { id, deleteHistory? }` (409 while any of its chats runs; deleteHistory removes only Scranton data under `<data>`).
+- `POST /api/projects/rename { id, name }`, `POST /api/projects/remove { id, deleteHistory? }` (409 while any of its chats runs). With `deleteHistory`, removal includes the private project folder and verified, owned Team and Pipeline storage. The project workspace is preserved.
 - `POST /api/projects/:p/chats { title? }` -> 201 `{ chat }`; `POST /api/projects/:p/chats/rename { id, title }`; `POST /api/projects/:p/chats/remove { id }` (409 while running).
+- Removal commits by unlinking the chat metadata or unregistering the project after validation. `200 { ok:true, cleanupWarning?: string }` describes the result, including any incomplete private cleanup. The local `.removals` records are diagnostic only. The API never replays their paths. See `docs/CONTROL.md` for exact scopes and ordering.
 - Scoped chat routes: prefix `/api/projects/:p/chats/:c`, then the existing suffix: `/events` (SSE), `/state`, `/runs` (GET list, POST start = same body as today's `POST /api/runs`), `/chat`, `/hitl`, `/stop`, `/control`.
 - `GET .../runs` -> `{ runs:[{ runId, goal, status, startedAt, endedAt, current }] }` (archived + current, oldest first). `GET .../runs/:runId/events` -> archived events as `{ events:[...] }` (cap 20 MiB -> 413), read-only replay.
 - Starting a run when `running >= maxConcurrentRuns` (config `maxConcurrentRuns`, env `SCRANTON_MAX_RUNS`, default 4) -> 429 `too_many_runs`. A chat already running -> 409.
+
+Registry admission for Team, tasks and Pipeline checks the shared limit under the writer lock.
+Current clients use a permanent OS gate plus a legacy PID marker. Recovery has its own gate per
+Hive. Advisory reads can yield while walking large histories. A guarded restart checks fresh
+status synchronously. See [Registry coordination](../docs/CONTROL.md#registry-coordination).
 
 ## Thread context (follow-ups)
 - `src/core/thread.js`: `listRuns(hiveDir) -> [{ runId, goal, status, startedAt, endedAt, summary }]` from archived + current run files (summary: plan milestones + outcome, bounded), and `formatThreadContext(runs, { maxChars: 8000 }) -> string` (newest runs kept when trimming).

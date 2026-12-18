@@ -73,12 +73,43 @@ directory through the engine CLI):
 | `journal.jsonl` | One row per change: admit, promote, retire, approve, lock, configure, rollback, rejected proposals, skipped cycles |
 | `experience.jsonl` | One record per ingested run; the newest 500 are kept |
 | `rejected.jsonl` | Rejected proposals with reason and diagnostics |
+| `.history-pending.json` | Transient recovery record with byte offsets and redacted appends. Keep it with the library if present. |
 | `usage.jsonl`, `events.jsonl` | Learner model usage and calls |
 | `gate/` | Scratch of a failed regression gate (newest 3), removed when the gate passes |
 
 Every read-modify-write holds the library lock. `library.json` is only replaced atomically. Modes:
 `auto` (propose and trial automatically), `propose` (new skills wait as `proposed` until a human
 approves them), `observe` (record and report, show nothing), `off` (the engine ignores the library).
+
+### Interrupted history writes
+
+A revision is committed when the engine atomically replaces `library.json`. Before that it
+saves the revision snapshot and prepares the journal rows in one recovery record. A proposal
+rejection leaves the library unchanged, so publishing its recovery record commits the pair
+of cooldown and history entries. The record contains the exact redacted bytes to append at
+each original offset. This preserves even two identical, legitimate rows. After flushing the
+appends the writer removes the record. Snapshot pruning can wait until the next revision.
+
+A reader sees the prior revision or the complete committed changes, even while the log
+contains a partial line. It includes missing committed bytes in memory and never repairs files
+during a read. Bounded history requests read from the end of a fixed prefix, skipping damaged
+legacy lines as before. The next writer settles any pending record under the library lock.
+It discards an uncommitted revision or appends just the missing bytes. If other edits at the
+offset conflict, it preserves those bytes and refuses the update. A saved decision can return
+a warning about a pending sync. Check disk space and file access before making another edit.
+
+These guarantees cover abrupt process exits with the current writer on local filesystems.
+Raw JSONL readers and older engines may briefly see incomplete history. Avoid simultaneous
+writers from different releases. Power loss, filesystem damage and manual rewrites can require
+separate recovery. The recovery record is bounded to one decision. No migration is required.
+
+To replay the failure tests, use the Pipeline virtualenv in the repository root.
+`python evidence/verify-skill-history.py` stops a fresh child process at each byte of a first
+configuration, a three-entry revision and a rejection, then interrupts recovery as well.
+It checks the read-only view, the exact settled files and a second settlement against an
+uninterrupted run. `python evidence/bench-skill-history.py` measures full and latest-20 reads
+at 1,000 and 100,000 rows, idle and with an independent writer. Each tool accepts
+`--source DIR` to compare with a different tree containing `scranton_pipeline`.
 
 ## In a run
 
@@ -282,6 +313,12 @@ python -m scranton_pipeline skills approve|reject|disable|lock|unlock --library 
 python -m scranton_pipeline skills configure --library DIR --mode off|observe|propose|auto
 ```
 
+The Python commands `configure`, `rollback` and every edit by skill ID also accept
+`--expected-revision N`. The library lock protects both the comparison and the mutation, even
+when the edit would be a no-op. A mismatch returns exit 2 with code `stale_revision`.
+This protects the reviewed instructions, decisions and settings. Evidence can refresh within
+a revision. Without the option, commands work against the current library as before.
+
 `scranton skills …` wraps these per project ([guide](guide/skills.md)). `rollback` restores an
 earlier revision as a new revision, so a rollback can itself be rolled back; a skill whose status the
 rollback changed starts its evidence afresh, so the engine does not immediately repeat the decision
@@ -305,17 +342,38 @@ never to demos, whether or not `library.json` exists. A project is in one of thr
 - **on** (`library.json` with mode `auto`, `propose` or `observe`; `scranton skills on` creates it).
 - **off** (`library.json` with mode `off`; `scranton skills off` creates it when it is missing): the
   engine ignores the library, so nothing is recorded or shown, and the run reports
-  `status.skills.enabled: false`. Node attaches the library anyway and does not read the mode.
+  `status.skills.enabled: false`. Node still supplies the library path.
 
-Only when `library.json` exists and the run's `status.skills.enabled` is not `false` (the learner
-would otherwise ingest a run the engine ignored) does the supervisor, after a run ends `succeeded` or `failed`, start
-one background learning cycle per project with the run's planner model as learner; the cycle never
-delays or changes the run, and a failure only appears in `supervisor.skills(projectId).lastLearn`.
+The local engine records eligible results without contacting a model. Before
+publishing a terminal status it saves a private receipt in `checkpoints.sqlite`
+with the intended outcome, library revision and assessment ID. Completion
+checks the current mode under the library's rules. A run that finished with
+skills off stays skipped. A pending receipt can recover an interrupted append,
+promotion or retirement, using the original sequence and assessment ID. A run
+outside the 500-record deduplication window cannot be reinserted through this
+automatic recovery path.
+
+The optional background learner requires an enabled run and a current library
+in `auto` or `propose`. The supervisor checks this before fetching the planner's
+credentials and again before launch. The queue holds no credentials. It looks
+up the planner against the saved provider route when the job starts. Switching
+to `observe` or `off` prevents new learner calls. This work is serialized per
+project. A follow-up batch retains the saved configuration path for each trigger.
+When a chat disappears before the batch starts, the learner drops its runs and uses
+the newest remaining planner configuration. An empty batch skips the model call.
+Cancelling the learner also stops it while waiting for credentials. A missing account
+or model can skip learning without undoing a delivery.
+The supervisor exposes the result in `supervisor.skills(projectId).lastLearn`.
 Records gathered while recording count as soon as learning is switched on. The one-shot `scranton pipeline "<task>"` waits for that
 cycle before it exits and prints its result to stderr; the run's exit code does not change, and
 Ctrl-C, SIGTERM or SIGHUP stops the learner. The learner runs under the same parent guard as a run, so it
-does not outlive the server or the CLI; turning learning off over HTTP and removing a project both
-cancel a running cycle first. The Registry server has project routes
+does not outlive the server or the CLI. Removing a project drains accepted writes and cancels
+the learner before deleting history. An unconditional HTTP `off` cancels a running cycle before
+and after configuring the library. With a revision check it cancels only after a successful
+commit, so a stale request cannot stop the current cycle. Under the library lock a learner
+checks the current mode again before admitting, rejecting or reassessing skills. After a
+switch to `observe` or `off` a late proposal is skipped. A switch to `propose` requires human
+approval even when the learner started in `auto`. The Registry server has project routes
 `GET|POST /api/projects/:p/skills` and `GET /api/projects/:p/skills/journal`
 ([CONTROL.md](CONTROL.md#project-skills-registry-only)). The browser UI's Skills drawer (a project's "..." row in the
 sidebar, Registry only) reads and posts through these routes and shows the state, skills, gaps and journal as plain text.
@@ -581,5 +639,7 @@ decision; this checks the wiring, not the benefit.
 - Failure details can contain project text (file names, test names, error lines). They stay in the
   library directory and are sent to the learner model, which is by default the run's own planner
   model.
-- A crash between the end of a run and the after-run step leaves that run unrecorded until
-  `skills learn --run-dir` is run for it.
+- A pending local recording can be completed by resuming the run. If a
+  receipt could not be saved, inspect the `skills_update_failed` event.
+  `skills learn --run-dir` can explicitly ingest a known run. The optional
+  model call is a separate operation and may never have started.

@@ -49,7 +49,11 @@ test('team uses one initial snapshot for Michael, Dwight, Angela and a gate desp
     prompts.push({ role: options.agentId, block: systemPrompt.slice(systemPrompt.indexOf('## Repository instructions')) });
     const ready = (async () => {
       const script = await createAgentScript('happy', { ...options, systemPrompt, env: options.extraEnv });
-      const prefix = options.agentId === 'dwight' && !edited ? createScriptedProvider([{ toolCalls: [{ id: 'edit-instructions', name: 'write', arguments: { path: 'AGENTS.md', content: 'CHANGED by Dwight.' } }] }]) : null;
+      const prefix = options.agentId === 'dwight' && !edited ? createScriptedProvider([{ toolCalls: [{
+        id: 'edit-instructions', name: 'edit', arguments: {
+          path: 'AGENTS.md', edits: [{ oldText: 'INITIAL instructions.', newText: 'CHANGED by Dwight.' }],
+        },
+      }] }]) : null;
       if (prefix) edited = true;
       let first = true;
       const llm = { stream(...args) { if (first && prefix) { first = false; return prefix.stream(...args); } return script.llm.stream(...args); } };

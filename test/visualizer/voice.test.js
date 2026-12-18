@@ -325,7 +325,7 @@ test('insertText: at the cursor or over the selection, a space where a word woul
   assert.deepEqual(insertText('ab', 1, 1, 'X'), { value: 'a X b', caret: 3 }, 'the caret stays before the added space');
   assert.deepEqual(insertText('one TWO three', 4, 7, 'two'), { value: 'one two three', caret: 7 });
   assert.deepEqual(insertText('text', undefined, undefined, 'more'), { value: 'text more', caret: 9 }, 'no cursor: appended');
-  assert.deepEqual(insertText('abc', 3, 3, 'defgh', 6), { value: 'abc de', caret: 6 });
+  assert.deepEqual(insertText('abc', 3, 3, 'defgh', 6), { value: 'abc de', caret: 6, cut: true });
   assert.equal(insertText('abc', 3, 3, 'x', 3), null, 'full');
   assert.equal(insertText('abc', 3, 3, '   '), null, 'nothing heard');
   assert.equal(insertText('', 0, 0, SCRIPT).value, SCRIPT, 'markup stays text');
@@ -619,7 +619,9 @@ test('mic: no model yet - the button offers the download with its size, progress
   assert.equal(p.clock.pending(1000), 0, 'the polling ends with the download');
 
   // cancel from the mic: DELETE on the same path
-  const q = await page({ doc: missing({ models: [FAST, { ...PRECISE, installed: false, download: { received: 10, total } }] }) });
+  const revision = '00112233-0000-1111-2222-123456789abc';
+  const q = await page({ doc: missing({ models: [{ ...FAST, download: { received: 45, total: 100 } },
+    { ...PRECISE, installed: false, download: { received: 10, total, revision } }] }) });
   const n = q.parts('hitl-text');
   await n.btn.fire('click');
   await settle();
@@ -628,7 +630,7 @@ test('mic: no model yet - the button offers the download with its size, progress
   await n.cancel.fire('click');
   await settle();
   const del = q.server.voiceCalls('/api/voice/models/')[0];
-  assert.deepEqual([del.url, del.method, del.headers], ['/api/voice/models/large-v3-turbo-q5_0/download', 'DELETE', { 'X-Scranton-Client': '1' }]);
+  assert.deepEqual([del.url, del.method, del.headers], ['/api/voice/models/large-v3-turbo-q5_0/download', 'DELETE', { 'X-Scranton-Client': '1', 'If-Match': '"' + revision + '"' }]);
   assert.equal(n.note.textContent, 'Download cancelled.');
 
   // a 409 from transcribe offers the download too
@@ -659,25 +661,162 @@ test('markup: every free-text field of the page has a mic host, hidden until sta
   const areas = [...html.matchAll(/<textarea id="([^"]+)"/g)].map((m) => m[1]);
   for (const id of areas) assert.match(html, new RegExp(`<span class="dictate" data-dictate="${id}" hidden></span>`), id);
   assert.equal([...html.matchAll(/data-dictate="/g)].length, areas.length, 'one host each');
-  // the islands render their own hosts; dictation.js finds them as they appear (MutationObserver)
+  // All islands use the same host, bound only while that editor is mounted.
   const src = new URL('../src/', PUBLIC);
-  const islands = Object.fromEntries(['agents/agents-drawer.jsx', 'context/context-drawer.jsx', 'run/run-drawer.jsx', 'control/panels.jsx', 'thread/followup.jsx', 'chat/steer-composer.jsx'].map((f) => [f, readFileSync(new URL(f, src), 'utf8')]));
+  const islands = Object.fromEntries(['agents/agents-drawer.jsx', 'context/context-drawer.jsx', 'run/run-drawer.jsx', 'control/panels.jsx', 'thread/followup.jsx', 'chat/steer-composer.jsx', 'thread/chat-head.jsx', 'git/index.jsx'].map((f) => [f, readFileSync(new URL(f, src), 'utf8')]));
+  const mic = readFileSync(new URL('shared/dictation.jsx', src), 'utf8');
+  assert.match(mic, /className="dictate" data-dictate=\{target\} hidden/);
   const inIslands = [];
   for (const [file, text] of Object.entries(islands)) {
     for (const [, id] of text.matchAll(/<TextArea id="([^"]+)"/g)) {
       inIslands.push(id);
-      assert.match(text, new RegExp(`<span className="dictate" data-dictate="${id}" hidden />`), `${file}: ${id}`);
+      assert.match(text, new RegExp(`<Dictation target="${id}" owner=`), `${file}: ${id}`);
     }
+  }
+  // A single instruction editor serves both adding a gate and changing one.
+  const agent = islands['agents/agents-drawer.jsx'];
+  assert.match(agent, /const id = prefix \+ '-instruction';/);
+  assert.match(agent, /<TextArea id=\{id\} /);
+  assert.match(agent, /<Dictation target=\{id\} owner=\{form\.for\} \/>/);
+  for (const prefix of ['create', 'settings']) {
+    assert.ok(agent.includes('<Instruction prefix="' + prefix + '"'));
+    inIslands.push(prefix + '-instruction');
   }
   // the steering composer is one view for two mounts: its field and its mic host take the mount's text id
   const steer = islands['chat/steer-composer.jsx'];
   assert.match(steer, /<TextArea id=\{ids\.text\} /);
-  assert.match(steer, /<span className="dictate" data-dictate=\{ids\.text\} hidden \/>/);
+  assert.match(steer, /<Dictation target=\{ids\.text\} owner=\{s\.scope\} recipient=\{s\.to\} \/>/);
   assert.match(readFileSync(new URL('js/chat-panel.js', PUBLIC), 'utf8'), /text: 'chat-text'/);
   assert.match(readFileSync(new URL('js/main.js', PUBLIC), 'utf8'), /text: 'chat-view-input'/);
   inIslands.push('chat-text', 'chat-view-input');
-  assert.deepEqual([...areas, ...inIslands].sort(), ['chat-text', 'chat-view-input', 'context-notes', 'create-instruction', 'f-request', 'followup-text', 'hitl-text', 'pf-task', 'prompt-text', 'settings-instruction'].sort());
+  assert.deepEqual([...areas, ...inIslands].sort(), ['chat-text', 'chat-view-input', 'context-notes', 'create-instruction', 'f-request', 'first-request', 'followup-text', 'git-message', 'hitl-text', 'pf-task', 'prompt-text', 'settings-instruction'].sort());
   // the Pipeline plan comment is made by its view (an island), its mic host right after it
   const view = readFileSync(new URL('pipeline/pipeline-view.jsx', src), 'utf8');
-  assert.match(view, /<textarea className="pv-comment" id="pv-plan-comment"[^]*?\/>\s*\{\/\*[^*]*\*\/\}\s*<span className="dictate" data-dictate="pv-plan-comment" hidden \/>/);
+  assert.match(view, /<textarea className="pv-comment" id="pv-plan-comment"[^]*?\/>\s*\{\/\*[^*]*\*\/\}\s*<Dictation target="pv-plan-comment" owner=\{snap\.current\} \/>/);
+});
+
+test('mic: a status request predating a saved preference cannot overwrite it', async () => {
+  const wait = Promise.withResolvers();
+  let hold = false;
+  const p = await page({ answer: call => call.url.endsWith('/status') && hold ? wait.promise : null });
+  hold = true;
+  const read = p.voice.refresh();
+  assert.equal((await p.voice.settings({ language: 'de' })).ok, true);
+  wait.resolve(Response.json(status()));
+  await read;
+  assert.equal(p.voice.status().language, 'de');
+});
+
+test('mic: progress survives a transient 500 and the next poll sees the result', async () => {
+  const p = await page({ doc: status({ models: [{ ...FAST, download: { received: 10, total: 36 } }, PRECISE] }) });
+  p.server.state.doc = 500;
+  await p.voice.refresh();
+  assert.equal(p.voice.status()?.available, true);
+  assert.equal(p.clock.pending(1000), 1);
+  p.server.state.doc = status({ models: [{ ...FAST, installed: true }, PRECISE] });
+  p.clock.run(1000);
+  await settle();
+  assert.equal(p.voice.status().models[0].installed, true);
+  assert.equal(p.clock.pending(1000), 0);
+});
+
+test('mic: replacing a longer selection with shorter speech fits and UTF-16 limits never split a pair', async () => {
+  const p = await page();
+  const t = textField(p.$('hitl-text'), 'replace this phrase');
+  t.selectionStart = 0;
+  const m = p.parts('hitl-text');
+  await m.btn.fire('click');
+  await settle();
+  await m.btn.fire('click');
+  await settle();
+  assert.equal(t.value, 'login bug');
+  assert.equal(m.note.dataset.tone, '');
+  assert.equal(insertText('', 0, 0, '🪶', 1), null);
+  assert.equal(insertText('hello', 5, 5, 'a🪶', 8).value, 'hello a');
+});
+
+test('mic: a replacement textarea with the same id must never receive late speech', async () => {
+  const done = Promise.withResolvers();
+  const p = await page({ answer: call => call.url.includes('transcribe') ? done.promise : null });
+  const a = textField(p.$('hitl-text'), 'private');
+  const b = textField(p.$('new-hitl-text'), 'new owner');
+  const m = p.parts('hitl-text');
+  await m.btn.fire('click');
+  await settle();
+  await m.btn.fire('click');
+  await settle();
+  const find = document.getElementById;
+  document.getElementById = id => id === 'hitl-text' ? b : find(id);
+  done.resolve(Response.json({ text: 'do not share' }));
+  await settle();
+  assert.deepEqual([a.value, b.value, b.events], ['private', 'new owner', []]);
+});
+
+test('mic: hidden, disconnected or disabled fields release capture before a timer can transcribe', async () => {
+  for (const change of [{ isConnected: false }, { disabled: true }, { hidden: true }]) {
+    const p = await page();
+    await p.parts('f-request').btn.fire('click');
+    await settle();
+    Object.assign(p.$('f-request'), change);
+    p.clock.run(250);
+    p.clock.run(MAX_RECORD_MS);
+    await settle();
+    assert.deepEqual(p.audio.log, ['start', 'cancel']);
+    assert.equal(p.server.voiceCalls('/api/voice/transcribe').length, 0);
+    assert.equal(p.clock.pending(250) + p.clock.pending(MAX_RECORD_MS), 0);
+  }
+});
+
+test('capture: failing during meter setup closes the context and releases every track', async () => {
+  for (const start of [startCapture, startLevelTest]) {
+    const f = fakeEnv();
+    f.env.AudioContext.prototype.createMediaStreamSource = () => { throw new Error('device changed'); };
+    await assert.rejects(start({ env: f.env }), /device changed/);
+    assert.deepEqual(f.tracks.map(t => t.stopped), [1, 1]);
+    assert.equal(f.contexts[0].closed, true);
+  }
+});
+
+test('capture: a track disappearing during worklet startup cannot leave a recorder active', async () => {
+  const f = fakeEnv();
+  const pending = Promise.withResolvers();
+  f.env.AudioContext = class extends f.env.AudioContext {
+    constructor() { super(); this.audioWorklet = { addModule: () => pending.promise }; }
+  };
+  const capture = startCapture({ env: f.env });
+  await settle();
+  for (const track of f.tracks) track.readyState = 'ended';
+  pending.resolve();
+  const result = await capture.catch(error => error);
+  result.cancel?.();
+  assert.equal(result.code, 'no_mic');
+  assert.deepEqual(f.tracks.map(t => t.stopped), [1, 1]);
+});
+
+test('capture: MediaRecorder releases tracks when stopped even if decoding is delayed', async () => {
+  const f = fakeEnv({ worklet: false });
+  const pending = Promise.withResolvers();
+  f.env.AudioContext.prototype.decodeAudioData = () => pending.promise;
+  const capture = await startCapture({ env: f.env });
+  const result = capture.stop().catch(e => e.code);
+  await settle();
+  const early = f.tracks.map(t => t.stopped);
+  pending.reject(new Error('unreadable'));
+  assert.equal(await result, 'bad_audio');
+  assert.deepEqual(early, [1, 1]);
+  assert.deepEqual(f.tracks.map(t => t.stopped), [1, 1]);
+});
+
+test('capture: a partial worklet buffer is not accepted as a completed recording after timeout', async () => {
+  const f = fakeEnv();
+  f.env.AudioWorkletNode = class extends f.env.AudioWorkletNode {
+    constructor(...args) {
+      super(...args);
+      this.port.postMessage = () => this.port.onmessage({ data: { pcm: new Int16Array(16000) } });
+    }
+  };
+  f.env.setTimeout = cb => setTimeout(cb, 1);
+  const c = await startCapture({ env: f.env });
+  await assert.rejects(c.stop(), { code: 'bad_audio' });
+  assert.equal(f.contexts[0].closed, true);
 });

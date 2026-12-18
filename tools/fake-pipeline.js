@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fakeAllocation } from './fake-pipeline-allocation.js';
 import { writeFileAtomicSync } from '../src/core/util.js';
 
 const args = process.argv.slice(2), command = args.shift();
@@ -42,6 +43,14 @@ function record(state) {
   if (!status.skills?.enabled || !['succeeded', 'failed'].includes(state)) return;
   fs.mkdirSync(config.skills.library, { recursive: true });
   fs.appendFileSync(path.join(config.skills.library, 'experience.jsonl'), JSON.stringify({ schema: 1, run_id: status.run_id, status: state }) + '\n');
+}
+async function hold(file, name) {
+  fs.writeFileSync(file + '.ready', '');
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(file + '.release')) {
+    if (Date.now() >= deadline) throw Error(name + '_barrier_timeout');
+    await sleep(10);
+  }
 }
 async function delay() {
   const until = Date.now() + Number(process.env.FAKE_PIPELINE_SLOW_MS ?? 0);
@@ -121,6 +130,7 @@ async function gate(name) {
   status.artifacts[name === 'plan' ? 'plan' : 'diff'] = path.join(runDir, rel);
   status.pending = { gate: name, digest: hash(artifact), path: path.join(runDir, rel), ...(name === 'plan' ? { risk_flags: status.progress.plan_revision ? ['replan'] : [], revision: status.progress.plan_revision, replan_reason: status.progress.plan_revision ? 'step_blocked: Fake step blocked' : null } : { files: [{ path: 'demo.txt', action: 'modify', added: 1, removed: 1 }] }) };
   if (name === 'delivery') {
+    status.delivery = { applied: false, files: 1, conflicts: [], diff_sha256: hash(artifact) };
     status.pending.grounding = status.grounding;
     const acceptedViolation = fs.readFileSync(path.join(runDir, 'events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).some((e) => e.type === 'grounding' && e.data.accepted && e.data.violations.length > 0);
     status.pending.risk_flags = [...(status.grounding.criteria.some((c) => c.state === 'met_not_demonstrated') ? ['criteria_not_demonstrated'] : []), ...(acceptedViolation ? ['grounding_violations'] : [])];
@@ -129,12 +139,7 @@ async function gate(name) {
   const barrier = process.env.FAKE_PIPELINE_GATE_BARRIER;
   if (barrier && name === (process.env.FAKE_PIPELINE_GATE_BARRIER_NAME ?? 'plan')) {
     // Hold the owner after its last stop check, as the real runner publishes an interrupt.
-    save(); fs.writeFileSync(barrier + '.ready', '');
-    const deadline = Date.now() + 15000;
-    while (!fs.existsSync(barrier + '.release')) {
-      if (Date.now() >= deadline) throw Error('gate_barrier_timeout');
-      await sleep(10);
-    }
+    save(); await hold(barrier, 'gate');
   }
   event('gate_waiting', { gate: name, digest: status.pending.digest }); finish(3);
 }
@@ -163,7 +168,13 @@ async function skills() {
     console.error('fake learner stderr');
     console.log(JSON.stringify({ status: 'error', failure: { failure_class: 'invalid_input', code: 'fake_skills_failure', message: 'Forced skills failure' } })); process.exit(2);
   }
+  if (action === 'status' && process.env.FAKE_PIPELINE_SKILLS_STATUS_MS) await sleep(Number(process.env.FAKE_PIPELINE_SKILLS_STATUS_MS));
+  if (action === 'configure' && process.env.FAKE_PIPELINE_CONFIGURE_MS) await sleep(Number(process.env.FAKE_PIPELINE_CONFIGURE_MS));
   const lib = fs.existsSync(file) ? json(file) : { schema: 1, revision: 0, settings: { mode: 'auto' }, skills: [] };
+  if (opt('expected-revision') !== undefined && Number(opt('expected-revision')) !== lib.revision) {
+    console.log(JSON.stringify({ status: 'error', failure: { failure_class: 'invalid_input', code: 'stale_revision', message: 'The skill library changed.' } }));
+    process.exit(2);
+  }
   const view = () => ({ schema: 1, revision: lib.revision, mode: lib.settings.mode, counts: Object.fromEntries(['proposed', 'trial', 'active', 'retired'].map((k) => [k, lib.skills.filter((s) => s.status === k).length])), experience: lib.experience ?? (fs.existsSync(path.join(library, 'experience.jsonl')) ? fs.readFileSync(path.join(library, 'experience.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length : 0), skills: lib.skills, gaps: lib.gaps ?? [] });
   const save = () => { fs.mkdirSync(library, { recursive: true }); lib.revision++; write(file, lib); };
   if (action === 'configure') { if (lib.settings.mode !== opt('mode') || !fs.existsSync(file)) { lib.settings.mode = opt('mode'); save(); } }
@@ -196,11 +207,14 @@ async function main() {
       }
       await sleep(Number(process.env.FAKE_PIPELINE_PROBE_SLOW_MS ?? 0));
       const available = process.env.FAKE_PIPELINE_DOCKER_ABSENT !== '1';
-      console.log(JSON.stringify({ default_image: 'scranton-pipeline-sandbox:fake-1', docker: { available, version: available ? 'fake-docker-1' : null, reason: available ? null : 'Docker daemon is not available (fake)' }, image: { name: image, present: available && (process.env.FAKE_PIPELINE_IMAGE_MISSING !== '1' || Boolean(process.env.FAKE_PIPELINE_IMAGE_FILE && fs.existsSync(process.env.FAKE_PIPELINE_IMAGE_FILE))) } })); return;
+      const present = available && (process.env.FAKE_PIPELINE_IMAGE_MISSING !== '1' || Boolean(process.env.FAKE_PIPELINE_IMAGE_FILE && fs.existsSync(process.env.FAKE_PIPELINE_IMAGE_FILE)));
+      if (process.env.FAKE_PIPELINE_PROBE_BARRIER) await hold(process.env.FAKE_PIPELINE_PROBE_BARRIER, 'probe');
+      console.log(JSON.stringify({ default_image: 'scranton-pipeline-sandbox:fake-1', docker: { available, version: available ? 'fake-docker-1' : null, reason: available ? null : 'Docker daemon is not available (fake)' }, image: { name: image, present } })); return;
     }
     if (args[0] !== 'build') throw Error('unknown_command');
     if (process.env.FAKE_PIPELINE_BUILD_PID_FILE) fs.writeFileSync(process.env.FAKE_PIPELINE_BUILD_PID_FILE, String(process.pid));
     console.error('Building fake sandbox image');
+    if (process.env.FAKE_PIPELINE_BUILD_BARRIER) await hold(process.env.FAKE_PIPELINE_BUILD_BARRIER, 'build');
     if (process.env.FAKE_PIPELINE_BUILD_OUTPUT) console.error(process.env.FAKE_PIPELINE_BUILD_OUTPUT);
     await sleep(Number(process.env.FAKE_PIPELINE_BUILD_SLOW_MS ?? 0));
     const built = process.env.FAKE_PIPELINE_BUILD_FAIL !== '1';
@@ -239,7 +253,8 @@ async function main() {
       isolation: sandboxMode === 'host' ? 'No OS isolation.' : 'Docker container with read-only root and no network for checks; shares the Docker VM kernel; workspace mounted read-write; setup commands with network can reach the internet and local services (including host.docker.internal).',
       setup_network: (cfg.setup ?? []).some((command) => command.network === true)
     };
-    write(path.join(runDir, 'run.json'), { run_id: id, source_dir: status.source_dir, task: status.task, delivery_mode: status.delivery_mode, created_at: now, engine_version: 'fake-1', config_digest: '' });
+    if (opt('workspace-root')) fakeAllocation(runDir, workspace);
+    write(path.join(runDir, 'run.json'), { run_id: id, demo: command === 'demo', source_dir: status.source_dir, task: status.task, delivery_mode: status.delivery_mode, created_at: now, engine_version: 'fake-1', config_digest: '' });
     write(path.join(runDir, 'config.json'), cfg);
     // Like the engine's status.skills: an attached library is pinned unless library.json says mode off.
     if (cfg.skills?.enabled) {
@@ -258,8 +273,25 @@ async function main() {
   }
   if (command === 'cancel') {
     fs.writeFileSync(path.join(runDir, 'cancel.requested'), '');
-    if (!alive() && !['succeeded', 'failed', 'rejected', 'cancelled'].includes(status.status)) terminal('cancelled');
-    if (process.env.FAKE_PIPELINE_CANCEL_ACK) write(process.env.FAKE_PIPELINE_CANCEL_ACK, { status: status.status, ownerAlive: alive() });
+    const handoff = process.env.FAKE_PIPELINE_CANCEL_HANDOFF;
+    const waitFor = async phase => {
+      const file = handoff + '.' + phase;
+      const deadline = Date.now() + 15000;
+      fs.writeFileSync(file, String(process.pid));
+      while (!fs.existsSync(file + '.release')) {
+        if (Date.now() >= deadline) throw Error('cancel_barrier_timeout');
+        await sleep(10);
+      }
+    };
+    if (!alive() && !['succeeded', 'failed', 'rejected', 'cancelled'].includes(status.status)) {
+      if (handoff) {
+        status.status = 'cancelled';
+        status.pending = null;
+        save();
+        await waitFor('final');
+      }
+      terminal('cancelled');
+    }
     console.log(JSON.stringify(status)); process.exit(exitCode(status.status));
   }
   if (alive()) throw Error('run_active');
@@ -276,7 +308,7 @@ async function main() {
   if (pending) {
     event('gate_decided', { gate: pending.gate, decision: opt('decision'), by: 'human' });
     if (pending.gate === 'plan' && opt('decision') === 'reject') terminal('rejected');
-    if (pending.gate === 'delivery') { status.delivery = { applied: opt('decision') === 'approve', diff_sha256: pending.digest, files: 1, conflicts: [] }; terminal('succeeded'); }
+    if (pending.gate === 'delivery') { status.delivery = { applied: opt('decision') === 'approve', diff_sha256: status.delivery.diff_sha256, files: 1, conflicts: [] }; terminal('succeeded'); }
     status.pending = null;
     if ((config.demo_scenario === 'replan' || process.env.FAKE_PIPELINE_REPLAN === '1') && !status.progress.plan_revision) {
       modelCall('implementer', 'implement.start', ['false_absence']);

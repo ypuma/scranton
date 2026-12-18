@@ -149,7 +149,7 @@ async function forward(req, res, targetPort, session) {
   const body = req.method === 'POST' ? await readBody(req, res, BODY_LIMIT, 'Body too large') : undefined;
   if (body === null || session.closed || res.destroyed) return;
   const headers = {};
-  const requestHeaders = req.method === 'POST' ? [CLIENT, 'content-type'] : [CLIENT, 'last-event-id'];
+  const requestHeaders = req.method === 'POST' ? [CLIENT, 'content-type', 'if-match'] : [CLIENT, 'last-event-id'];
   for (const name of requestHeaders) {
     if (req.headers[name] !== undefined) headers[name] = req.headers[name];
   }
@@ -168,7 +168,7 @@ async function forward(req, res, targetPort, session) {
     response = incoming;
     if (session.closed || res.destroyed) return response.destroy();
     const forwarded = {};
-    for (const name of ['content-type', 'content-length', 'x-accel-buffering']) {
+    for (const name of ['content-type', 'content-length', 'x-accel-buffering', 'x-scranton-notes-revision']) {
       if (response.headers[name] !== undefined) forwarded[name] = response.headers[name];
     }
     if (forwarded['content-type']?.startsWith('text/event-stream')) upstream.setTimeout(0);

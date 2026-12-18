@@ -431,7 +431,7 @@ export function buildBudget(form = {}, state = {}, p = null) {
     return { body: { models: { [id]: rule } } };
   }
   // the project rule for every model: this model's override would still win, so it goes
-  return { body: state.override && id ? { budget: rule, models: { [id]: null } } : { budget: rule } };
+  return { body: state.override && id && form.removeOverride !== false ? { budget: rule, models: { [id]: null } } : { budget: rule } };
 }
 
 // Reset to default: the override of this recipient when one applies, else the project rule. -> { body }

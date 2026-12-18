@@ -78,7 +78,7 @@ for (const verdict of ['approve', 'deny', 'timeout', 'narrow']) test(`unordered 
   assert.equal((await runner.done).ok, true);
   const result = (await readAgentHistory(rt, runner.workflowId)).find(m => m.role === 'toolResult');
   assert.equal(result.isError, ['deny', 'timeout'].includes(verdict));
-  if (result.isError) assert.match(result.content, /denied by the human/i);
+  if (result.isError) assert.match(result.content, verdict === 'timeout' ? /timed out/i : /denied by the human/i);
   const decision = s.events.find(e => e.type === 'access_decision');
   assert.equal(decision.by, verdict === 'timeout' ? 'timeout' : 'human');
   if (verdict === 'narrow') {
@@ -243,7 +243,8 @@ test('order candidates do not reinterpret relative paths, URLs or Documents insi
 test('registry settings and default app data are protected even in single-hive child runs', t => {
   const s = fixture(t, 'bypass'), settings = path.join(s.home, 'settings'), appdata = path.join(s.home, 'roaming');
   const access = createAccess({ home: s.home, hiveDir: s.hiveDir, permissions: 'bypass', env: { SCRANTON_CREDENTIALS_DIR: path.join(s.home, 'store'), SCRANTON_SETTINGS_DIR: settings, APPDATA: appdata, XDG_DATA_HOME: appdata } });
-  for (const file of [path.join(settings, 'agents.json'), path.join(appdata, 'dev.scranton.desktop', 'projects.json')]) {
+  const data = process.platform === 'darwin' ? path.join(s.home, 'Library', 'Application Support') : appdata;
+  for (const file of [path.join(settings, 'agents.json'), path.join(data, 'dev.scranton.desktop', 'projects.json')]) {
     const request = access.prepare({ path: file, mode: 'write', reason: 'write' }, { root: s.root, writable: true, instanceId: 'dwight', agent: 'dwight' });
     assert.equal(request.protected, 'scranton-state'); assert.equal(request.refused, true);
   }

@@ -79,12 +79,14 @@ export function createLanes() {
     const simulated = runMode === 'demo' || Boolean(s?.execution?.simulated);
     const hidden = !rows.length && !s?.execution;
     const busy = rows.filter((i) => i.status === 'working' || i.status === 'thinking').length;
+    const problems = rows.filter(i => ['blocked', 'error', 'failed'].includes(i.status)).length;
+    const gist = [serial ? plural(rows.length, 'role') : plural(lanes.length, 'instance'), busy + ' busy', problems && problems + ' need attention'].filter(Boolean).join(' · ');
     const slots = hidden ? '' : s.execution?.maxParallel ? `${s.activeMilestoneIds.length}/${s.execution.maxParallel} milestone slots` : `${s.activeMilestoneIds.length} active milestones`;
     snap = {
-      hidden, heading: serial ? 'Role activity' : 'Instance lanes', serial,
+      runId: s?.runId, hidden, heading: serial ? 'Role activity' : 'Instance lanes', serial,
       // the gist first; the slots and the badges after it are detail the folded section leaves out
       exec: hidden ? null : {
-        gist: serial ? `${plural(rows.length, 'role')} · ${busy} busy` : `${plural(lanes.length, 'instance')} · ${busy} busy`,
+        gist, problems,
         detail: serial ? '' : ` · ${slots}`, badges: executionBadges(s.execution, { simulated }),
       },
       rows: hidden ? [] : rows.map((i) => row(i, simulated, s, doing.get(i.id), serial)),

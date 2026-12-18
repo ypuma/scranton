@@ -52,7 +52,7 @@ def terminal_reply(state: PipelineState, deps: "Dependencies", outcome: str) -> 
             lines.append("Reason: " + reason)
         lines.append(f"Completed steps: {len(state.get('steps_done', []))}.")
         files = delivery.get("files", [])
-        lines.append(f"Changed files: {len(files)}" + (": " + ", ".join(f["path"] for f in files) if files else "") + ".")
+        lines.append("Partial patch unavailable." if delivery.get("unavailable") else f"Changed files: {len(files)}" + (": " + ", ".join(f["path"] for f in files) if files else "") + ".")
         checks = state.get("checks", [])
         lines.append("Checks: " + (", ".join(c["id"] + " " + c["status"] for c in checks) or "No final checks ran") + ".")
         lines.append("Review: " + review.get("verdict", "not reviewed") + (" — " + review["summary"] if review.get("summary") else "") + ".")

@@ -73,30 +73,31 @@ test('panel: Restart and update is disabled with the busy reason, in Settings an
 });
 
 test('panel: the server says when the runs are done; the shell keeps the counts of its last refusal', island, async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const stale = offer('ready', { error: 'busy', busy: { running: 2, waitingForHuman: 0 } });
   let counts = { running: 1, waitingForHuman: 0 };
   const shell = fakeShell({ update_status: stale, update_install: () => { throw offer('ready', { error: 'busy', busy: { running: 0, waitingForHuman: 1 } }); } });
-  const { u, asked, emit, wait } = await panel(shell, { server: () => counts, busyEvery: 5 });
+  const { u, asked, emit, wait, act } = await panel(shell, { server: () => counts, busyEvery: 5 });
   // leaving the ready state ends the asking, also when an assertion fails first
-  t.after(() => shell.emit(offer('installing')));
+  t.after(() => emit(offer('installing')));
   await wait(0);
   assert.equal(asked[0][0], '/api/app/busy');
   assert.deepEqual([asked[0][1].headers, asked[0][1].credentials, asked[0][1].cache], [{ 'X-Scranton-Client': '1' }, 'same-origin', 'no-store']);
   assert.equal($('prefs-update-busy').textContent, 'Restart and update waits: 1 run active', 'the server over the stale shell counts');
 
   counts = { running: 0, waitingForHuman: 0 };
-  await wait(30);
+  await act(async () => { t.mock.timers.tick(30); await tick(); });
   assert.ok(asked.length >= 2, 'asked again while the update waits');
   assert.deepEqual([$('prefs-update-install').disabled, $('prefs-update-busy').hidden, $('update-ready-restart').disabled], [false, true, false]);
 
   // read as the refusal lands, before the next poll of the server can answer again
-  await u.install();
+  await act(async () => u.install());
   assert.deepEqual(u.snapshot().action, { text: 'Not now: a run waits for your answer. Restart and update when the runs are done.', tone: 'error' }, 'a refused install is the newest word');
   assert.equal(u.snapshot().ready.disabled, true);
 
   await emit(offer('installing'));
   const after = asked.length;
-  await wait(30);
+  await act(async () => { t.mock.timers.tick(30); await tick(); });
   assert.equal(asked.length, after, 'nothing is asked once the update is no longer waiting');
 });
 

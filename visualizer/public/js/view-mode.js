@@ -1,7 +1,7 @@
 // The Chat | Dashboard switch of a chat (.enma/chat-view-contract.md section 7): two views of the same run, the
 // conversation or the monitor. A pipeline chat calls its monitor Details (the pipeline view). The choice lasts
 // across chats and reloads.
-import { store } from './control-panel.js';
+import { layoutStore as store } from './layout-store.js';
 import { createChatHeadStore } from './chat-head-store.js';
 
 export const VIEW_KEY = 'scranton.view_mode';

@@ -50,13 +50,15 @@ function mergeOptions(saved, overrides) {
 const roleName = agent => Object.hasOwn(ROLE_NAMES, agent) ? ROLE_NAMES[agent] : agent;
 const checkLine = check => `[${check.status}] ${check.id} - ${oneLine(check.evidence)}`;
 
-function shellLine(label, { seq, status, exitCode, tests, truncated }) {
+function shellLine(label, { seq, status, exitCode, tests, truncated, testReport }) {
   const outcome = exitCode == null ? status : `${status === 'error' ? 'error, ' : ''}exit ${exitCode}`;
   const counts = !tests ? 'test count unknown' : !tests.total ? 'no tests discovered' : [
     `${tests.passed}/${tests.total} ${tests.total === 1 ? 'test' : 'tests'} passed`,
     ...['failed', 'cancelled', 'skipped', 'todo'].filter(key => tests[key]).map(key => `${tests[key]} ${key}`)
   ].join(', ');
-  return [label, seq != null && `event ${seq}`, outcome, counts, truncated && 'output truncated'].filter(Boolean).join(' | ');
+  const report = { untyped: 'ambiguous titles, use --test-reporter=tap', multiple: 'multiple test reports',
+    failed: 'test failures observed', empty: 'no passing tests observed' }[testReport];
+  return [label, seq != null && `event ${seq}`, outcome, counts, report, truncated && 'output truncated'].filter(Boolean).join(' | ');
 }
 
 function finalReport(report) {

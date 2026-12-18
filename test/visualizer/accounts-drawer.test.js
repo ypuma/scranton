@@ -39,7 +39,19 @@ async function drawer(t) {
   // polling is the store's own timer; the test asks again by hand
   const timers = { setTimeout: () => 0, clearTimeout() {} };
   const store = createAccountsStore({ getControl: () => ({ gates: { on: true, alive: false } }), confirm: (c) => confirms.push(c), timers });
-  await act(async () => { mountAccounts(host('accounts'), { store }); });
+  const launcher = document.createElement('button');
+  launcher.textContent = 'Accounts';
+  document.body.append(launcher);
+  launcher.focus();
+  let mounted;
+  await act(async () => { mounted = mountAccounts(host('accounts'), { store }); });
+  const unmount = async () => {
+    if (!mounted) return;
+    await act(async () => mounted.unmount());
+    mounted = null;
+    launcher.remove();
+  };
+  t.after(unmount);
   const settle = () => act(async () => { await sleep(0); await store.refresh(); await sleep(20); });
   const press = (el) => act(async () => { el.click(); await sleep(20); });
   const row = (id) => {
@@ -56,14 +68,14 @@ async function drawer(t) {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, text);
     input.dispatchEvent(new window.Event('input', { bubbles: true }));
   });
-  return { store, server, posts, confirms, settle, press, row, type, act };
+  return { store, server, posts, confirms, settle, press, row, type, act, unmount };
 }
 
 test('drawer: the Antigravity row signs in through the browser flow, never asks for a key, and Gemini keeps its key button', { skip: islandsSkip }, async (t) => {
   const d = await drawer(t);
-  d.store.render();
+  await d.act(async () => d.store.render());
   await d.settle();
-  assert.equal(d.store.open(), true);
+  await d.act(async () => { assert.equal(d.store.open(), true); });
   await d.settle();
   assert.equal(document.querySelector('#accounts dialog').open, true);
 
@@ -162,9 +174,9 @@ test('drawer: the Antigravity row signs in through the browser flow, never asks 
 test('the copy fallback selects the address and names the key of this platform', { skip: islandsSkip }, async (t) => {
   for (const [platform, mod] of [['MacIntel', 'Cmd'], ['Win32', 'Ctrl'], ['Linux x86_64', 'Ctrl']]) {
     const d = await drawer(t);
-    d.store.render();
+    await d.act(async () => d.store.render());
     await d.settle();
-    d.store.open();
+    await d.act(async () => { d.store.open(); });
     d.server.login = { id: 'C1', provider: 'openai', state: 'waiting_browser', authUrl: 'https://accounts.example/auth' };
     await d.settle();
     Object.defineProperty(navigator, 'platform', { value: platform, configurable: true });
@@ -173,6 +185,7 @@ test('the copy fallback selects the address and names the key of this platform',
     await d.press($('login-copy').el);
     assert.equal($('login-copy-status').textContent, `Selected - press ${mod}+C to copy`, platform);
     assert.equal(getSelection().toString(), 'https://accounts.example/auth', 'the address is selected for the shortcut');
-    d.store.close();
+    await d.act(async () => { d.store.close(); });
+    await d.unmount();
   }
 });

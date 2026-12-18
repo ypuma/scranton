@@ -4,7 +4,11 @@ import path from 'node:path';
 /** Kill a child and everything it started (taskkill /T on Windows, the process group elsewhere). */
 export function killTree(child) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode != null || child.signalCode != null) return resolve();
+    if (!child || child.exitCode != null || child.signalCode != null) {
+      // Only a live lease can stop a group after its numeric leader has exited.
+      try { child?.stopGroup?.(); } catch {}
+      return resolve();
+    }
     let killer;
     const direct = () => { try { return child.kill?.('SIGKILL'); } catch {} };
     const timer = setTimeout(() => {

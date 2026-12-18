@@ -2,11 +2,11 @@
 // (task, demo, setup and checks with detection, the sandbox and its image build, models, execution and approval).
 // The run drawer island renders the snapshot; the team fields are hidden while the engine is Pipeline.
 import { engineHint, routePrompt, selectEngine } from './engine-selection.js';
-import { CLIENT_HEADERS } from './control.js';
+import { request } from './request.js';
 import { postJson, store } from './control-panel.js';
 import {
   parseEngineInfo, modelGroups, parseModelValue, hasSupportedModel, parseDetect, buildRunBody, runErrorField, detectUrl, sandboxView, demoScenario,
-  sandboxStates, sandboxBlock, strictSetupText, WINDOWS_MODE_HINT, ROLES, CHECK_KINDS, CHECKS_MAX, SETUP_MAX, TASK_MAX_BYTES, SANDBOX_POLL_MS, BUILD_URL,
+  sandboxStates, sandboxBlock, strictSetupText, networkPolicy, ROLES, CHECK_KINDS, CHECKS_MAX, SETUP_MAX, TASK_MAX_BYTES, SANDBOX_POLL_MS, BUILD_URL,
   PIPELINE_MODELS_KEY, byteLength, storedPlannerPick, sandboxPending, SANDBOX_CHECK_POLLS,
 } from './pipeline-model.js';
 
@@ -16,13 +16,11 @@ export const MODELS_NOTE = "Every model of a signed-in account or API key can be
 const QUIET = Object.freeze({ text: '', tone: '' });
 const FRESH = Object.freeze({ replans: '1', parallel: '2', grounding: 'enforce', guidance: false, approval: 'always', delivery: 'apply', scenario: 'basic' });
 
-async function getDoc(url) {
-  try {
-    const r = await fetch(url, { cache: 'no-store', headers: CLIENT_HEADERS });
-    return { status: r.status, doc: r.ok ? await r.json().catch(() => null) : null };
-  } catch {
-    return { status: 0, doc: null };
-  }
+async function engineInfo(signal) {
+  const { status, ok, data } = await request('/api/pipeline', { signal });
+  if (status === 404 || (ok && typeof data?.available === 'boolean')) return { info: parseEngineInfo(data, status) };
+  return { error: status === 0 ? 'The server did not answer. Check the connection and retry.'
+    : 'Could not check Pipeline availability. Retry or select Team.' };
 }
 
 function storedModels() {
@@ -40,7 +38,9 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
   const listeners = new Set();
   let isOpen = false;
   let info = null;
-  let infoGen = 0;
+  let probing = false, probeError = '', probe = null;
+  let scan = null;
+  let version = 0;
   let project = null;
   let choice = false;
   let fixed = false;
@@ -54,6 +54,8 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
   let rowsTouched = false;
   let detectedFor = null;
   let detectGen = 0;
+  let detecting = null;
+  let rowVersion = 0;
   let modelsKey = '';
   // 'scranton' | 'docker' | 'host' as the human last picked it, and Block network (strict); kept across drawer
   // sessions, unlike the acknowledgement. Nothing else ever moves them.
@@ -99,28 +101,33 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
 
   function compute() {
     const ok = Boolean(info?.available);
+    const needsProbe = fixed || (choice && (enginePick === 'pipeline' || (enginePick === 'auto' && selectEngine(f.task, true) === 'pipeline')));
     const demo = f.demo;
     const docker = f.sandbox === 'docker';
     const v = sandboxView(info?.sandbox ?? null, { buildError });
+    const policy = networkPolicy(f.sandbox, windowsMode(), info?.native);
     const states = sandboxStates(info, { windowsMode: windowsMode() });
     const enforced = demo && demoScenario(f.scenario).enforce === true;
     const providers = info?.providers ?? [];
     const label = (list, word) => list.map((r, i) => ({ ...r, word, n: i + 1, what: r.id.trim() || `${i + 1}`, invalid: [...invalid].filter((k) => k.startsWith(`${r.key}.`)).map((k) => k.slice(r.key.length + 1)) }));
     return {
       open: isOpen,
+      project,
       engine,
-      choice: choice ? { preference: enginePick, pending: !info, pipelineDisabled: !ok,
+      checking: needsProbe && probing,
+      probeError: needsProbe ? probeError : '',
+      choice: choice ? { preference: enginePick, pending: probing, pipelineDisabled: !ok && enginePick !== 'pipeline',
         automatic: engineHint(f.task, info?.available),
-        hint: !info ? 'checking whether the engine is installed...' : ok ? ENGINE_HINT : `not available: ${info.reason}` } : null,
-      // a fixed pipeline chat still shows its form, with the reason a run cannot start
-      unavailable: fixed && info && !ok ? `The Pipeline engine is not available: ${info.reason}` : '',
+        hint: probeError || (!info ? 'Checking availability…' : ok ? ENGINE_HINT : 'Unavailable. ' + info.reason) } : null,
+      unavailable: engine === 'pipeline' && info && !ok ? `The Pipeline engine is not available: ${info.reason}` : '',
       task: f.task, taskCount: `${byteLength(f.task)} / ${TASK_MAX_BYTES} bytes`, taskOptional: demo,
       demo, scenario: f.scenario, scenarioHint: demoScenario(f.scenario).hint,
-      setup: label(setupRows, 'setup command'), setupNote: setupRows.length > 0, setupAddDisabled: demo || setupRows.length >= SETUP_MAX,
-      checks: label(rows, 'check'), checkAddDisabled: demo || rows.length >= CHECKS_MAX, detectDisabled: demo || !ok,
+      setup: label(setupRows, 'setup command'), setupNote: setupRows.length ? policy.setup : '', setupAddDisabled: demo || setupRows.length >= SETUP_MAX,
+      checks: label(rows, 'check'), checkAddDisabled: demo || rows.length >= CHECKS_MAX, detectDisabled: demo || !ok || Boolean(detecting),
+      detecting: Boolean(detecting) && !demo,
       checksStatus,
       sandbox: f.sandbox, strict: f.strict, native: f.sandbox === 'scranton',
-      strictHint: WINDOWS_MODE_HINT[windowsMode()],
+      strictHint: policy.strictHint, checksOffline: policy.checksOffline,
       strictSetup: !demo && f.sandbox === 'scranton' && f.strict ? strictSetupText(setupRows.map(rowValue)) : '',
       states: { scranton: states.scranton, strict: states.strict, docker: states.docker },
       sandboxStatus: { text: refused || (docker ? v.line : ''), tone: refused ? 'error' : docker ? v.tone : '' },
@@ -132,6 +139,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       replans: f.replans, parallel: f.parallel, execDisabled: demo,
       grounding: f.grounding, groundingHeld: enforced, guidance: f.guidance,
       models: Object.fromEntries(ROLES.map((r) => [r, f.models[r]])), modelOptions: modelOptions(),
+      needsAccount: Boolean(info && !hasSupportedModel(providers)),
       modelsNote: info && !hasSupportedModel(providers) ? 'No model is available yet. Sign in or add a provider under Accounts. The demo needs none.' : MODELS_NOTE,
       approval: f.approval, delivery: f.delivery,
       invalid: [...invalid].filter((k) => !k.startsWith('pf-')),
@@ -146,6 +154,13 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
 
   // ------------------------------------------------------------ engine
   function setEngine(next) {
+    if (next !== engine) {
+      want(null);
+      invalid.clear();
+      refused = '';
+      rows = rows.map(r => ({ ...r, error: '' }));
+      setupRows = setupRows.map(r => ({ ...r, error: '' }));
+    }
     engine = next;
     if (next === 'pipeline') {
       applyDemo();
@@ -156,8 +171,8 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
 
   function selectedEngine() {
     if (fixed) return 'pipeline';
-    if (!choice || !info?.available) return 'team';
-    return enginePick === 'auto' ? selectEngine(f.task, true) : enginePick;
+    if (!choice) return 'team';
+    return enginePick === 'auto' ? selectEngine(f.task, info?.available ?? true) : enginePick;
   }
 
   function renderAvailability() {
@@ -165,11 +180,21 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     if (next !== engine) setEngine(next);
   }
 
-  async function loadInfo() {
-    const mine = ++infoGen;
-    const { status, doc } = await getDoc('/api/pipeline');
-    if (mine !== infoGen) return;
-    info = parseEngineInfo(doc, status);
+  async function loadInfo({ background = false } = {}) {
+    probe?.abort();
+    const mine = probe = new AbortController();
+    if (!background) {
+      probing = true;
+      probeError = '';
+      changed();
+    }
+    const result = await engineInfo(mine.signal);
+    if (mine !== probe) return;
+    probe = null;
+    probing = false;
+    probeError = result.error ?? '';
+    if (!result.info) { changed(); return; }
+    info = result.info;
     renderAvailability();
     fillModels();
     let found = null;
@@ -193,7 +218,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     }
     pollTimer = timers.setTimeout(() => {
       pollTimer = 0;
-      if (isOpen) loadInfo();
+      if (isOpen) loadInfo({ background: true });
     }, SANDBOX_POLL_MS);
   }
 
@@ -265,33 +290,46 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     checksStatus = { text, tone };
   }
 
-  async function detect({ force = false } = {}) {
+  function detect({ force = false } = {}) {
     if (!project || !info?.available || f.demo) return;
+    if (detecting) return detecting;
     if (!force && (detectedFor === project || rowsTouched)) return;
     const mine = ++detectGen;
-    const at = project;
+    const before = rowVersion;
     status('Looking for checks in the project...', 'busy');
+    // A route change and the availability response can both request this
+    // scan. Only the current project and an unchanged draft may adopt it.
+    scan = new AbortController();
+    detecting = request(detectUrl(project), { body: {}, signal: scan.signal }).then(r => {
+      if (mine !== detectGen) return;
+      detecting = scan = null;
+      if (before !== rowVersion) {
+        status('Kept your edits. Detect again to replace them with project suggestions.');
+      } else {
+        detectedFor = r.ok && parseDetect(r.data) ? project : null;
+        applySuggestions({ ...r, error: r.status === 0 ? 'the server did not answer' : r.data?.error });
+      }
+      changed();
+    });
     changed();
-    const r = await postJson(detectUrl(at), {});
-    if (mine !== detectGen || at !== project) return;
-    detectedFor = at;
+    return detecting;
+  }
+
+  function applySuggestions(r) {
     const found = r.ok ? parseDetect(r.data) : null;
     if (!found) {
       status(r.status === 404 ? 'This server cannot detect checks yet. Add them by hand.' : `Checks could not be detected: ${r.error ?? 'unexpected answer'}`, 'error');
       if (!rows.length) setRows([{}], setupRows.map(rowValue));
-      return changed();
+      return;
     }
-    if (!rowsTouched || force) {
-      rowsTouched = false;
-      setRows(found.checks.length ? found.checks : [{}], found.setup);
-    }
+    rowsTouched = false;
+    setRows(found.checks.length ? found.checks : [{}], found.setup);
     const n = found.checks.length;
     const s = found.setup.length;
     const setupText = `${s} setup command${s === 1 ? '' : 's'}`;
     status(n
       ? `${s ? `${setupText} and ` : ''}${n} check${n === 1 ? '' : 's'} suggested from the project files. Edit or remove what does not fit.`
       : `${s ? `${setupText} suggested, but no checks` : 'No checks'} were detected. Add the commands that prove the change works; without checks nothing is verified automatically.`);
-    changed();
   }
 
   // ------------------------------------------------------------ demo
@@ -330,6 +368,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     const update = (list) => list.map((r) => (r.key === key ? { ...r, [name]: value, error: '' } : r));
     if (type === 'setup') setupRows = update(setupRows);
     else rows = update(rows);
+    rowVersion++;
     rowsTouched = true;
     for (const k of [...invalid]) if (k.startsWith(`${key}.`)) invalid.delete(k);
     changed();
@@ -348,10 +387,20 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     //    run with the form's choices without showing the drawer, and waits for it)
     // trusted: this chat already ran on the trusted host, so its acknowledgement is given (asked once per chat)
     open({ choice: canChoose = false, fixed: isFixed = false, project: p = null, task = '', trusted = false, shown = true } = {}) {
+      want(null);
       choice = canChoose && !isFixed;
       fixed = isFixed;
-      if (shown) isOpen = true;
+      version++;
+      probe?.abort();
+      probe = null;
+      probing = false;
+      probeError = '';
+      isOpen = shown;
       if (p !== project) {
+        scan?.abort();
+        detectGen++;
+        detecting = null;
+        checksStatus = QUIET;
         rowsTouched = false;
         detectedFor = null;
         rows = [];
@@ -361,7 +410,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       // the Scranton sandbox unless the human picked another one; a chat asks for the host acknowledgement once (trust.js)
       kept = trusted === true;
       const pick = sandboxPick ?? 'scranton';
-      f = { ...f, sandbox: pick, strict: strictPick, trust: kept && pick === 'host', grounding: 'enforce', guidance: false };
+      f = { ...f, demo: shown && f.demo, sandbox: pick, strict: strictPick, trust: kept && pick === 'host', grounding: 'enforce', guidance: false };
       enginePick = 'auto';
       if (choice || (fixed && task.trim())) f = { ...f, task };
       invalid = new Set();
@@ -377,17 +426,33 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       return loadInfo();
     },
     close() {
+      version++;
       isOpen = false;
+      probe?.abort();
+      probe = null;
+      probing = false;
+      if (detecting) {
+        scan?.abort();
+        detectGen++;
+        detecting = scan = null;
+        checksStatus = QUIET;
+      }
       timers.clearTimeout(pollTimer);
       pollTimer = 0;
       changed();
     },
     routeHint: task => engineHint(task, info?.available),
-    route(task) {
-      return routePrompt(task, async () => {
-        const { status, doc } = await getDoc('/api/pipeline');
-        return parseEngineInfo(doc, status).available;
+    retryInfo: () => loadInfo(),
+    async route(task) {
+      const current = version;
+      let error;
+      const selected = await routePrompt(task, async () => {
+        const result = await engineInfo();
+        error = result.error;
+        return result.info?.available;
       });
+      if (current !== version) return { error: 'Run options changed. Review them before sending again.' };
+      return error ? { error } : selected;
     },
     active: () => engine === 'pipeline',
     plannerPick,
@@ -397,9 +462,11 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
     },
     // over: { task, demo } from the Chat composer, which has its own task field and never starts a demo
     build(over = {}) {
+      if (detecting && !(over.demo ?? f.demo)) return { error: 'Still looking for project checks. Wait for detection to finish.' };
       rows = rows.map((r) => ({ ...r, error: '' }));
       setupRows = setupRows.map((r) => ({ ...r, error: '' }));
-      if (fixed && info && !info.available) return { error: `The Pipeline engine is not available: ${info.reason}` };
+      if (snap.checking || snap.probeError) return { error: snap.probeError || 'Checking Pipeline availability…' };
+      if (engine === 'pipeline' && info && !info.available) return { error: `The Pipeline engine is not available: ${info.reason}` };
       sent = { checks: rows.filter(filled), setup: setupRows.filter(filled) };
       clearRefused();
       const sandbox = f.sandbox;
@@ -525,6 +592,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       const r = row(type);
       if (setup) setupRows = [...setupRows, r];
       else rows = [...rows, r];
+      rowVersion++;
       rowsTouched = true;
       want(`${r.key}-id`);
       changed();
@@ -536,6 +604,7 @@ export function createPipelineFormStore({ timers = globalThis, onPlanner = null 
       const rest = list.filter((r) => r.key !== key);
       if (setup) setupRows = rest;
       else rows = rest;
+      rowVersion++;
       rowsTouched = true;
       want(rest[Math.min(i, rest.length - 1)] ? `${rest[Math.min(i, rest.length - 1)].key}-id` : setup ? 'pf-setup-add' : 'pf-check-add');
       changed();

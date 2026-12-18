@@ -123,3 +123,19 @@ process.stdout.write(out);
   } finally { await fs.rm(fixtures, { recursive: true, force: true }); }
 });
 
+for (const chunkSize of [8192, 4, 1]) test('reflection accepts the same bounded answer in chunks of ' + chunkSize, async () => {
+  const text = 'x'.repeat(REFLECTION_SIZE.outputChars);
+  const llm = createScriptedProvider([{ text, chunkSize, usage: { input: 42, output: 2000 } }]);
+  const result = await runDreamingCompletion(request, { clientFactory: async () => ({ model: {}, llm, close() {} }) });
+  assert.ok(result.text === text);
+  assert.deepEqual(result.usage, { inputTokens: 42, outputTokens: 2000 });
+});
+
+for (const [label, turn] of [
+  ['event', { thinking: 'x'.repeat(33000), chunkSize: 33000 }],
+  ['total bytes', { thinking: 'x'.repeat(8 * 1024 * 1024), chunkSize: 32000 }],
+  ['event count', { thinking: 'x'.repeat(16384), chunkSize: 1 }],
+]) test('reflection still bounds ' + label + ' separately from final answer size', async () => {
+  const llm = createScriptedProvider([{ ...turn, text: 'ok' }]);
+  await assert.rejects(runDreamingCompletion(request, { clientFactory: async () => ({ model: {}, llm, close() {} }) }));
+});

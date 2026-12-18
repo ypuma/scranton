@@ -25,11 +25,20 @@ export function logRow(entry, s) {
   // the column says who in the short form ("Security · m1"); the opened row says it in full, with the id
   const run = entry.source === 'orchestrator';
   const full = run ? 'run' : instanceLabel(entry.source, s);
+  const type = typeLabel(entry.type);
+  const when = formatWhen(entry.ts);
+  const search = [entry.seq, when, full, entry.source, entry.type, type, entry.text, entry.result?.outcome].join(' ').toLowerCase();
   return {
-    entry, seq: entry.seq, cat: rowCategory(entry), tone: entry.tone, when: formatWhen(entry.ts),
+    search, entry, seq: entry.seq, cat: rowCategory(entry), tone: entry.tone, when,
     source: run ? 'run' : instanceLabel(entry.source, s, { short: true }),
-    sourceFull: run || full === entry.source ? full : `${full} (${entry.source})`, type: typeLabel(entry.type),
+    sourceFull: run || full === entry.source ? full : `${full} (${entry.source})`, type,
   };
+}
+
+export function matchingRows(rows, source, query) {
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (!source && !terms.length) return rows;
+  return rows.filter(r => (!source || r.entry.source === source) && terms.every(t => r.search.includes(t)));
 }
 
 export function logCounts(s) {
@@ -43,7 +52,8 @@ export function logCounts(s) {
 
 export function createLog() {
   const listeners = new Set();
-  let snap = { s: null, counts: logCounts(null), reveal: 0 };
+  let snap = { s: null, counts: logCounts(null), reveal: 0, inspection: null };
+  let tail;
   const notify = () => { for (const fn of listeners) fn(); };
   return {
     snapshot: () => snap,
@@ -52,7 +62,14 @@ export function createLog() {
       return () => listeners.delete(fn);
     },
     render(s) {
-      snap = { ...snap, s, counts: logCounts(s) };
+      if (s && s === snap.s && tail === s.log?.at(-1) && s.log?.length === snap.counts.all) return;
+      tail = s?.log?.at(-1);
+      const inspection = s?.runId === snap.s?.runId ? snap.inspection : null;
+      snap = { ...snap, s, counts: logCounts(s), inspection };
+      notify();
+    },
+    inspect(source) {
+      snap = { ...snap, inspection: source ? { source } : null };
       notify();
     },
     // back on screen (its tab, or the dashboard): the follower goes to the newest row, a reader to their place

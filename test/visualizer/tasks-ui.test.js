@@ -424,7 +424,7 @@ test('an access request from the Assistant is listed under its name and answered
   assert.deepEqual([card.who, card.args, card.access.protected, card.access.reason], ['Assistant', '/home/me/.config/pipewire', 'credentials', 'The drop-in goes there']);
   assert.match(announced[0], /^Approval needed: the Assistant wants to/);
   await approvals.decide(card.key, 'read');
-  assert.deepEqual(posts, [{ url: '/api/projects/tasks/chats/t1/approvals', body: { workflowId: pending.workflowId, callId: 'call_1', approved: true, grant: 'read' } }]);
+  assert.deepEqual(posts, [{ url: '/api/projects/tasks/chats/t1/approvals', body: { workflowId: pending.workflowId, step: pending.step, callId: 'call_1', approved: true, grant: 'read' } }]);
 });
 
 // ------------------------------------------------------------ the Assistant among the roles
@@ -467,4 +467,18 @@ test('the Agents drawer lists the Assistant once, as "Assistant (task chats)", b
   assert.equal(rows.length, 1);
   assert.deepEqual([rows[0].name, rows[0].inText, rows[0].builtin, rows[0].gate], ['Assistant (task chats)', 'the Assistant', true, false]);
   assert.equal(roleView(rows[0]).kind, '', 'no Team kind beside it');
+});
+
+test('a cleanup warning survives the next project poll after removal', async () => {
+  const cleanupWarning = 'Removed from the list. Some private files may remain.';
+  const { nav } = navHarness(DOC, { routes: {
+    '/api/projects/tasks/chats/remove': () => json(200, { ok: true, cleanupWarning }),
+  } });
+  await nav.refresh();
+  nav.view.act.row('remove', 'chat', { project: TASKS_ID, chat: 't1' });
+  await nav.dialog.submit();
+  assert.equal(nav.dialog.snapshot().open, false);
+  assert.equal(nav.view.snapshot().status.text, cleanupWarning);
+  await nav.refresh();
+  assert.equal(nav.view.snapshot().status.text, cleanupWarning);
 });

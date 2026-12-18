@@ -147,7 +147,8 @@ test('C1.9 shared helpers preserve both historical masking dialects and relative
   const prior = (value, pipeline) => value.replace(pipeline ? /\b[A-Za-z]:[\\/][^\s"<>]+|\\\\[^\s"<>]+|\/(?:Users|home|tmp|private|var|mnt)\/[^\s"<>]+/g : /\b[A-Za-z]:[\\/][^\s"<>]+|\\\\[^\s"<>]+/g, '[private path]').replace(/(^|[\s"'(=])\/[^\s"<>]+/g, '$1[private path]').replace(/\b[a-f0-9]{64}\b|\b[EKH]-[a-f0-9]{10}\b/gi, '[historical reference]');
   const samples = ['C:\\secret\\file', '\\\\host\\file', '/home/me/file', 'prefix/tmp/hidden', '/other/root', 'src/file.js', 'E-0123456789', 'A'.repeat(64), '< /not/a/tag >', '\ud83d'];
   for (const value of samples) for (const prefix of ['', 'prefix', ' ', '(=', '"']) for (const pipeline of [true, false]) assert.equal(maskHistoricalText(prefix + value, pipeline), prior(prefix + value, pipeline));
-  for (const value of [...samples, '', null, 'a..b', '..\\escape', '\\root', 'src\\file.js', 'ok\u0001bad']) assert.equal(isRelativeFile(value), Boolean(typeof value === 'string' && value && !/^(?:[A-Za-z]:|\/|\\)|\.\.|[\x00-\x1f\x7f]/.test(value)));
+  for (const value of [...samples, '', null, '..', '..\\escape', '\\root', 'src\\file.js', 'ok\u0001bad']) assert.equal(isRelativeFile(value), Boolean(typeof value === 'string' && value && !/^(?:[A-Za-z]:|\/|\\)|\.\.|[\x00-\x1f\x7f]/.test(value)));
+  for (const value of ['a..b', 'app/[...slug]/page.tsx']) assert.equal(isRelativeFile(value), true);
   assert.deepEqual(PIPELINE_TERMINAL, ['succeeded', 'failed', 'rejected', 'cancelled']); assert.ok(Object.isFrozen(PIPELINE_TERMINAL));
 });
 

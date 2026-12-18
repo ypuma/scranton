@@ -320,3 +320,25 @@ def test_lane_check_feedback_reaches_skill_experience(case):
     assert details[0]["detail"] == feedback[0]["data"]["summary"][:300] and "syntax:" in feedback[0]["data"]["summary"]
     lane_calls = [(c["lane"], c["situation"], c["signals"]) for c in record["calls"] if c["lane"] == "other"]
     assert lane_calls == [("other", "implement.start", ["next:implement.checks_failed"]), ("other", "implement.checks_failed", [])]
+
+
+@pytest.mark.parametrize("occupied", [1, 2])
+def test_unowned_lane_names_use_serial_execution_without_costing_attempts(case, occupied):
+    setup(case)
+    _, status = begin(case)
+    sentinels = []
+    for slot in range(occupied):
+        path = case["root"] / "test0001" / f"workspace-l1-{slot}"
+        path.mkdir()
+        (path / "private.txt").write_text("unchanged")
+        sentinels.append(path)
+    code, status = decision(case, status)
+    for path in sentinels:
+        assert (path / "private.txt").read_text() == "unchanged"
+        assert [f.name for f in path.iterdir()] == ["private.txt"]
+    assert code == 0, status
+    assert status["progress"]["steps_done"] == 2
+    assert [s["attempts"] for s in report(status)["steps"]] == [1, 1]
+    rows = events(case)
+    assert not any(e["type"] == "wave_started" for e in rows)
+    assert any(e["type"] == "warning" and e["data"].get("code") == "parallel_unavailable" for e in rows)

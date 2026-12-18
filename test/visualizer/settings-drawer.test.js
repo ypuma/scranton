@@ -62,6 +62,10 @@ test('appearance: density, animations and status colors are saved and set on the
   assert.equal(s.segment('Density', 'Airy').getAttribute('aria-checked'), 'true');
   await s.run(() => s.segment('Density', 'Compact').click());
   await s.run(() => s.segment('Animations', 'Off').click());
+  assert.equal(s.root.dataset.color, 'off', 'status colour is opt-in');
+  await s.run(() => $('prefs-color').input.click());
+  assert.equal(s.root.dataset.color, undefined);
+  assert.equal(JSON.parse(localStorage.getItem(PREFS_KEY)).color, true);
   await s.run(() => $('prefs-color').input.click());
   assert.deepEqual({ ...s.root.dataset }, { density: 'compact', motion: 'off', color: 'off' });
   assert.deepEqual(JSON.parse(localStorage.getItem(PREFS_KEY)), { density: 'compact', motion: 'off', color: false });
@@ -84,7 +88,7 @@ test('run defaults: a whole number from 1 to 32 or nothing is saved; anything el
   assert.match(document.getElementById('settings').textContent, new RegExp(PARALLEL_HINT.replace(/[.()]/g, '\\$&')));
   await s.type('prefs-parallel', '');
   assert.deepEqual(JSON.parse(localStorage.getItem(RUN_DEFAULTS_KEY)), { sandbox: 'docker' }, 'empty: the project decides');
-  s.settings.setSandbox('');
+  await s.run(() => s.settings.setSandbox(''));
   assert.deepEqual(JSON.parse(localStorage.getItem(RUN_DEFAULTS_KEY)), {}, "the project's configuration is no stored choice");
 });
 

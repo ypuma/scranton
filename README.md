@@ -179,7 +179,7 @@ For an [interactive session](docs/guide/cli-reference.md#interactive-session), r
 ## Status and limits
 
 - **Desktop verification.** The Linux x64 AppImage passed a project run, automatic update from 0.9.0 to 0.10.0 and removal on Arch Linux. APT installed, upgraded and removed the DEB in isolated Ubuntu environments on x64 and emulated arm64. Full lifecycle checks on native macOS and Linux arm64 remain open. See [results by package](docs/DESKTOP-VERIFICATION.md).
-- **Dictation** is Windows-only. **Pipeline's Scranton sandbox** runs on Windows and Linux (bubblewrap); on macOS, Pipeline needs Docker or explicit trusted host execution. Team uses Seatbelt on macOS and needs `bwrap` on Linux. See the [isolation limits](docs/ISOLATION.md); Windows Low mode does not block network access.
+- **Dictation** is Windows-only. Both engines support native isolation on Windows, macOS (Seatbelt) and Linux (bubblewrap). Pipeline checks run offline on macOS and Linux. Windows Low mode leaves network access open. See the [isolation limits](docs/ISOLATION.md).
 
 ## Development
 
@@ -192,6 +192,8 @@ npm.cmd run test:packaging
 ```
 
 The packaging check requires freshly staged resources. It does not replace an installer lifecycle test, native sandbox verification, or a real-provider smoke test. See the [development guide](docs/guide/development.md) for the test layout and the [Desktop reference](docs/DESKTOP.md) for build requirements.
+
+For the engine design, its boundaries and the measurements behind it, see [Engine verification](docs/ENGINE-VERIFICATION.md). The [offline checks](evidence/README.md) exercise recovery, tool dispatch, admission, source delivery and the installed macOS runtime on disposable projects.
 
 ## License
 

@@ -352,14 +352,13 @@ test('shared artifact hashing is memoized per operation only and refreshed at pr
   const f = fixture(t);
   f.episodes.forEach((e, i) => { failedAttempts(e); e.sources = structuredClone(f.episodes[0].sources); e.attempts.forEach((a) => { a.scope = `step:${i}`; }); });
   f.api.sweep(); f.api.configure({ applyPolicy: true });
-  const original = fs.readFileSync;
+  const original = fs.readSync;
   let reads = 0;
-  fs.readFileSync = function (...args) {
-    const result = original.apply(this, args);
-    if (Buffer.isBuffer(result) && result.toString() === '{"run":0}') reads++;
-    return result;
-  };
-  t.after(() => { fs.readFileSync = original; });
+  t.mock.method(fs, 'readSync', function (fd, bytes, ...args) {
+    const n = original.call(this, fd, bytes, ...args);
+    if (n > 0 && bytes.toString() === '{"run":0}') reads++;
+    return n;
+  });
   for (const operation of [() => f.api.status(), () => f.api.context(), () => f.api.structuredContext(), () => f.api.policy('team', 3, COHORT)]) {
     reads = 0; operation(); assert.equal(reads, 1);
   }
@@ -473,4 +472,68 @@ test('legacy large current snapshot can disable with exact full preimage and rol
   assert.ok(fs.statSync(path.join(f.dir, 'state.json')).size <= 524288);
   f.api.rollback();
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.dir, 'state.json'))).current, current);
+});
+
+test('a changing artifact cannot grow the read or be admitted under a different digest', async (t) => {
+  const { createStorage, digest } = await import('../../../src/core/dreaming/storage.js');
+  const f = fixture(t), source = f.episodes[0].sources[0];
+  const target = path.join(f.dataDir, source.path);
+  const bytes = fs.readFileSync(target), extra = 'x'.repeat(1024 * 1024);
+  const storage = createStorage(f.dataDir, source.path.split('/')[1]);
+  const open = fs.openSync, stat = fs.fstatSync, read = fs.readSync;
+  let fd, grown = false, consumed = 0;
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    const current = open.call(this, file, ...args);
+    if (file === target && !grown) fd = current;
+    return current;
+  });
+  t.mock.method(fs, 'fstatSync', function (file, ...args) {
+    const result = stat.call(this, file, ...args);
+    if (file === fd && !grown) { grown = true; fs.appendFileSync(target, extra); }
+    return result;
+  });
+  t.mock.method(fs, 'readSync', function (file, ...args) {
+    const length = read.call(this, file, ...args);
+    if (file === fd) consumed += length;
+    return length;
+  });
+  assert.equal(storage.verify({ ...source, sha256: digest(Buffer.concat([bytes, Buffer.from(extra)])) }), false);
+  assert.ok(grown);
+  assert.ok(consumed <= bytes.length);
+});
+
+test('near-full state can save reviewable Pipeline notes and preserve the exact previous snapshot', async (t) => {
+  const f = realisticHistory(t);
+  f.api.sweep();
+  f.api.configure({ enabled: true });
+  const file = path.join(f.dir, 'state.json'), record = JSON.parse(fs.readFileSync(file));
+  const sources = f.episodes[0].sources.slice(0, 3), at = new Date(TIME).toISOString();
+  const old = { signalId: 'old', quote: 'q'.repeat(165), role: 'user', at, ...sources[0] };
+  record.previous.reflectionMemory = Array.from({ length: 16 }, (_, i) => ({
+    id: 'm' + i, title: 'Legacy', text: 'a'.repeat(400), type: 'user', evidence: [old], createdAt: at
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(record.previous.reflectionMemory)) < 16384);
+  fs.writeFileSync(file, JSON.stringify(record));
+  const quote = '界'.repeat(440);
+  const operations = ['A', 'B', 'C'].map((title) => ({
+    action: 'add', type: 'feedback', targetIds: [], title, text: 'Prefer local tests.', reason: '確認'.repeat(190),
+    evidence: [{ signalId: 'new', quote }]
+  }));
+  const api = createDreaming({ ...f.options,
+    collectReflection: () => ({ signals: [{ id: 'new', at, runId: hash('run'), sources, role: 'user', text: quote }], limitations: [] }),
+    completeReflection: async () => ({ text: JSON.stringify({ summary: 'Test preferences', operations }), usage: null })
+  });
+  t.after(() => api.close());
+  const ready = await api.propose({ model: 'test/fixture' });
+  assert.equal(ready.reflection.state, 'ready', ready.reflection.error ?? '');
+  const p = ready.reflection.proposal;
+  t.diagnostic(JSON.stringify({ staged: fs.statSync(file).size, ops: p.operations.length, bytes: Buffer.byteLength(JSON.stringify(p.operations.map((o) => o.after))) }));
+  assert.ok(p.operations.length > 0 && p.operations.length < 3);
+  assert.ok(ready.reflection.limitations.some((s) => /dropped/.test(s)));
+  const after = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual(after.current, record.current);
+  assert.deepEqual(after.previous, record.previous);
+  assert.ok(fs.statSync(file).size <= 524288);
+  assert.equal(api.applyProposal(p.id).reflection.memory.length, p.operations.length);
+  assert.equal(api.rollback().reflection.memory.length, 0);
 });

@@ -1,7 +1,7 @@
 // The approval cards as their island draws them (visualizer/src/approvals/) from approval-panel.js's snapshot: a
 // card per waiting call with the inverted mark, who asks, the countdown and the arguments as text; a request_access
 // card's reason, warnings and grants; answers that reach the panel; the answered card's state; and focus moving to
-// the next card's first answer. approvals.test.js and user-orders.test.js drive the panel itself.
+// the next card. approvals.test.js and user-orders.test.js drive the panel itself.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -9,13 +9,14 @@ import { islandsSkip, loadIsland, host, view as $, assertSameNode } from './fixt
 
 function fakePanel(cards) {
   const listeners = new Set();
-  const calls = [];
+  const calls = [], dismissed = [];
   let s = { cards, focus: { to: null, seq: 0 } };
   return {
-    calls,
+    calls, dismissed,
     snapshot: () => s,
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     set(patch) { s = { ...s, ...patch }; for (const fn of listeners) fn(); },
+    dismiss: key => dismissed.push(key),
     decide: (key, verdict) => calls.push([key, verdict]),
   };
 }
@@ -57,5 +58,30 @@ test('cards: the mark, the arguments as text, answers, access grants, the answer
   assert.equal(document.querySelector('[data-approval="k1"] button[data-verdict]'), null, 'an answered call offers no second answer');
   assert.match(document.querySelector('[data-approval="k1"]').textContent, /Approved\./);
   await run(() => panel.set({ cards: [card(ACCESS)], focus: { to: 'k2', seq: 1 } }));
-  assertSameNode(document.activeElement, document.querySelector('[data-approval="k2"] [data-verdict="read"]'), 'the next card\'s first answer takes the focus');
+  assertSameNode(document.activeElement, document.querySelector('[data-approval="k2"]'), 'the next card takes focus without selecting an answer');
+
+  await run(() => panel.set({ cards: [], notices: [{ key: 'conflict', label: 'Developer · Write a file', text: 'Already denied.' }] }));
+  assert.match(document.querySelector('#approvals').textContent, /Already denied/);
+  await run(() => document.querySelector('#approvals .approval-notice button').click());
+  assert.deepEqual(panel.dismissed, ['conflict']);
+  await run(() => panel.set({ notices: [] }));
+  assert.equal($('approvals').missing, true);
+
+  const edits = [
+    { oldText: 'original', newText: '<em>replacement</em>' },
+    { oldText: 'delete', newText: '' },
+  ];
+  const change = card({ key: 'k3', label: 'File', review: { target: 'example', edits } });
+  await run(() => panel.set({ cards: [change] }));
+  const summary = document.querySelector('#approvals-list summary');
+  assert.match(summary.textContent, /2 replacements/);
+  await run(() => summary.click());
+  const content = () => [...document.querySelectorAll('.review-pair pre')].map(e => e.textContent);
+  assert.deepEqual(content(), ['original', '<em>replacement</em>']);
+  assert.ok(!document.querySelector('.review-pair pre em'));
+  await run(() => document.querySelector('[aria-label="Replacements"] button:last-child').click());
+  assert.deepEqual(content(), ['delete', 'Empty']);
+  await run(() => panel.set({ cards: [{ ...change, left: '4:58 left' }] }));
+  assert.deepEqual(content(), ['delete', 'Empty']);
+  assert.equal(panel.calls.length, 2, 'reading the change does not submit an answer');
 });

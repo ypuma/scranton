@@ -113,12 +113,17 @@ function labelOf(accounts, provider) {
 // The session the drawer shows after a poll. prev = what it showed, server = parsed login (or null).
 // A server that drops a session once it ends leaves its outcome to the account status; a result stays until
 // the human dismisses it (dismissedId). initial = the page's first answer, where an ended session is history.
-export function nextLogin({ prev = null, server = null, accounts = [], cancelledId = null, dismissedId = null, initial = false }) {
+export function nextLogin({ prev = null, server = null, accounts = [], cancelledId = null, dismissedId = null, initial = false, before = null }) {
   if (server) return (initial || server.id === dismissedId) && LOGIN_TERMINAL.has(server.state) ? null : server;
   if (!prev || prev.id === dismissedId) return null;
   if (LOGIN_TERMINAL.has(prev.state)) return prev;
   if (prev.id === cancelledId) return { ...prev, state: 'cancelled' };
-  if (accounts.find((a) => a.id === prev.provider)?.status === 'signed_in') return { ...prev, state: 'done' };
+  const account = accounts.find((a) => a.id === prev.provider);
+  if (account?.status === 'signed_in') {
+    const changed = before?.status !== 'signed_in' || before.kind !== account.kind;
+    if (account.kind === 'oauth' && changed) return { ...prev, state: 'done' };
+    return { ...prev, state: 'failed', error: 'Could not confirm a new sign-in. The previous credential is still present.' };
+  }
   return { ...prev, state: 'failed', error: prev.error ?? 'The sign-in ended without a result. Check the account status and try again.' };
 }
 
@@ -281,13 +286,13 @@ export const API_TYPES = [
   { id: 'anthropic-messages', label: 'Anthropic messages' },
 ];
 export const ABLITERATION_PRESET = Object.freeze({ label: 'abliteration.ai', id: 'abliteration', baseUrl: 'https://api.abliteration.ai/v1', api: 'openai-completions' });
-export const LABEL_MAX = 64;
+export const LABEL_MAX = 120;
 export const URL_MAX = 2048;
-export const MODELS_MAX = 100;
-const DISCOVER_MAX = 500;
+export const MODELS_MAX = 256;
+export const MODEL_ID_MAX = 256;
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-const MODEL_ID_RE = /^[\x21-\x2b\x2d-\x7e]{1,200}$/;
-const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : null);
+const MODEL_ID_RE = /^[\x21-\x2b\x2d-\x7e]{1,256}$/;
+const posInt = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
 
 export function apiLabel(api) {
   return API_TYPES.find((t) => t.id === api)?.label ?? (api || '');
@@ -393,7 +398,7 @@ export function parseDiscovered(doc) {
   for (const m of doc.models) {
     if (!m || typeof m.id !== 'string' || !MODEL_ID_RE.test(m.id) || models.some((n) => n.id === m.id)) continue;
     models.push({ id: m.id, contextWindow: posInt(m.contextWindow), maxTokens: posInt(m.maxTokens) });
-    if (models.length >= DISCOVER_MAX) break;
+    if (models.length >= MODELS_MAX) break;
   }
   return { models };
 }
@@ -403,7 +408,7 @@ export function parseDiscovered(doc) {
 export function buildProvider(f = {}, { taken = [] } = {}) {
   const label = str(f.label).trim();
   if (!label) return { error: 'Give the provider a name.', field: 'label' };
-  if (label.length > LABEL_MAX) return { error: `The name has at most ${LABEL_MAX} characters.`, field: 'label' };
+  if (label.length > LABEL_MAX) return { error: `A provider name has at most ${LABEL_MAX} characters.`, field: 'label' };
   const id = raw(f.id).trim();
   if (!PROVIDER_ID_RE.test(id)) return { error: 'The id is 2-32 characters: a lowercase letter, then lowercase letters, digits or dashes.', field: 'id' };
   if (taken.includes(id)) return { error: `The id ${id} is already used by another provider. Pick another one.`, field: 'id' };
@@ -414,7 +419,7 @@ export function buildProvider(f = {}, { taken = [] } = {}) {
   for (const mid of f.checked ?? []) if (found.has(mid) && !models.some((m) => m.id === mid)) models.push(found.get(mid));
   const manual = parseModelIds(f.manual);
   const bad = manual.find((m) => !MODEL_ID_RE.test(m));
-  if (bad !== undefined) return { error: 'A model id is 1-200 visible characters without commas or spaces.', field: 'manual' };
+  if (bad !== undefined) return { error: `A model id is 1–${MODEL_ID_MAX} visible characters without commas or spaces.`, field: 'manual' };
   for (const mid of manual) if (!models.some((m) => m.id === mid)) models.push({ id: mid });
   if (!models.length) return { error: 'Pick at least one model, or enter model ids separated by commas.', field: 'models' };
   if (models.length > MODELS_MAX) return { error: `Pick at most ${MODELS_MAX} models.`, field: 'models' };
@@ -442,7 +447,7 @@ export function parseModels(doc) {
   for (const p of doc.providers) {
     if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !ID_RE.test(p.id) || providers.some((q) => q.id === p.id)) continue;
     const models = (Array.isArray(p.models) ? p.models : [])
-      .filter((m) => m && typeof m.id === 'string' && m.id && m.id.length <= 200)
+      .filter((m) => m && typeof m.id === 'string' && m.id && m.id.length <= MODEL_ID_MAX)
       .map((m) => ({
         id: m.id,
         name: str(m.name) || stripBidi(m.id),

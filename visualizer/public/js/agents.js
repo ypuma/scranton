@@ -88,6 +88,8 @@ function parseRole(r) {
     keywords: list(r.keywords, KEYWORD_RE),
     passKeyword: KEYWORD_RE.test(raw(r.passKeyword)) ? r.passKeyword : null,
     failKeyword: KEYWORD_RE.test(raw(r.failKeyword)) ? r.failKeyword : null,
+    revision: /^[a-f0-9]{64}$/.test(raw(r.revision)) ? r.revision : null,
+    toolsPinned: r.toolsPinned === true,
     tools: list(r.tools, /^[a-z][a-z0-9_-]{0,31}$/),
     gate: gate && !assistant,
     instruction: raw(r.instruction),
@@ -285,6 +287,10 @@ export function formTools(r) {
   return TOOLS.filter((t) => r.tools.includes(t) || (t === 'bash' && r.tools.includes('powershell')));
 }
 
+export function toolsLocked(role) {
+  return role.builtin || role.toolsPinned || role.tools.some((name) => name !== 'powershell' && !TOOLS.includes(name));
+}
+
 function toolsField(v) {
   const tools = TOOLS.filter((t) => (v ?? []).includes(t));
   return tools.length ? { value: tools } : { error: 'Give the agent at least one tool.', field: 'tools' };
@@ -356,9 +362,11 @@ export function buildAgentPatch(f = {}, r, roles = [], levels = THINKING_LEVELS)
       if (pass !== r.passKeyword) body.passKeyword = pass;
       if (fail !== r.failKeyword) body.failKeyword = fail;
     }
-    const tools = toolsField(f.tools);
-    if (tools.error) return tools;
-    if (tools.value.join() !== formTools(r).join()) body.tools = tools.value;
+    if (!toolsLocked(r)) {
+      const tools = toolsField(f.tools);
+      if (tools.error) return tools;
+      if (tools.value.join() !== formTools(r).join()) body.tools = tools.value;
+    }
   }
   if (!r.model.pinned && raw(f.model) !== modelValueKey(r)) {
     const m = parseModelKey(f.model);

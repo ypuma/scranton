@@ -1,6 +1,6 @@
 import { protocolError, incompleteStream } from './errors.js';
 
-export async function* parseSSE(body, { signal, maxEventBytes = 2 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
+export async function* parseSSE(body, { signal, allowDoneAtEOF = false, maxEventBytes = 2 * 1024 * 1024, maxBytes = 32 * 1024 * 1024 } = {}) {
   if (!body) throw incompleteStream('Missing response body');
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const decode = (chunk, options) => {
@@ -45,6 +45,10 @@ export async function* parseSSE(body, { signal, maxEventBytes = 2 * 1024 * 1024,
   }
   buffer += decode();
   signal?.throwIfAborted();
+  // Some compatible servers close immediately after their redundant sentinel.
+  // This never substitutes for the finish reason checked by the adapter.
+  if (allowDoneAtEOF && !event && ((!data.length && /^data: ?\[DONE\]$/.test(buffer)) ||
+      (!buffer && data.length === 1 && data[0] === '[DONE]'))) return;
   // SSE only dispatches records terminated by an empty line; a tail is a truncated transport.
   if (buffer || data.length || event) throw incompleteStream('Truncated SSE record');
 }

@@ -108,7 +108,7 @@ async function chatHarness(t) {
     shown: () => shown,
   });
   // the stale timer of a queued message would keep the process alive
-  t.after(() => store.reset());
+  t.after(() => lib.act(() => { store.reset(); }));
   const el = host('messages-island');
   lib.act(() => { lib.mountMessages(el, { store }); });
   const scroller = el.querySelector('#chat-scroll');
@@ -147,11 +147,11 @@ async function chatHarness(t) {
   };
   // the Messages composer is an island: its ids are answered from the composer's store
   const probe = steerProbe([store.composer], (id) => document.getElementById(id));
-  return { $: probe, panel, stream, scroller, say, tab, resize };
+  return { $: probe, act: lib.act, panel, stream, scroller, say, tab, resize };
 }
 
 // Focusing the composer makes it taller, so the transcript above it shrinks by more than the follow slack.
-test('a follower of the Messages transcript stays on the newest message while typing; a reader keeps the place', { skip: islandsSkip }, { skip: islandsSkip }, async (t) => {
+test('a follower of the Messages transcript stays on the newest message while typing; a reader keeps the place', { skip: islandsSkip }, async (t) => {
   const h = await chatHarness(t);
   h.say(30);
   assert.equal(h.scroller.scrollTop, h.scroller.bottom());
@@ -199,7 +199,7 @@ test('news about a sent message that comes in on another tab is marked unseen un
   const h = await chatHarness(t);
   h.$('chat-to').value = 'dwight-m1';
   h.$('chat-text').value = 'Use todos.json';
-  await h.$('chat-form').fire('submit');
+  await h.act(async () => h.$('chat-form').fire('submit'));
   assert.match(h.$('chat-status').textContent, /^Queued for the Developer \(m1\)\./);
   assert.equal(h.$('chat-status').dataset.unseen, 'false', 'said while the tab is open');
   h.tab(false);

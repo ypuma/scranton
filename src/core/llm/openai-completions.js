@@ -1,16 +1,19 @@
+import { portableHistory, toolOutput } from './history.js';
 import { count, textContent } from './stream.js';
 import { protocolError, streamError, incompleteStream } from './errors.js';
 
 export function completionsRequest(model, context, options, auth) {
   if (auth.type !== 'api_key') throw Object.assign(protocolError(), { code: 'AUTH_REQUIRED' });
   const messages = context.systemPrompt ? [{ role: 'system', content: context.systemPrompt }] : [];
-  for (const m of context.messages) {
+  for (const m of portableHistory(context.messages, model)) {
     if (m.role === 'user') messages.push({ role: 'user', content: textContent(m.content) });
-    else if (m.role === 'toolResult') messages.push({ role: 'tool', tool_call_id: m.toolCallId, content: textContent(m.content) });
+    else if (m.role === 'toolResult') messages.push({ role: 'tool', tool_call_id: m.toolCallId, content: toolOutput(m) });
     else {
       const calls = m.content.filter(b => b.type === 'toolCall').map(b => ({ id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.arguments) } }));
-      const thinking = m.content.filter(b => b.type === 'thinking');
-      messages.push({ role: 'assistant', content: textContent(m.content) || null, ...(calls.length ? { tool_calls: calls } : {}),
+      const content = textContent(m.content.filter(b => b.type === 'text' && b.text)) || null;
+      if (!calls.length && !content) continue;
+      const thinking = m.provider === model.provider && m.model === model.id ? m.content.filter(b => b.type === 'thinking') : [];
+      messages.push({ role: 'assistant', content, ...(calls.length ? { tool_calls: calls } : {}),
         ...(thinking.length ? { reasoning_content: thinking.map(b => b.thinking).join('') } : {}) });
     }
   }
@@ -24,6 +27,21 @@ export function completionsRequest(model, context, options, auth) {
 
 export async function* completionsEvents(events, blocks, output, context, env) {
   let reason;
+  const byIndex = new Map(), byId = new Map();
+  function callKey({ id, index }) {
+    if (index != null && (!Number.isSafeInteger(index) || index < 0)) throw protocolError('Invalid tool index');
+    const known = index == null ? byId.get(id) : byIndex.get(index);
+    if (known !== undefined) return known;
+    if (index == null && !id) {
+      if (byId.size !== 1) throw protocolError('Ambiguous tool delta');
+      return byId.values().next().value;
+    }
+    if (byId.has(id)) throw protocolError('Duplicate tool call id');
+    const key = 'call:' + byId.size;
+    if (index != null) byIndex.set(index, key);
+    byId.set(id, key);
+    return key;
+  }
   for await (const event of events) {
     if (event.error) throw streamError(event.error, env);
     const u = event.usage;
@@ -35,6 +53,9 @@ export async function* completionsEvents(events, blocks, output, context, env) {
     const choice = event.choices?.[0];
     if (!choice) continue;
     const d = choice.delta ?? {};
+    if (reason && (d.content || d.reasoning_content || d.reasoning || d.reasoning_text || d.tool_calls?.length || choice.finish_reason)) {
+      throw protocolError('Content after finish reason');
+    }
     const reasoning = d.reasoning_content ?? d.reasoning ?? d.reasoning_text;
     for (const [key, value] of [['thinking', reasoning], ['text', d.content]]) {
       if (typeof value !== 'string' || !value) continue;
@@ -42,12 +63,12 @@ export async function* completionsEvents(events, blocks, output, context, env) {
       yield blocks.delta(key, value);
     }
     for (const call of d.tool_calls ?? []) {
-      const key = `call:${call.index}`;
-      if (!blocks.open.has(key)) yield blocks.start(key, { type: 'toolCall', id: call.id ?? '', name: call.function?.name ?? '', arguments: {} });
+      const key = callKey(call);
+      const { name, arguments: args } = call.function ?? {};
+      if (!blocks.open.has(key)) yield blocks.start(key, { type: 'toolCall', id: call.id, name, arguments: {} });
       const block = blocks.get(key);
-      if (call.id) block.id = call.id;
-      if (call.function?.name && !block.name) block.name = call.function.name;
-      if (call.function?.arguments) yield blocks.delta(key, call.function.arguments);
+      if ((call.id && call.id !== block.id) || (name && name !== block.name)) throw protocolError('Mismatched tool call');
+      if (args != null && args !== '') yield blocks.delta(key, args);
     }
     if (choice.finish_reason) reason = choice.finish_reason;
   }

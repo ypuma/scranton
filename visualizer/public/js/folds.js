@@ -1,7 +1,7 @@
 // The sections of the Dashboard fold: a section the human closed stays closed across chats and reloads, so the
 // first sight is what they chose to keep open. A store; the Dashboard island draws the sections (src/dash/), where
 // the chevron button is the control and a press on the rest of the header is a shortcut for it.
-import { store } from './control-panel.js';
+import { layoutStore as store } from './layout-store.js';
 
 export const FOLD_KEY = 'scranton.folds';
 
@@ -17,24 +17,28 @@ export function parseFolds(raw) {
 }
 
 // The sections a Dashboard opens before the human chose otherwise.
-export const FOLD_DEFAULTS = { agents: true, lanes: false, board: true, usage: false };
+export const FOLD_DEFAULTS = { agents: true, tools: false, lanes: false, board: true, usage: false };
 
 // -> a store: snapshot() is { name: open }; toggle(name) flips one and remembers it
 export function createFolds({ storage = store, defaults = FOLD_DEFAULTS } = {}) {
   const listeners = new Set();
   const saved = parseFolds(storage.get(FOLD_KEY));
   let snap = { ...defaults, ...saved };
+  function set(names, open) {
+    const patch = Object.fromEntries(names.map(name => [name, Boolean(open)]));
+    if (names.every(name => snap[name] === patch[name])) return;
+    snap = { ...snap, ...patch };
+    Object.assign(saved, patch);
+    storage.set(FOLD_KEY, JSON.stringify(saved));
+    for (const fn of listeners) fn();
+  }
   return {
     snapshot: () => snap,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
-    toggle(name) {
-      snap = { ...snap, [name]: !snap[name] };
-      saved[name] = snap[name];
-      storage.set(FOLD_KEY, JSON.stringify(saved));
-      for (const fn of listeners) fn();
-    },
+    toggle: name => set([name], !snap[name]),
+    set,
   };
 }

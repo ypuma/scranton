@@ -64,3 +64,23 @@ test('pill, figures, More figures, the alert and the inboxes', { skip: islandsSk
   delete document.documentElement.dataset.motion;
 
 });
+
+test('a scripted Team replay labels tokens and never presents demo costs as a charge', { skip: islandsSkip }, async () => {
+  const { act, mountDashboard } = await loadIsland('dashboard/index.jsx');
+  const store = createDashboard();
+  await act(async () => { mountDashboard({ runline: host('runline-island'), alert: host('alert-island') }, { store }); });
+  const render = async (execution, amount) => {
+    const e = journal();
+    const events = [
+      e('run_started', { request: 'Test', execution }),
+      e('agent_usage', { agent: 'dwight', usage: { input: 900, output: 100, cost: amount } }),
+    ];
+    await act(async () => store.render(reduceAll(events)));
+    const cost = $('kpi-cost').textContent;
+    assert.equal(cost, store.snapshot().figs.cost.text);
+    return [$('kpi-tokens').el.closest('dd').previousElementSibling.textContent, $('kpi-tokens').textContent, cost];
+  };
+  assert.deepEqual(await render({ simulated: true }, 12), ['Demo tokens', '1.0k', 'Simulated']);
+  assert.deepEqual(await render({}, 0.02), ['Tokens', '1.0k', '$0.020']);
+  assert.deepEqual(await render({ fake: true }, 0), ['Demo tokens', '1.0k', 'Simulated']);
+});

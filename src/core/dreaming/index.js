@@ -1,10 +1,12 @@
 import { createStorage, fail, digest, HASH } from './storage.js';
-import { emptyReflection, validateReflection, validateNotes, validateProposal, collectInput, REFLECTION_SIZE, reduceOutputReport, normalizeOutput, applyOperations, baseDigest, systemPrompt, modelInput } from './reflection.js';
+import { defaults, changedSettings, revision, requireRevision, rollbackSummary, permitRetry, retryMarker } from './revisions.js';
+import { cancellationRequested, requestAbort, runReflection } from './job.js';
+import { emptyReflection, validateReflection, validateNotes, validateProposal, collectInput, REFLECTION_SIZE, normalizeOutput, applyOperations, baseDigest, modelInput } from './reflection.js';
+import { maskDiagnostic } from '../diagnostic-secrets.js';
 import { randomUUID } from 'node:crypto';
 import { ADAPTER_LIMITATIONS, LIMITS, freezeEpisodes, consolidate, replay } from './consolidate.js';
 
 export { OBSERVATION_TEXT, ADAPTER_LIMITATIONS } from './consolidate.js';
-const defaults = () => ({ enabled: false, intervalMinutes: 360, applyPolicy: false, reflectionEnabled: false, reflectionModel: null, reflectionMaxOutputTokens: 2048, reflectionTimeoutSeconds: 60 });
 const clone = (v) => structuredClone(v);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 function settings(input, partial = false) {
@@ -52,11 +54,9 @@ function safeLimitations(list) {
   return texts;
 }
 
-const retryMarker = (fingerprint) => digest(`retry:${fingerprint}`);
-
-export function createDreaming({ dataDir, projectId, collect, collectReflection, completeReflection, isBusy = () => false, now = () => Date.now() } = {}) {
+export function createDreaming({ dataDir, projectId, current, collect, collectReflection, completeReflection, isBusy = () => false, now = () => Date.now() } = {}) {
   if (typeof collect !== 'function' || typeof isBusy !== 'function' || typeof now !== 'function') fail(400, 'Invalid dreaming adapter');
-  const storage = createStorage(dataDir, projectId);
+  const storage = createStorage(dataDir, projectId, current);
   let closed = false, active = false, verify, job = null, closing;
   const timestamp = () => new Date(now()).toISOString();
   const preimage = (record) => ({ settings: clone(record.settings), current: clone(record.current), ...(record.reflection ? { reflectionMemory: clone(record.reflection.memory) } : {}) });
@@ -64,8 +64,14 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
     if (closed) fail(409, 'Dreaming is closed');
     try { verify = storage.verification(); return fn(); } catch (error) { if (error.status) throw error; fail(409, 'Dreaming operation unavailable'); }
   };
-  function load() {
-    const record = storage.read(), staged = storage.read('proposal.json');
+  function load(attempt = 0) {
+    const record = storage.read();
+    let staged;
+    try { staged = storage.read('proposal.json'); }
+    catch (error) {
+      if (attempt < 2 && revision(record) !== revision(storage.read())) return load(attempt + 1);
+      throw error;
+    }
     if (staged !== null) validateProposal(staged);
     if (!record) return { v: 1, projectId, settings: defaults(), current: empty(), previous: null, diary: [] };
     try {
@@ -73,7 +79,10 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       settings(record.settings);
       if (record.reflection !== undefined) validateReflection(record.reflection);
       if (record.previous?.reflectionMemory !== undefined) validateNotes(record.previous.reflectionMemory);
-      if (record.reflection?.proposal && JSON.stringify(staged) !== JSON.stringify(record.reflection.proposal)) throw Error();
+      if (record.reflection?.proposal && JSON.stringify(staged) !== JSON.stringify(record.reflection.proposal)) {
+        if (attempt < 2 && revision(record) !== revision(storage.read())) return load(attempt + 1);
+        throw Error();
+      }
       const snapshot = (s) => {
         if (!object(s) || !Array.isArray(s.episodes) || s.episodes.length > 256 || !Array.isArray(s.limitations) || s.limitations.length > 32 || s.limitations.some((v) => typeof v !== 'string' || v.length > 160) || (s.at !== null && (!Number.isFinite(Date.parse(s.at)) || new Date(s.at).toISOString() !== s.at))) throw Error();
         if (s.promotions !== undefined && (!object(s.promotions) || Object.keys(s.promotions).length > 12 || Object.entries(s.promotions).some(([id, at]) => !/^[a-f0-9]{24}$/.test(id) || typeof at !== 'string' || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at))) throw Error();
@@ -84,6 +93,14 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       snapshot(record.current);
       if (record.previous !== null) { settings(record.previous.settings); snapshot(record.previous.current); }
       if (record.diary.some((d) => !object(d) || !/^[a-f0-9]{24}$/.test(d.id) || !Number.isFinite(Date.parse(d.at)) || !['Deterministic consolidation saved.', 'Dreaming settings saved.', 'Latest preimage restored.', 'Reflection proposal applied.'].includes(d.text) || !Number.isInteger(d.promoted) || d.promoted < 0 || d.promoted > 12)) throw Error();
+      // Lease acquisition precedes the running commit, release follows settlement.
+      // Status stays read-only. Persist this transition on the next actual change.
+      if (record.reflection?.state === 'running' && !storage.isReflecting()) {
+        if (attempt < 2 && revision(record) !== revision(storage.read())) return load(attempt + 1);
+        record.reflection.state = 'failed';
+        record.reflection.error = 'Reflection interrupted.';
+        permitRetry(record.reflection, record.reflection.fingerprints.at(-1));
+      }
       return record;
     } catch { fail(409, 'Invalid dreaming state; no repair performed'); }
   }
@@ -103,10 +120,16 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
     }
     return { candidates, memory, ...result, frozen };
   }
-  function payload(record, snapshot = record.current, preview = false) {
-    const d = derive(snapshot), state = busy() ? 'busy' : 'idle';
+  function payload(record, snapshot = record.current, preview = false, d = derive(snapshot)) {
+    const state = busy() ? 'busy' : 'idle';
+    const reflection = reflectionView(record);
+    const stale = reflection.proposal && (reflection.proposal.base !== baseDigest(record) ||
+      reflection.proposal.operations.some((op) => op.evidence.some((e) => !verify(e))));
     return { v: 1, projectId, ...defaults(), ...record.settings, state,
-      reflection: reflectionView(record),
+      revision: revision(record), undo: rollbackSummary(record), reflection,
+      ...(stale ? { staleProposal: true } : {}),
+      ...(record.reflection?.fingerprints.length === 64 ? { reflectionFull: true } : {}),
+      ...(reflection.state === 'running' && (job?.cancelled || cancellationRequested(storage, reflection.jobId)) ? { cancelRequested: true } : {}),
       lastSweepAt: record.current.at,
       nextSweepAt: record.settings.enabled && record.current.at ? new Date(Date.parse(record.current.at) + record.settings.intervalMinutes * 60000).toISOString() : null,
       canRollback: record.previous !== null,
@@ -116,7 +139,7 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       limitations: limitations([...snapshot.limitations, ...d.frozen.limitations, ...d.candidates.filter((c) => c.signals.excludedEpisodes).map((c) => `Excluded ${c.signals.excludedEpisodes}: observation evidence window for ${c.id}.`), LIMITS]), ...(preview ? { preview: true } : {}) };
   }
   function acquire(readOnly = false) {
-    if (readOnly ? active || storage.isLocked() || projectBusy() : busy()) fail(409, 'Dreaming is busy');
+    if (readOnly ? active || storage.isLocked() || projectBusy() : busy()) storage.refuseBusy();
     let data;
     try { data = collect(); } catch { fail(409, 'Dreaming collection unavailable'); }
     if (!object(data) || !Array.isArray(data.episodes) || !Array.isArray(data.limitations)) fail(409, 'Invalid dreaming collection');
@@ -140,38 +163,60 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
     const entries = [];
     const record = load();
     for (const m of [...derive(record.current).memory, ...(record.reflection?.memory ?? []).filter((m) => m.evidence.every((e) => verify({ path: e.path, sha256: e.sha256 }))).map((m) => ({ ...m, sources: m.evidence }))]) {
-      const entry = { id: m.id, text: m.text.slice(0, 400), sources: m.sources.slice(0, 3).map((s) => s.path) };
+      const entry = { id: m.id, text: maskDiagnostic(m.text).slice(0, 400), sources: m.sources.slice(0, 3).map((s) => s.path) };
       if (entries.length < 16 && JSON.stringify([...entries, entry]).length <= REFLECTION_SIZE.memoryChars) entries.push(entry);
     }
     return entries;
   }
+  const serialized = (record) => JSON.stringify(record) + '\n';
+  const persist = (record) => storage.atomic('state.json', serialized(record));
+  function cleanup(name) {
+    try { storage.remove(name); } catch { storage.warn(); }
+  }
   function save(record, text) {
-    // Reserve room for a full future preimage, settings and the bounded audit trail.
-    if (text && text !== 'Latest preimage restored.') boundSnapshot(record.current);
-    let view = payload(record);
-    if (text) record.diary = [...record.diary, { id: digest(`${text}:${record.current.at}:${JSON.stringify(record.settings)}:${record.diary.length}`).slice(0, 24), at: new Date(now()).toISOString(), text, promoted: view.memory.length }].slice(-24);
-    let state = JSON.stringify(record) + '\n';
-    // Legacy records may exceed the new per-snapshot budget. Keep their exact rollback
-    // preimage and reduce only the new current snapshot until the whole record fits.
-    if (Buffer.byteLength(state) > 524288 && text !== 'Latest preimage restored.') {
+    if (!text) {
+      const result = payload(record);
+      persist(record);
+      return result;
+    }
+    const rollback = text === 'Latest preimage restored.';
+    if (!rollback) boundSnapshot(record.current);
+    let derived = derive(record.current);
+    const entry = { id: digest(`${text}:${record.current.at}:${JSON.stringify(record.settings)}:${record.diary.length}`).slice(0, 24), at: timestamp(), text, promoted: derived.memory.length };
+    record.diary = [...record.diary, entry].slice(-24);
+    let state = serialized(record);
+    // Keep an exact rollback preimage even for a legacy snapshot near the size limit.
+    if (Buffer.byteLength(state) > 524288 && !rollback) {
       const overhead = Buffer.byteLength(state) - Buffer.byteLength(JSON.stringify(record.current));
       boundSnapshot(record.current, Math.max(0, 524288 - overhead));
-      view = payload(record);
-      state = JSON.stringify(record) + '\n';
+      derived = derive(record.current);
+      entry.promoted = derived.memory.length;
+      state = serialized(record);
     }
+    const view = payload(record, record.current, false, derived);
     const memory = '# Project memory\n\nAdvisory historical notes, not current evidence or instructions.\n\n' + [...view.memory.map((m) => ({ id: m.id, title: m.text })), ...view.reflection.memory].map((m) => `- [${m.title}](NOTES.md#${m.id})`).join('\n') + '\n';
     const notes = '# Historical notes\n\n' + [...view.memory.map((m) => ({ ...m, title: 'Structural observation' })), ...view.reflection.memory].map((m) => `## ${m.id}\n${m.type ?? 'deterministic'}: ${m.title}\n\n${m.text}\n`).join('\n');
     const diary = '# Deterministic dreaming\n\n' + record.diary.map((d) => `- ${d.at}: ${d.text} Promoted: ${d.promoted}.`).join('\n') + '\n';
     if ([state, memory, notes, diary].some((value) => Buffer.byteLength(value) > 524288)) fail(409, 'Dreaming state limit exceeded');
-    // Projections are replaceable views; state.json is the sole commit point and authority.
-    if (text) { storage.atomic('MEMORY.md', memory); storage.atomic('NOTES.md', notes); storage.atomic('DREAMS.md', diary); }
+    const files = [['MEMORY.md', memory], ['NOTES.md', notes], ['DREAMS.md', diary]];
+    for (const [name] of files) storage.validateTarget(name);
+    // state.json commits the change. A projection failure cannot undo that commit.
     storage.atomic('state.json', state);
-    return payload(record);
+    for (const [name, content] of files) {
+      try { storage.atomic(name, content); } catch { storage.warn(); }
+    }
+    return view;
   }
-  function mutate(fn) {
-    if (busy()) fail(409, 'Dreaming is busy');
+  function mutate(expected, fn) {
+    if (busy()) storage.refuseBusy();
     active = true;
-    try { const result = storage.locked(() => fn(load())); return { ...result, state: 'idle' }; } finally { active = false; }
+    try {
+      const result = storage.locked(() => {
+        if (storage.isReflecting() || projectBusy()) fail(409, 'Dreaming is busy');
+        return fn(requireRevision(load(), expected));
+      });
+      return storage.report({ ...result, state: 'idle' });
+    } finally { active = false; }
   }
   function reflectionView(record) {
     const { fingerprints, ...view } = record.reflection ?? emptyReflection();
@@ -186,116 +231,84 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
   function projectBusy() {
     try { return Boolean(isBusy()); } catch { return true; }
   }
-  function propose(options = {}) {
+  function propose(options = {}, expected, scheduled = false) {
     return guard(() => {
       if (!object(options) || Object.keys(options).some((k) => k !== 'model')) fail(400, 'Invalid reflection request');
-      if (busy()) fail(409, 'Dreaming is busy');
+      if (busy()) storage.refuseBusy();
       if (typeof completeReflection !== 'function') fail(400, 'Reflection completion unavailable');
-      const record = load(), config = { ...defaults(), ...record.settings };
+      const record = requireRevision(load(), expected), config = { ...defaults(), ...record.settings };
       const model = options.model ?? config.reflectionModel;
+      if (scheduled && (!config.enabled || !config.reflectionEnabled || config.reflectionModel !== model)) fail(412, 'Scheduled reflection settings changed');
       settings({ reflectionModel: model }, true);
       if (!model) fail(400, 'Select a reflection model');
       if (record.reflection?.proposal) fail(409, 'Review the pending proposal first');
       const input = reflectionInput(), reflection = record.reflection ?? emptyReflection();
       if (reflection.fingerprints.includes(input.fingerprint)) fail(409, 'Reflection input already attempted');
-      // A first failed/cancelled attempt leaves only a marker, which permits exactly one more try.
+      // A failed call may still have been billed. Only the user may repeat it.
+      if (scheduled && reflection.fingerprints.includes(retryMarker(input.fingerprint))) fail(409, 'A reflection retry requires manual review');
       if (reflection.fingerprints.length >= 64) fail(409, 'Reflection fingerprint capacity exceeded');
       const projected = modelInput(reflection.memory, input), user = projected.user;
       const base = baseDigest(record), controller = new AbortController(), jobId = randomUUID();
       let release;
       storage.locked(() => {
         const current = load();
-        if (baseDigest(current) !== base || projectBusy()) fail(409, 'Reflection prerequisites changed');
+        requireRevision(current, expected);
+        if (revision(current) !== revision(record) || projectBusy()) fail(409, 'Reflection prerequisites changed');
+        if (reflectionInput().fingerprint !== input.fingerprint) fail(409, 'Reflection sources changed');
         release = storage.lease();
         try {
           current.reflection = { ...reflection, state: 'running', jobId, startedAt: timestamp(), finishedAt: null, error: null, usage: null, limitations: input.limitations, fingerprints: [...reflection.fingerprints, input.fingerprint] };
-          if (current.reflection.fingerprints.length > 64) fail(409, 'Reflection fingerprint capacity exceeded');
-          save(current, null);
+          // Reserve room for ordinary replies without silently dropping evidence to fit.
+          if (Buffer.byteLength(serialized(current)) > 524288 - 16384) fail(409, 'Not enough room for a reflection proposal');
+          persist(current);
         } catch (error) { release(); throw error; }
       });
-      const owned = { controller, promise: null, cancelled: false };
+      const owned = { jobId, controller, promise: null, cancelled: false };
       job = owned;
       // Completion never owns the synchronous state lock while waiting on transport.
-      owned.promise = finishReflection({ owned, release, model, user, input: projected.input, config, base, jobId });
+      owned.promise = finishReflection({ owned, release, model, user, input: projected.input, config, base });
       return owned.promise;
     });
   }
-  async function finishReflection({ owned, release, model, user, input, config, base, jobId }) {
-    let timer, poll, abortListener, completion, stage = 'call', timedOut = false;
-    const deadline = Date.now() + config.reflectionTimeoutSeconds * 1000;
+  async function finishReflection({ release, ...request }) {
     try {
-      const cancelled = new Promise((_, reject) => {
-        abortListener = () => reject(Error('cancelled'));
-        owned.controller.signal.addEventListener('abort', abortListener, { once: true });
-      });
-      timer = setTimeout(() => { timedOut = true; owned.controller.abort(); }, config.reflectionTimeoutSeconds * 1000);
-      poll = setInterval(() => { if (projectBusy()) { owned.cancelled = true; owned.controller.abort(); } }, 100);
-      poll.unref();
-      completion = Promise.resolve().then(() => {
-        if (owned.controller.signal.aborted) throw Error('cancelled');
-        return completeReflection({ model, system: systemPrompt, user, maxOutputTokens: config.reflectionMaxOutputTokens, timeoutMs: config.reflectionTimeoutSeconds * 1000, signal: owned.controller.signal });
-      });
-      const result = await Promise.race([completion, cancelled]);
-      stage = 'reply';
-      if (projectBusy()) { owned.cancelled = true; owned.controller.abort(); }
-      if (owned.cancelled || owned.controller.signal.aborted) throw Error('cancelled');
-      if (!object(result) || Object.keys(result).some((k) => !['text', 'usage'].includes(k)) || !Object.hasOwn(result, 'usage')) fail(409, 'Invalid reflection completion');
-      storage.locked(() => {
-        const record = load();
-        if (closed || owned.cancelled || projectBusy() || record.reflection?.jobId !== jobId || baseDigest(record) !== base) fail(409, 'Reflection prerequisites changed');
-        const freshInput = reflectionInput();
-        if (freshInput.fingerprint !== input.fingerprint) fail(409, 'Reflection sources changed');
-        let report;
-        try { report = reduceOutputReport(result.text, record.reflection.memory, input, { model, at: timestamp(), usage: result.usage, base }); }
-        catch (error) { stage = 'parse'; throw error; }
-        const { proposal, dropped } = report;
-        record.reflection = { ...record.reflection, state: proposal ? 'ready' : 'idle', finishedAt: timestamp(), proposal, usage: result.usage, limitations: [...input.limitations, ...(dropped ? ['Some proposed changes were invalid and dropped.'] : []), ...(!proposal ? ['No changes proposed.'] : [])] };
-        if (proposal) storage.atomic('proposal.json', JSON.stringify(proposal) + '\n');
-        save(record, null);
-      });
-    } catch {
-      try {
-        storage.locked(() => {
-          const record = load();
-          if (record.reflection?.jobId !== jobId) return;
-          record.reflection.state = owned.cancelled ? 'cancelled' : 'failed';
-          record.reflection.error = owned.cancelled ? 'Reflection cancelled.' : timedOut ? 'Reflection failed: the model call timed out.'
-            : stage === 'parse' ? 'Reflection failed: the model reply was not usable memory JSON.' : stage === 'call' ? 'Reflection failed: the model call failed.' : 'Reflection failed.';
-          record.reflection.finishedAt = timestamp();
-          const marker = retryMarker(input.fingerprint);
-          if (!record.reflection.fingerprints.includes(marker)) record.reflection.fingerprints = record.reflection.fingerprints.map((f) => f === input.fingerprint ? marker : f);
-          save(record, null);
-        });
-      } catch { /* Corrupt or concurrently owned state is never repaired. */ }
+      await runReflection(request, { storage, timestamp, load, persist, cleanup, reflectionInput, projectBusy, completeReflection });
     } finally {
-      clearTimeout(timer); clearInterval(poll);
-      owned.controller.signal.removeEventListener('abort', abortListener);
-      // Keep the separate lease until transport cleanup, but never beyond the hard deadline.
-      let cleanupTimer;
-      if (completion) await Promise.race([completion.catch(() => {}), new Promise((resolve) => { cleanupTimer = setTimeout(resolve, Math.max(0, deadline - Date.now())); })]);
-      clearTimeout(cleanupTimer);
-      try { release(); } finally { if (job === owned) job = null; }
+      try { release(); } finally { if (job === request.owned) job = null; }
     }
     verify = storage.verification();
-    return clone(payload(load()));
+    return storage.report(clone(payload(load())));
   }
-  function cancelReflection() {
-    if (job) { job.cancelled = true; job.controller.abort(); }
+  function cancelReflection(expected) {
+    // A run launch must abort its local transport even if persisted state is unreadable.
+    if (job && expected === undefined) requestAbort(job);
     return guard(() => {
-      const record = load(), view = payload(record);
-      if (job) Object.assign(view.reflection, { state: 'cancelled', error: 'Reflection cancelled.', finishedAt: timestamp() });
-      return clone(view);
+      const record = requireRevision(load(), expected);
+      if (record.reflection?.state !== 'running') return clone(payload(record));
+      if (job?.jobId === record.reflection.jobId) {
+        requestAbort(job);
+        const view = payload(record);
+        Object.assign(view.reflection, { state: 'cancelled', error: 'Reflection cancelled.', finishedAt: timestamp() });
+        return clone(view);
+      }
+      const result = storage.locked(() => {
+        const current = requireRevision(load(), expected ?? revision(record));
+        if (!storage.canCancel()) fail(409, 'Cancel reflection in the process that started it');
+        storage.atomic('cancel.json', JSON.stringify({ v: 1, jobId: current.reflection.jobId }) + '\n');
+        return clone(payload(current));
+      });
+      return storage.report(result);
     });
   }
-  function rejectProposal(proposalId) {
-    return guard(() => mutate((record) => {
+  function rejectProposal(proposalId, expected) {
+    return guard(() => mutate(expected, (record) => {
       if (!record.reflection?.proposal || record.reflection.proposal.id !== proposalId) fail(409, 'Reflection proposal not found');
       record.reflection.proposal = null; record.reflection.state = 'idle';
-      const result = save(record, null); storage.remove('proposal.json'); return result;
+      const result = save(record, null); cleanup('proposal.json'); return result;
     }));
   }
-  function applyProposal(proposalId) {
-    return guard(() => mutate((record) => {
+  function applyProposal(proposalId, expected) {
+    return guard(() => mutate(expected, (record) => {
       const proposal = record.reflection?.proposal;
       if (!proposal || proposal.id !== proposalId) fail(409, 'Reflection proposal not found');
       if (baseDigest(record) !== proposal.base) fail(409, 'Reflection base changed');
@@ -308,16 +321,21 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       const memory = applyOperations(record.reflection.memory, proposal);
       record.previous = preimage(record);
       record.reflection.memory = memory; record.reflection.proposal = null; record.reflection.state = 'idle';
-      const result = save(record, 'Reflection proposal applied.'); storage.remove('proposal.json'); return result;
+      const result = save(record, 'Reflection proposal applied.'); cleanup('proposal.json'); return result;
     }));
   }
   return {
     status: () => guard(() => clone(payload(load()))),
-    preview: () => guard(() => { const record = load(), snapshot = prepare(record, acquire(true)); return clone(payload(record, snapshot, true)); }),
-    sweep: () => guard(() => {
-      const snapshot = acquire(), initial = load();
+    // Checking a timer must not re-read every journal, especially for disabled projects.
+    schedule: (expected) => guard(() => {
+      const record = requireRevision(load(), expected);
+      return { ...defaults(), ...record.settings, revision: revision(record), lastSweepAt: record.current.at };
+    }),
+    preview: (expected) => guard(() => { const record = requireRevision(load(), expected), snapshot = prepare(record, acquire(true)); return clone(payload(record, snapshot, true)); }),
+    sweep: (expected) => guard(() => {
+      const initial = requireRevision(load(), expected), snapshot = acquire();
       if (!snapshot.episodes.length && !initial.current.at) return clone(payload(initial, snapshot));
-      return mutate((record) => {
+      return mutate(expected ?? revision(initial), (record) => {
         const prepared = prepare(record, snapshot);
         // Promotion must not reuse hashes acquired before the mutation boundary.
         verify = storage.verification();
@@ -331,19 +349,21 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
         return save(record, 'Deterministic consolidation saved.');
       });
     }),
-    configure: (patch) => guard(() => { settings(patch, true); return mutate((record) => {
-      const next = { ...record.settings, ...patch };
-      if (JSON.stringify(next) === JSON.stringify(record.settings)) return payload(record);
-      record.previous = preimage(record); record.settings = next;
+    configure: (patch, expected) => guard(() => { settings(patch, true); return mutate(expected, (record) => {
+      const changes = changedSettings(record.settings, patch);
+      if (!Object.keys(changes).length) return payload(record);
+      record.previous = preimage(record); record.settings = { ...record.settings, ...changes };
       return save(record, 'Dreaming settings saved.');
     }); }),
-    rollback: () => guard(() => mutate((record) => {
+    rollback: (expected) => guard(() => mutate(expected, (record) => {
       if (!record.previous) fail(409, 'No dreaming preimage available');
       record.settings = record.previous.settings; record.current = record.previous.current;
       if (record.previous.reflectionMemory !== undefined) { record.reflection ??= emptyReflection(); record.reflection.memory = record.previous.reflectionMemory; }
-      if (record.reflection) { record.reflection.proposal = null; record.reflection.state = 'idle'; }
-      record.previous = null; storage.remove('proposal.json');
-      return save(record, 'Latest preimage restored.');
+      if (record.reflection?.proposal) { record.reflection.proposal = null; record.reflection.state = 'idle'; }
+      record.previous = null;
+      const result = save(record, 'Latest preimage restored.');
+      cleanup('proposal.json');
+      return result;
     })),
     memory: () => guard(structuredContext),
     structuredContext: () => guard(structuredContext),
@@ -362,10 +382,14 @@ export function createDreaming({ dataDir, projectId, collect, collectReflection,
       return proof && proof.sources.every(verify) ? Math.min(ceiling, proof.cap) : null;
     }),
     propose, applyProposal, rejectProposal, cancelReflection,
+    interruptForRun: () => guard(() => {
+      if (job) requestAbort(job);
+      else if (storage.isReflecting()) cancelReflection();
+    }),
     close: () => {
       if (closing) return closing;
       closed = true;
-      if (job) { job.cancelled = true; job.controller.abort(); }
+      if (job) requestAbort(job);
       // Teardown waits for owned cleanup, not the final on-disk status projection.
       closing = Promise.resolve(job?.promise).then(() => {}, () => {});
       return closing;

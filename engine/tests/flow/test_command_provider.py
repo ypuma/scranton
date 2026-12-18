@@ -24,7 +24,8 @@ from pathlib import Path
 request, response = map(Path, sys.argv[-2:])
 r = json.loads(request.read_text(encoding="utf-8"))
 mode = os.environ.get("COMMAND_TEST_MODE", "ok")
-Path(os.environ["COMMAND_TEST_OBSERVED"]).write_text(json.dumps({"request": r, "cwd": str(Path.cwd()), "env": list(os.environ), "pid": os.getpid()}))
+Path(os.environ["COMMAND_TEST_OBSERVED"]).write_text(json.dumps({"request": r, "cwd": str(Path.cwd()), "env": list(os.environ), "pid": os.getpid(),
+    "deadline": os.environ.get("SCRANTON_PIPELINE_PARENT_TIMEOUT_MS")}))
 if mode == "timeout": time.sleep(60)
 if mode == "transient": sys.exit(75)
 if mode == "reject":
@@ -35,6 +36,17 @@ if mode == "garbage":
     response.write_text("garbage")
     sys.exit(0)
 usage = None if mode == "no_usage" else {"input_tokens": 11, "output_tokens": 17}
+if mode.startswith("empty") or mode.startswith("guard"):
+    data = {"text": "", "usage": usage if mode == "empty_paid" else None}
+    if mode.startswith("guard"):
+        data.update(finish_reason="length", observed={"input_tokens": 5500, "output_tokens": 9000})
+        if mode == "guard_invalid": data["observed"]["output_tokens"] = True
+        if mode == "guard_low": data["observed"]["output_tokens"] = 1
+        if mode == "guard_text":
+            data.pop("observed")
+            data["text"] = "é" * 17000
+    response.write_text(json.dumps(data))
+    sys.exit(0)
 if mode == "bad_usage": usage = {"input_tokens": True, "output_tokens": -1}
 if mode == "cached": usage = {"input_tokens": 1000, "output_tokens": 17, "cached_input_tokens": 800}
 if mode == "bad_cache": usage = {"input_tokens": 10, "output_tokens": 17, "cached_input_tokens": 11}
@@ -74,6 +86,7 @@ def test_command_success_usage_estimation_and_cleanup(tmp_path, mode):
     events = EventLog(tmp_path / "events.jsonl", "command01", Redactor())
     gw = ChatModelGateway({"planner": chat}, engine, ledger, events)
     assert gw.complete("planner", system="private system", user="private user", schema=PlannerTurn).parsed.plan
+    assert json.loads(observed.read_text())["deadline"] == "5000"
     request = json.loads(observed.read_text())["request"]
     estimate = (len(request["system"].encode()) + len(request["user"].encode())) // 4
     assert ledger.totals().input_tokens == (estimate if mode == "no_usage" else 11)
@@ -91,6 +104,7 @@ def test_cached_input_is_recorded_and_priced_at_the_cached_rate(tmp_path):
     engine = EngineConfig(models={r: cfg for r in ("planner", "implementer", "reviewer")}, allow_no_checks=True)
     events = EventLog(tmp_path / "events.jsonl", "command02", Redactor())
     ChatModelGateway({"planner": chat}, engine, ledger, events).complete("planner", system="s", user="u", schema=PlannerTurn)
+    clean(tmp_path, observed)
     assert json.loads(ledger.path.read_text().splitlines()[0])["cached_input_tokens"] == 800
     assert json.loads(events.path.read_text().splitlines()[0])["data"]["cached_input_tokens"] == 800
     deps = SimpleNamespace(ledger=ledger, run_dir=tmp_path, cfg=SimpleNamespace(pricing={
@@ -171,3 +185,63 @@ def test_command_example_uses_scranton_completion_bridge():
         assert model["provider"] == "command"
         assert model["command"][1].endswith("/tools/pipeline-complete.js")
         assert model["structured_output"] == "json_text"
+
+@pytest.mark.parametrize(("mode", "code", "tokens"), [
+    ("empty_paid", "output_invalid", 17),
+    ("empty", "output_invalid", 8192),
+    ("guard", "output_truncated", 9000),
+    ("guard_low", "output_truncated", 8192),
+    ("guard_text", "output_truncated", 8500),
+    ("guard_invalid", "provider_rejected", 8192),
+])
+def test_command_empty_or_bounded_response_keeps_its_charge(tmp_path, mode, code, tokens):
+    chat, cfg, observed, ledger = model(tmp_path, mode)
+    engine = EngineConfig(models={r: cfg for r in ("planner", "implementer", "reviewer")}, allow_no_checks=True)
+    events = EventLog(tmp_path / "events.jsonl", "command01", Redactor())
+    gw = ChatModelGateway({"planner": chat}, engine, ledger, events)
+    with pytest.raises(EngineError) as error:
+        gw.complete("planner", system="private system", user="private user", schema=PlannerTurn)
+    assert error.value.code == code
+    data = json.loads(events.path.read_text().splitlines()[0])["data"]
+    assert data["estimated"] == (mode != "empty_paid")
+    if mode in ("guard", "guard_low"):
+        assert data["input_tokens"] == 5500
+    assert data["output_tokens"] == ledger.totals().output_tokens == tokens
+    clean(tmp_path, observed)
+
+
+@pytest.mark.parametrize(("provider", "expected"), [
+    ("anthropic", {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"}),
+    ("opencode", {"OPENCODE_API_KEY"}), ("opencode-go", {"OPENCODE_API_KEY"}),
+    ("private", set()), (None, {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "OPENCODE_API_KEY"}),
+])
+def test_builtin_bridge_receives_only_its_provider_names(tmp_path, provider, expected):
+    script = tmp_path / "pipeline-complete.js"
+    script.write_text(SCRIPT)
+    observed = tmp_path / "observed.json"
+    binding = [sys.executable, str(script)]
+    names = {"anthropic": ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"],
+             "opencode": ["OPENCODE_API_KEY"], "opencode-go": ["OPENCODE_API_KEY"]}
+    available = {name for group in names.values() for name in group}
+    env = {"COMMAND_TEST_OBSERVED": str(observed), "PATH": os.environ.get("PATH", ""),
+           "SCRANTON_PIPELINE_COMPLETION_COMMAND": json.dumps(binding),
+           "SCRANTON_PIPELINE_BRIDGE_ENV": json.dumps(names),
+           "SCRANTON_PIPELINE_KEY_REVIEWER": "synthetic-direct",
+           **dict.fromkeys(available, "synthetic-bridge")}
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    if provider is None:
+        custom = tmp_path / "custom.py"
+        custom.write_text(SCRIPT)
+        command = [sys.executable, str(custom)]
+    else:
+        command = [*binding, "--provider", provider, "--model", "test"]
+    cfg = ModelConfig(provider="command", model="test", command=command)
+    chat = build_chat_model(cfg, env, ledger=UsageLedger(tmp_path / "ledger"), role="refiner", run_dir=tmp_path)
+    chat.invoke([HumanMessage(content="check")])
+    received = set(json.loads(observed.read_text())["env"])
+    assert received & available == expected
+    assert "SCRANTON_PIPELINE_KEY_REVIEWER" not in received
+    assert "SCRANTON_PIPELINE_BRIDGE_ENV" not in received
+    assert "synthetic-" not in repr(chat)
+    assert "environment" not in chat.model_dump()

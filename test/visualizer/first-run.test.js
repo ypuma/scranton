@@ -14,7 +14,7 @@ import { teamChatAdapter } from '../../visualizer/public/js/chat-adapter-team.js
 import { createChatView } from '../../visualizer/public/js/chat-view.js';
 import { createRunRail } from '../../visualizer/public/js/run-rail.js';
 import { teamRunView } from '../../visualizer/public/js/activity-model.js';
-import { reduceAll, reduce } from '../../visualizer/public/js/state.js';
+import { reduceAll, reduce, WRITTEN_LIMIT, WRITTEN_MAX } from '../../visualizer/public/js/state.js';
 import { createThread } from '../../visualizer/public/js/thread.js';
 import { chatHeadProbe } from './fixtures/chat-head-probe.js';
 import { createScope } from '../../visualizer/public/js/scope.js';
@@ -96,7 +96,7 @@ test('stop says nothing is undone; New run during a run says why it does nothing
   await h.panel.refresh();
   await h.$('stop-run').fire('click');
   assert.equal(h.confirm.open, true);
-  assert.equal(h.confirm.detail, 'The orchestrator ends the active agent and finishes the run as aborted. Nothing is undone: what already reached the project folder stays there. If the process has not exited 15 s later, the server kills it.');
+  assert.equal(h.confirm.detail, 'Changes already saved in the project stay in place. If the run still has not exited after 15 seconds, Scranton will force it to stop.');
   h.confirm.cancel();
   assert.equal(h.$('new-run').getAttribute('aria-disabled'), 'true');
   assert.equal(h.$('new-run').title, 'A run is in progress in this chat');
@@ -267,6 +267,9 @@ test('the chat header names the cost it shows: the last run, and the chat\'s tot
   const runs = [{ runId: 'r0', usage: { tokens: 400, cost: 0.5 } }, { runId: 'r1', usage: null }];
   rail.render(railRun(runs));
   assert.deepEqual([$('rail-toggle-label').textContent, $('rail-toggle-fig').textContent], ['Last run', '$0.010 · chat $0.510']);
+  const blank = railRun(runs);
+  rail.render({ ...blank, usage: { run: { ...blank.usage.run, cost: null }, chat: { ...blank.usage.chat, cost: null } } });
+  assert.equal($('rail-toggle-fig').textContent, '', 'the toolbar omits unavailable prices');
   earlier = true;
   rail.render(railRun(runs));
   assert.deepEqual([$('rail-toggle-label').textContent, $('rail-toggle-fig').textContent], ['Run', '$0.010'], 'an earlier run on screen is not the last one');
@@ -308,13 +311,13 @@ test('the empty states ask for an account only when the Accounts panel can open 
 
 test('newcomer words: roles before names, where the default folder is, and the Options line in plain words', () => {
   const view = readFileSync(new URL('../../visualizer/src/run/run-drawer.jsx', import.meta.url), 'utf8');
-  assert.ok(view.includes('label="Team"\n                      description="Coordinate agents across milestones, reviews and tests."'));
+  assert.match(view, /label="Team"\s+description="Coordinate agents across milestones, reviews and tests\."/);
   assert.ok(read('js/pipeline-form-store.js').includes('Review the plan, run project checks and approve delivery.'));
   // the New project dialog says it through folderHint (undo.test.js covers it with and without projectsRoot)
   assert.ok(read('js/nav.js').includes('folderHint(doc?.projectsRoot)'));
 });
 
-test('six thousand distinct writes: the count is exact, the paths kept are capped, and the reducer stays as fast', () => {
+test('six thousand distinct writes stay exact across eviction, with a bounded recent list and shared index', () => {
   const page$ = installTree();
   let $ = page$;
   setStorage(fakeStorage());
@@ -327,18 +330,29 @@ test('six thousand distinct writes: the count is exact, the paths kept are cappe
     return e;
   };
   let s = reduceAll(events);
-  const times = [];
-  for (let c = 0; c < 6; c += 1) {
-    const t = performance.now();
-    for (let i = 0; i < 1000; i += 1) s = reduce(s, write(`src/dir/f${c * 1000 + i}.js`));
-    times.push(performance.now() - t);
+  let early;
+  for (let i = 0; i < 6000; i++) {
+    s = reduce(s, write(`src/dir/f${i}.js`));
+    assert.ok(s.written.length <= WRITTEN_MAX);
+    assert.ok((s.writtenTail?.length ?? 0) < WRITTEN_MAX);
+    if (i === 1000) early = s;
+    if (i === 1001) assert.equal(s.writtenBlocks[0], early.writtenBlocks[0], 'completed blocks are shared between snapshots');
   }
   // written again: still one file each
   s = reduce(s, write('src/dir/f5999.js'));
   s = reduce(s, write('src/dir/f5800.js'));
-  // uncapped, every event clones and scans every path so far: the last thousand took 1.8 times the second
-  assert.ok(times[5] < times[1] * 1.4, `the last thousand writes (${Math.round(times[5])} ms) as fast as the second (${Math.round(times[1])} ms)`);
-  assert.ok(s.written.length <= 500, `at most the log's 500 paths kept, not ${s.written.length}`);
+  s = reduce(s, write('src/dir/f0.js'));
+  assert.equal(s.writtenCount, 6000, 'an earlier file remains one file even after 500 others');
+  assert.equal(early.writtenCount, 1001);
+  assert.ok(s.writtenBlocks.length <= 1 + Math.ceil(Math.log2(s.writtenCount)));
+  assert.equal(s.writtenBlocks.reduce((n, group) => n + group.size, s.writtenTail?.length ?? 0), s.writtenCount);
+  assert.equal(s.written.length, 500);
+  assert.equal(s.written.at(-1), 'src/dir/f0.js');
+  const fork = file => reduce(early, { ...events.at(-1), targetFile: file });
+  assert.equal(fork('src/dir/f0.js').writtenCount, 1001);
+  assert.equal(fork('src/dir/f1100.js').writtenCount, 1002, 'later paths are unknown to the earlier snapshot');
+  assert.equal(early.written.at(-1), 'src/dir/f1000.js');
+  assert.deepEqual(reduceAll(events), s);
   for (const e of finish) {
     events.push({ ...e, seq: ++seq });
     s = reduce(s, events.at(-1));
@@ -353,9 +367,34 @@ test('six thousand distinct writes: the count is exact, the paths kept are cappe
   assert.equal($('rail-outcome-files-text').textContent, '6000 files written by the agents for C:\\ws\\todo');
   const reply = teamChatAdapter({ events, state: s }).find((x) => x.kind === 'reply');
   assert.match(reply?.context ?? '', / · 6000 files written · /);
+  const limited = { ...s, writtenCount: WRITTEN_LIMIT, writtenLimited: true };
+  const lower = teamRunView({ state: limited });
+  rail.render(lower);
+  assert.match($('rail-outcome-files-text').textContent, /^At least 50000 files written /);
+  assert.match(teamChatAdapter({ events, state: limited }).find(x => x.kind === 'reply').context, /At least 50000 files written/);
   point = { runId: 'r1', files: 7, undoneAt: null, remaining: 7, unreadable: false };
-  rail.render(view);
+  rail.render(lower);
   assert.equal($('rail-outcome-files-text').textContent, '7 files changed in C:\\ws\\todo', 'the restore point\'s count wins');
+});
+
+test('the path index reports its limit only when it cannot decide another distinct count', () => {
+  let s = reduceAll(railEvents({ writes: [], reads: [] }).slice(0, -2));
+  function write(file) {
+    s = reduce(s, { v: 1, seq: s.lastSeq + 1, ts: '2026-11-21T10:30:00.000Z', runId: 'r1', type: 'agent_tool',
+      agent: 'dwight', instanceId: 'dwight-m1', tool: 'edit', targetFile: file });
+  }
+  for (let i = 0; i < WRITTEN_LIMIT; i++) write('file-' + i);
+  for (const i of [1, 1500, 0, WRITTEN_LIMIT - 1]) write('file-' + i);
+  assert.equal(s.writtenCount, WRITTEN_LIMIT);
+  assert.ok(!s.writtenLimited);
+  const known = s;
+  for (const file of ['one-more', 'another', 'file-1']) write(file);
+  assert.equal(s.writtenCount, WRITTEN_LIMIT);
+  assert.equal(s.writtenLimited, true);
+  assert.equal(s.writtenBlocks, undefined, 'the index is released after saturation');
+  assert.equal(s.writtenTail, undefined);
+  assert.ok(known.writtenBlocks.length, 'the exact earlier snapshot still owns its index');
+  assert.equal(s.written.at(-1), 'file-1');
 });
 
 test('the New run note and the empty state share one condition, the model list included, and one hedge', async (t) => {

@@ -47,13 +47,15 @@ for (const final of [true, false]) test(`compaction failure is nonfatal after ${
   // Observe the public checkpoint API via the workflow registration adapter below instead of timing a transient event.
   const register = s.runtime.registerWorkflow.bind(s.runtime);
   s.runtime.registerWorkflow = (name, body) => register(name, (wf, input) => {
-    const original = wf.setEvent.bind(wf);
-    wf.setEvent = async (key, value) => { states.push(value); return original(key, value); };
+    const original = wf.setTimedEvent.bind(wf);
+    wf.setTimedEvent = async (key, value) => { states.push(value); return original(key, value); };
     return body(wf, input);
   });
   const r = s.start(); const result = await r.done;
   assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.keyword, 'TASK_COMPLETE');
-  assert.equal(warnings.length, 1); assert.ok(states.some(s => s.phase === 'compaction_failed'));
+  assert.equal(llm.calls.length, final ? 1 : 3);
+  assert.equal(warnings.length, final ? 0 : 1);
+  assert.equal(states.some(s => s.phase === 'compaction_failed'), !final);
   if (!final) assert.ok(llm.calls[2].context.messages.some(m => m.role === 'toolResult'));
   assert.ok((await readAgentHistory(s.runtime, r.workflowId)).some(m => m.role === 'assistant'));
 });
@@ -65,6 +67,8 @@ test('approval correlation includes workflow and durable tool position even when
   await approveToolCall(s.runtime, r.workflowId, first, false, 'test');
   await approveToolCall(s.runtime, r.workflowId, first, true, 'test');
   const second = await waiting(s.runtime, r.workflowId, 'tool:1:0');
+  assert.equal(first.repeated, undefined);
+  assert.equal(second.repeated, true);
   await s.runtime.send(r.workflowId, { ...first, approved: false }, 'tool_approval', 'stale');
   await s.runtime.send(r.workflowId, { ...second, workflowId: 'foreign', approved: false }, 'tool_approval', 'foreign');
   await approveToolCall(s.runtime, r.workflowId, second, true, 'test');
@@ -104,8 +108,9 @@ test('sandbox spawn is bound and supplied to tool ctx; legacy execution is rejec
 
 test('exhausted compaction overflow remains nonfatal even if the warning callback throws', async t => {
   const s = await fixture(t, { llm: createScriptedProvider([
-    { text: 'Final [TASK_COMPLETE]', usage: { input: 100 } },
-    ...Array.from({ length: 3 }, () => ({ error: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400 } })),
+    { toolCalls: [tool('summary.txt')], usage: { input: 100 } },
+    ...Array.from({ length: 2 }, () => ({ error: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400 } })),
+    { text: 'Final [TASK_COMPLETE]' },
   ]), compactTokenLimit: 50, onLog() { throw new Error('Display failed'); } });
   const result = await s.start().done;
   assert.equal(result.ok, true); assert.equal(result.keyword, 'TASK_COMPLETE');
@@ -129,4 +134,43 @@ test('Pi options are rejected even when an explicit invocation key already compl
   for (const options of [{ pi: {} }, { extraArgs: ['--legacy'] }, { execution() {} }]) {
     const result = await s.start(options).done; assert.equal(result.ok, false); assert.match(result.failure.message, /Pi/);
   }
+});
+
+for (const approve of [false, true]) test('QA sees ambiguous evidence before its verdict and the TAP request needs its own approval ' + approve, async t => {
+  const name = process.platform === 'win32' ? 'powershell' : 'bash';
+  const ask = command => ({ toolCalls: [{ id: 'check', name, arguments: { command } }] });
+  const llm = createScriptedProvider([ask('node --test'), ask('node --test --test-reporter=tap'), { text: 'Done' }]);
+  const events = [];
+  let runs = 0;
+  const s = await fixture(t, {
+    llm, numberShellRequests: true, approvals: { tools: [name], timeoutSeconds: 4 },
+    agentConfig: { tools: [name] }, onToolEnd: value => events.push(value),
+    spawn() {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end(runs++ === 0
+          ? '▶ export\n  ✔ records (1ms)\n✔ export (2ms)\nℹ tests 1\nℹ suites 1\nℹ pass 1\nℹ fail 0'
+          : 'ok 1 - records\n  ---\n  duration_ms: 0.1\n  type: \'test\'\n  ...\n# tests 1\n# suites 1\n# pass 1\n# fail 0');
+        child.stderr.end(); child.emit('close', 0);
+      });
+      return child;
+    }
+  });
+  const runner = s.start();
+  const first = await waiting(s.runtime, runner.workflowId, 'tool:0:0');
+  await approveToolCall(s.runtime, runner.workflowId, first, true, 'test');
+  const second = await waiting(s.runtime, runner.workflowId, 'tool:1:0');
+  assert.equal(second.repeated, true);
+  assert.equal(runs, 1);
+  await approveToolCall(s.runtime, runner.workflowId, second, approve, 'test');
+  assert.equal((await runner.done).ok, true);
+  assert.equal(runs, approve ? 2 : 1);
+  const receipts = (await readAgentHistory(s.runtime, runner.workflowId)).filter(m => m.role === 'toolResult');
+  assert.match(receipts[0].content, /^\[shell #1\]\n.*--test-reporter=tap.*\n▶ export/);
+  assert.equal(llm.calls[1].context.messages.at(-1).content, receipts[0].content);
+  assert.equal(events[0].testReport, 'untyped');
+  assert.equal(events[0].testHashes, undefined);
+  assert.match(receipts[1].content, approve ? /^\[shell #2\]\nok 1 - records/ : /^\[shell #2\]\nTool approval denied/);
+  assert.equal(Boolean(events[1].testHashes?.length), approve);
 });

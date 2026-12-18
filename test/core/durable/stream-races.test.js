@@ -79,7 +79,7 @@ for (const readerName of ['runtime', 'client']) {
       const queries = [];
       t.mock.method(reader.db, 'prepare', sql => {
         const statement = prepare(sql);
-        if (!sql.startsWith('SELECT * FROM streams')) return statement;
+        if (!sql.includes('FROM streams WHERE') || !sql.includes('offset>=')) return statement;
         assert.match(sql, /ORDER BY offset LIMIT \?$/);
         return { all: (...args) => {
           assert.equal(args[3], pageSize ?? 256);
@@ -114,8 +114,9 @@ test('paged reader does not prefetch while paused and drains a growing terminal 
   const prepare = client.db.prepare.bind(client.db);
   let queries = 0;
   t.mock.method(client.db, 'prepare', sql => {
-    if (sql.startsWith('SELECT * FROM streams')) queries++;
-    return prepare(sql);
+    const statement = prepare(sql);
+    if (!sql.includes('FROM streams WHERE') || !sql.includes('offset>=')) return statement;
+    return { all: (...args) => { queries++; return statement.all(...args); } };
   });
   const iterator = client.readStream('growing', 'output', { pageSize: 4 });
   const first = await iterator.next();

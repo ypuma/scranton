@@ -53,7 +53,7 @@ export function createVoice(options = {}) {
       if (closed || !engineStatus().executable) throw unavailable();
       models.download(id);
     },
-    remove: id => models.remove(id),
+    remove: models.remove,
     async transcribe(input, { language, signal: requestSignal } = {}) {
       if (closed) throw unavailable();
       if (active) throw voiceError(429, 'busy');

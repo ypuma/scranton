@@ -149,6 +149,24 @@ test('Team without a Pipeline runtime; /new, /pipeline and /team', async (t) => 
   assert.equal(new Set(ui2.runs.map((argv) => argv[6])).size, 1, 'automatic and manual switches continue the same chat');
 });
 
+test('terminal hints and launches respect engine commands in one conversation', async t => {
+  const f = fixture(t), ui = fakeUi(), session = open(f);
+  for (const [prompt, engine] of [
+    ['Use Team mode for these changes.', 'Team'],
+    ['Fix the layout in Team mode.', 'Pipeline'],
+    ['Bitte den Team-Modus aktivieren.', 'Team'],
+    ['Wie aktiviere ich den Team-Modus?', 'Pipeline'],
+  ]) {
+    assert.ok(session.routeHint(prompt).startsWith(engine + ' · '));
+    await session.submit(prompt, ui);
+    const args = ui.runs.at(-1);
+    assert.equal(args[0], engine === 'Team' ? 'run' : 'pipeline');
+    assert.equal(args.at(-1), prompt);
+  }
+  assert.equal(ui.runs.length, 4);
+  assert.equal(new Set(ui.runs.map(args => args[6])).size, 1);
+});
+
 test('auto --explain predicts the route without creating project data or starting a run', async t => {
   const f = fixture(t);
   let output = '';
@@ -161,6 +179,14 @@ test('auto --explain predicts the route without creating project data or startin
   };
   assert.equal(await cli('Fix a parser'), 0, output);
   assert.match(output, /Pipeline.*default/i);
+  for (const [prompt, engine] of [
+    ['Run this on Team: update the parser.', 'team'],
+    ['Team-Modus an. Repariere die Suche.', 'team'],
+    ['Use the Team mode button in the toolbar.', 'pipeline'],
+  ]) {
+    assert.equal(await cli('--json', prompt), 0, output);
+    assert.equal(JSON.parse(output).engine, engine);
+  }
   assert.equal(await cli('--json', 'Run a security audit'), 0, output);
   assert.deepEqual(JSON.parse(output), { engine: 'team', reason: 'The request mentions a security audit.' });
   env.SCRANTON_PIPELINE_COMMAND = JSON.stringify([path.join(f.dir, 'missing')]);
@@ -546,4 +572,40 @@ test('/model text form through the real pieces: both engines read the saved per-
   await s.submit('/status', ui);
   assert.match(ui.notices.join('\n'), /^ {2}Developer {10}Pipeline: implement · Team +anthropic\/claude-x, thinking high$/m);
   assert.match(ui.notices.join('\n'), /^ {2}QA Tester {10}Pipeline: review · Team +Automatic \(no account signed in\)$/m);
+});
+
+test('an open session notices repairs, rechecks manual choices and keeps one chat through switches', async t => {
+  const f = fixture(t), ui = fakeUi();
+  let reason = 'repair needed', checks = 0;
+  const s = open(f, { pipelineCheck() { checks++; return reason; } });
+  await s.submit('Implement this feature', ui);
+  const chat = s.state.chat.id;
+  assert.equal(s.state.engine, 'team');
+  reason = null;
+  await s.submit('Implement this feature', ui);
+  assert.equal(s.state.engine, 'pipeline');
+  assert.equal(s.state.unavailable, null);
+  await s.submit('/pipeline', ui);
+  reason = 'missing engine';
+  await s.submit('Update the help', ui);
+  assert.match(ui.notices.at(-1), /missing engine/);
+  assert.equal(ui.runs.length, 2, 'never silently substitute Team for an explicit choice');
+  assert.equal(s.state.unavailable, reason);
+  reason = null;
+  await s.submit('Update the help', ui);
+  assert.equal(s.state.chat.id, chat);
+  assert.deepEqual(ui.runs.map(argv => argv[0]), ['run', 'pipeline', 'pipeline']);
+  await s.submit('/team', ui);
+  const last = checks;
+  await s.submit('Implement a feature', ui);
+  assert.equal(checks, last);
+  await s.submit('/auto', ui);
+  reason = 'missing engine';
+  await s.submit('/new', ui);
+  assert.equal(s.state.unavailable, reason);
+  assert.equal(s.state.engine, 'team');
+  reason = null;
+  await s.submit('/pipeline', ui);
+  assert.equal(s.state.unavailable, null);
+  assert.equal(s.state.engine, 'pipeline');
 });

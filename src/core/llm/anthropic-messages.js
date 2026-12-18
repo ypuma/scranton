@@ -1,3 +1,4 @@
+import { portableHistory } from './history.js';
 import { count, textContent } from './stream.js';
 import { protocolError, streamError, incompleteStream } from './errors.js';
 
@@ -7,7 +8,7 @@ export function anthropicRequest(model, context, options, auth) {
   const oauth = auth.type === 'oauth';
   const name = n => oauth ? names.get(n.toLowerCase()) ?? n : n;
   const messages = [];
-  for (const message of context.messages) {
+  for (const message of portableHistory(context.messages, model)) {
     let role, content;
     if (message.role === 'toolResult') {
       role = 'user'; content = [{ type: 'tool_result', tool_use_id: message.toolCallId, content: textContent(message.content), is_error: !!message.isError }];
@@ -15,12 +16,13 @@ export function anthropicRequest(model, context, options, auth) {
       role = 'user'; content = [{ type: 'text', text: textContent(message.content) }];
     } else {
       role = 'assistant'; content = message.content.flatMap(block => {
-        if (block.type === 'text') return [{ type: 'text', text: block.text }];
+        if (block.type === 'text' && block.text) return [{ type: 'text', text: block.text }];
         if (block.type === 'toolCall') return [{ type: 'tool_use', id: block.id, name: name(block.name), input: block.arguments }];
         if (block.type === 'thinking' && block.thinkingSignature && message.provider === model.provider && message.model === model.id) return [block.redacted ? { type: 'redacted_thinking', data: block.thinkingSignature } : { type: 'thinking', thinking: block.thinking, signature: block.thinkingSignature }];
         return [];
       });
     }
+    if (!content.length || (message.role === 'user' && !content[0].text)) continue;
     if (messages.at(-1)?.role === role) messages.at(-1).content.push(...content);
     else messages.push({ role, content });
   }
@@ -29,7 +31,7 @@ export function anthropicRequest(model, context, options, auth) {
   const system = [...(oauth ? ["You are Claude Code, Anthropic's official CLI for Claude."] : []), ...(context.systemPrompt ? [context.systemPrompt] : [])];
   if (system.length) body.system = system.map(text => ({ type: 'text', text, cache_control }));
   const thinking = model.reasoning && (options.reasoning ?? 'off') !== 'off';
-  const betas = [...(oauth ? ['claude-code-20250219', 'oauth-2025-04-20'] : []), ...(context.tools?.length ? ['fine-grained-tool-streaming-2025-05-14'] : [])];
+  const betas = oauth ? ['claude-code-20250219', 'oauth-2025-04-20'] : [];
   if (model.reasoning) {
     if (thinking || model.thinkingLevelMap?.off === null) {
       if (model.adaptiveThinking) {
@@ -65,17 +67,22 @@ export async function* anthropicEvents(events, blocks, output, context, env) {
       else if (b.type === 'thinking' || b.type === 'redacted_thinking') {
         yield blocks.start(event.index, { type: 'thinking', thinking: '', thinkingSignature: b.signature ?? b.data ?? '', ...(b.type === 'redacted_thinking' ? { redacted: true } : {}) });
         if (b.thinking) yield blocks.delta(event.index, b.thinking);
-      } else if (b.type === 'tool_use') yield blocks.start(event.index, { type: 'toolCall', id: b.id, name: context.tools?.find(t => t.name.toLowerCase() === b.name.toLowerCase())?.name ?? b.name, arguments: b.input ?? {} });
+      } else if (b.type === 'tool_use') yield blocks.start(event.index, { type: 'toolCall', id: b.id, name: context.tools?.find(t => t.name.toLowerCase() === b.name?.toLowerCase())?.name ?? b.name, arguments: b.input ?? {} });
       else throw protocolError('Unsupported content block');
     } else if (event.type === 'content_block_delta') {
       const d = event.delta;
-      if (d.type === 'signature_delta') blocks.get(event.index).thinkingSignature += d.signature;
-      else if (['text_delta', 'thinking_delta', 'input_json_delta'].includes(d.type)) yield blocks.delta(event.index, d.text ?? d.thinking ?? d.partial_json);
-    } else if (event.type === 'content_block_stop') yield blocks.end(event.index);
+      if (d.type === 'signature_delta') {
+        const block = blocks.get(event.index);
+        if (block.type !== 'thinking' || typeof d.signature !== 'string') throw protocolError('Invalid signature delta');
+        block.thinkingSignature += d.signature;
+      } else if (d.type === 'input_json_delta') yield blocks.delta(event.index, d.partial_json, 'toolCall');
+      else if (d.type === 'text_delta') yield blocks.delta(event.index, d.text, 'text');
+      else if (d.type === 'thinking_delta') yield blocks.delta(event.index, d.thinking, 'thinking');
+    } else if (event.type === 'content_block_stop') yield* blocks.end(event.index);
     else if (event.type === 'message_delta') { usage(event.usage); reason = event.delta?.stop_reason ?? reason; }
     else if (event.type === 'message_stop') { stopped = true; break; }
   }
   if (!stopped || blocks.open.size) throw incompleteStream('Incomplete Anthropic stream');
-  output.stopReason = reason === 'max_tokens' ? 'length' : reason === 'tool_use' ? 'toolUse' : ['end_turn', 'stop_sequence', 'pause_turn'].includes(reason) ? 'stop' : 'error';
+  output.stopReason = ['max_tokens', 'model_context_window_exceeded'].includes(reason) ? 'length' : reason === 'tool_use' ? 'toolUse' : ['end_turn', 'stop_sequence', 'pause_turn'].includes(reason) ? 'stop' : 'error';
   if (output.stopReason === 'error') throw protocolError('Anthropic stop reason rejected');
 }

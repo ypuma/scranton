@@ -178,9 +178,9 @@ test('Automatic selection is checkpointed in a real workflow', async t => {
 
 test('compaction overflow removes oldest history and retries as a new durable step', async t => {
   const s = await setup(t, [
-    { text: '[TASK_COMPLETE]', usage: { input: 100 } },
+    { toolCalls: [call('read', { path: 'absent' })], usage: { input: 100 } },
     { error: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400 } },
-    { text: 'summary' },
+    { text: 'summary' }, { text: '[TASK_COMPLETE]' },
   ], { compactTokenLimit: 50 });
   assert.equal((await s.start().done).ok, true);
   assert.equal(s.llm.calls[1].context.messages.length - 1, s.llm.calls[2].context.messages.length);
@@ -302,4 +302,36 @@ test('default process runtime stores workflows under the Hive and supports multi
   const two = startAgent({ ...common, instanceId: 'two' }); assert.equal((await two.done).ok, true);
   assert.ok((await fs.stat(path.join(dir, 'dbos.sqlite'))).size > 0);
   assert.equal(common.llm.calls.length, 2);
+});
+
+test('pending workflow versions change with execution adapters but ignore display and documentation', async t => {
+  const read = fs.readFile, version = await agentAppVersion();
+  let changed;
+  t.mock.method(fs, 'readFile', async (file, ...args) => {
+    const value = await read(file, ...args);
+    return String(file).endsWith(path.normalize(changed)) ? Buffer.concat([value, Buffer.from('\n')]) : value;
+  });
+  for (changed of ['tools/search.js', 'agent/workflow.js', 'durable/sqlite.js', 'llm/stream.js', 'llm/models.json',
+    'sandbox-native/seatbelt.js', 'sandbox-docker/command.js', 'core/process-tree.js', 'core/access.js',
+    'core/diagnostic-secrets.js', 'core/redact.js', 'core/util.js', 'core/keywords.js', 'core/usage.js', 'core/workflow.js',
+    'credentials/environment.js', 'antigravity/oauth.js']) {
+    assert.notEqual(await agentAppVersion(), version, changed);
+  }
+  for (changed of ['agent/README.md', 'visualizer/public/styles.css']) assert.equal(await agentAppVersion(), version);
+});
+
+test('Team shell commits retain the configured author without forwarding unrelated auth', { skip: process.platform === 'win32' }, async t => {
+  const command = 'test -z "$GIT_AUTHOR_TOKEN$SSH_AUTH_SOCK$OAUTH_CLIENT" && git init -q repo && cd repo && git commit -q --allow-empty -m fixture && git log -1 --format="%an|%ae|%cn|%ce" > ../identity';
+  const s = await setup(t, [{ toolCalls: [call('bash', { command })] }, { text: '[TASK_COMPLETE]' }], {
+    agentConfig: { tools: ['bash'] },
+    extraEnv: {
+      GIT_AUTHOR_NAME: 'Local Writer', GIT_AUTHOR_EMAIL: 'writer@localhost',
+      GIT_COMMITTER_NAME: 'Local Committer', GIT_COMMITTER_EMAIL: 'committer@localhost',
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_TOKEN: 'synthetic', SSH_AUTH_SOCK: 'synthetic', OAUTH_CLIENT: 'synthetic',
+    },
+  });
+  const run = await s.start().done;
+  assert.equal(run.ok, true);
+  assert.equal((await fs.readFile(path.join(s.dir, 'identity'), 'utf8')).trim(), 'Local Writer|writer@localhost|Local Committer|committer@localhost');
 });

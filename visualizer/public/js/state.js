@@ -1,6 +1,9 @@
 // Pure reducer: Contract v1 events -> dashboard view model.
 // No DOM, so Node can import it for tests.
+import { projectChanges } from './project-changes.js';
 import { formatDuration, formatTokens, stripBidi } from './format.js';
+
+import { matchResult, tracked, toolRef, resultLabel, resultTone, UNKNOWN_RESULT } from './tool-results.js';
 
 export const AGENT_IDS = ['michael', 'dwight', 'oscar', 'hank', 'angela'];
 export const PARTICIPANTS = [...AGENT_IDS, 'human'];
@@ -41,9 +44,8 @@ export const FAILURE_TEXT_MAX = 2000;
 // points the usage series keeps.
 export const TOUCHED_MAX = 8;
 export const USAGE_POINTS_MAX = 120;
-// The paths of the files a run wrote that are kept, newest last, as many as the log keeps rows: a path that fell out
-// of them and is written again counts once more.
 export const WRITTEN_MAX = LOG_SIZE;
+export const WRITTEN_LIMIT = 50_000;
 const FILE_TOOLS = { read: 'read', write: 'write', edit: 'edit' };
 const SHELL_TOOLS = new Set(['bash', 'powershell']);
 // Instance states after which nothing is delivered any more (the control route's list, plus the view-only
@@ -398,7 +400,7 @@ export function createState() {
     usage: freshUsage(),
     // per instance: the agent_usage deltas folded since its last agent_finished
     usagePending: {},
-    // the files the run's agents wrote or edited (writtenFile): how many, each once, and the last WRITTEN_MAX of them
+    // the files the run's agents wrote or edited (writtenFile): how many distinct displayed names, and the last WRITTEN_MAX of them
     written: [],
     writtenCount: 0,
     // null: not reported (a run from before the permission modes)
@@ -434,19 +436,24 @@ function scrub(v) {
   return v;
 }
 
-export function reduce(state, raw) {
-  const event = scrub(raw);
+// The root is private to this event. Branches are copied at the write site.
+function append(state, event, sharedLog) {
   const kind = classify(state, event);
   if (kind === 'invalid' || kind === 'stale') return state;
-  const s = structuredClone(kind === 'reset' ? createState() : state);
+  const s = kind === 'reset' ? createState() : { ...state };
   s.runId = event.runId;
   s.lastSeq = event.seq;
   if (typeof event.ts === 'string') s.updatedAt = event.ts;
   if (!KNOWN_TYPES.has(event.type)) return s;
   s.applied += 1;
+  if (event.type === 'agent_tool' && tracked(event)) {
+    const owner = own(s.instances, event.instanceId) ?? own(s.agents, event.agent);
+    if (owner?.lastTool?.toolCallId === event.toolCallId) return s;
+  }
   apply(s, event);
   const line = describe(event, s);
   if (line) {
+    if (s.log === sharedLog) s.log = s.log.slice();
     s.log.push({
       seq: event.seq,
       ts: event.ts ?? null,
@@ -460,15 +467,30 @@ export function reduce(state, raw) {
   return s;
 }
 
-export function reduceAll(events, state = createState()) {
-  return events.reduce(reduce, state);
+export function reduce(state, raw) {
+  return append(state, scrub(raw), state.log);
 }
+
+// Share the cleaned event with secondary views. Control still observes each event synchronously.
+export function receive(state, raw) {
+  const event = scrub(raw);
+  return { event, state: append(state, event, state.log) };
+}
+
+export function reduceAll(events, state = createState()) {
+  // A batch exposes no intermediate snapshots. Own its log on the first write.
+  const sharedLog = state.log;
+  for (const event of events) state = append(state, scrub(event), sharedLog);
+  return state;
+}
+
+export const automaticDecision = e => e.by === 'policy' || e.by === 'unattended';
 
 function sourceOf(e) {
   if (e.type === 'hive_write' || e.type === 'chat_message') return e.from ?? 'orchestrator';
   // the fallback summary is the orchestrator's own
   if (e.type === 'run_reply') return typeof e.from === 'string' && e.from !== 'system' ? e.from : 'orchestrator';
-  if (e.type === 'hitl_response') return 'human';
+  if (e.type === 'hitl_response') return automaticDecision(e) ? 'orchestrator' : 'human';
   return (typeof e.instanceId === 'string' && e.instanceId) || (e.agent ?? 'orchestrator');
 }
 
@@ -477,18 +499,17 @@ function sourceOf(e) {
 function instanceOf(s, e, { create = true } = {}) {
   const id = typeof e.instanceId === 'string' && e.instanceId ? e.instanceId : null;
   if (!id) return null;
-  if (!Object.hasOwn(s.instances, id)) {
-    if (!create) return null;
-    s.instances[id] = freshInstance(id, e.agent, e.milestoneId, s);
-  }
-  const inst = s.instances[id];
+  const previous = own(s.instances, id);
+  if (!previous && !create) return null;
+  const inst = previous ? { ...previous } : freshInstance(id, e.agent, e.milestoneId, s);
+  s.instances = { ...s.instances, [id]: inst };
   if (typeof e.sessionId === 'string' && e.sessionId) inst.sessionId = e.sessionId;
   inst.seq = e.seq;
   return inst;
 }
 
 function addActive(s, id) {
-  if (!s.activeMilestoneIds.includes(id)) s.activeMilestoneIds.push(id);
+  if (!s.activeMilestoneIds.includes(id)) s.activeMilestoneIds = [...s.activeMilestoneIds, id];
 }
 
 function boundText(v) {
@@ -498,6 +519,20 @@ function boundText(v) {
 
 function milestone(s, id) {
   return s.milestones.find((m) => m.id === id) ?? null;
+}
+
+function editMilestone(s, id) {
+  const index = s.milestones.findIndex(m => m.id === id);
+  if (index < 0) return null;
+  s.milestones = s.milestones.slice();
+  const item = { ...s.milestones[index] };
+  s.milestones[index] = item;
+  return item;
+}
+
+function markRead(s, id) {
+  const mailbox = own(s.mailboxes, id);
+  if (mailbox) s.mailboxes = { ...s.mailboxes, [id]: { ...mailbox, read: true } };
 }
 
 function freshMilestone(id, title) {
@@ -560,7 +595,7 @@ function apply(s, e) {
       break;
 
     case 'access_request': {
-      const list = (s.access ??= []);
+      const list = s.access = [...(s.access ?? [])];
       const instanceId = text(e.instanceId) || null;
       list.push({
         key: `seq-${e.seq}`, instanceId, agent: text(e.agent) || (instanceId ? roleOf(instanceId, s) : null) || null,
@@ -574,12 +609,16 @@ function apply(s, e) {
 
     case 'access_decision': {
       if (e.decision !== 'granted' && e.decision !== 'denied') break;
-      const list = (s.access ??= []);
+      const list = s.access = [...(s.access ?? [])];
       const instanceId = text(e.instanceId) || null;
       const path = text(e.path);
       // the request it answers; a decision taken without one (an order granted at once) stands on its own
-      let r = list.findLast((x) => x.status === 'pending' && x.instanceId === instanceId && x.path === path);
-      if (!r) {
+      const at = list.findLastIndex(x => x.status === 'pending' && x.instanceId === instanceId && x.path === path);
+      let r;
+      if (at >= 0) {
+        r = { ...list[at] };
+        list[at] = r;
+      } else {
         r = {
           key: `seq-${e.seq}`, instanceId, agent: instanceId ? roleOf(instanceId, s) ?? null : null, path,
           mode: ACCESS_MODES.includes(e.mode) ? e.mode : 'read', reason: '', protected: null, seq: e.seq,
@@ -601,7 +640,7 @@ function apply(s, e) {
     case 'outside_write': {
       const path = text(e.path);
       if (!path) break;
-      const list = (s.outsideWrites ??= []);
+      const list = s.outsideWrites = [...(s.outsideWrites ?? [])];
       const at = list.findIndex((w) => w.path === path);
       if (at >= 0) list.splice(at, 1);
       else s.outsideWriteCount = (Number.isInteger(s.outsideWriteCount) ? s.outsideWriteCount : list.length) + 1;
@@ -612,7 +651,7 @@ function apply(s, e) {
 
     case 'plan_ready': {
       // A lead-mode revision keeps what persisting milestones have run so far; the first plan starts fresh.
-      const kept = posInt(e.revision) ? new Map(s.milestones.map((m) => [m.id, m])) : new Map();
+      const kept = posInt(e.revision) ? new Map(s.milestones.map((m) => [m.id, { ...m }])) : new Map();
       s.milestones = (Array.isArray(e.milestones) ? e.milestones : []).map((m) => Object.assign(kept.get(String(m.id)) ?? freshMilestone(m.id, m.title), {
         title: String(m.title ?? m.id),
         description: String(m.description ?? ''),
@@ -627,6 +666,7 @@ function apply(s, e) {
     case 'instance_started': {
       const inst = instanceOf(s, { ...e, instanceId: e.instanceId ?? e.id });
       if (!inst) break;
+      endPending(s, inst);
       if (knownRole(s, e.agent)) inst.agent = e.agent;
       if (e.milestoneId !== undefined) inst.milestoneId = e.milestoneId ?? null;
       inst.worktree = normalizeWorktree(e.worktree, s.workspace);
@@ -649,28 +689,31 @@ function apply(s, e) {
         delivery: DELIVERIES.includes(e.delivery) ? e.delivery : 'queued',
         reason: text(e.reason) || null,
       };
-      const known = s.chat.find((c) => c.id === id);
-      if (known) Object.assign(known, entry, keeps(known, entry.delivery) ? { delivery: known.delivery, reason: known.reason } : {});
-      else s.chat.push(entry);
+      const at = s.chat.findIndex(c => c.id === id);
+      const known = s.chat[at];
+      s.chat = s.chat.slice();
+      if (known) {
+        s.chat[at] = { ...known, ...entry, ...(keeps(known, entry.delivery) ? { delivery: known.delivery, reason: known.reason } : {}) };
+      } else s.chat.push(entry);
       if (s.chat.length > CHAT_SIZE) s.chat.splice(0, s.chat.length - CHAT_SIZE);
       break;
     }
 
     case 'chat_delivery': {
-      const c = s.chat.find((x) => x.id === e.id);
+      const at = s.chat.findIndex(x => x.id === e.id);
+      const c = s.chat[at];
       // delivered and rejected are final; a late queued echo must not undo them or an unknown outcome
       if (!c || !DELIVERIES.includes(e.delivery) || keeps(c, e.delivery)) break;
-      c.delivery = e.delivery;
-      c.reason = text(e.reason) || null;
-      c.settledAt = e.ts ?? null;
+      s.chat = s.chat.slice();
+      s.chat[at] = { ...c, delivery: e.delivery, reason: text(e.reason) || null, settledAt: e.ts ?? null };
       break;
     }
 
     case 'milestone_started': {
-      let m = milestone(s, e.milestoneId);
+      let m = editMilestone(s, e.milestoneId);
       if (!m) {
         m = freshMilestone(e.milestoneId, e.title);
-        s.milestones.push(m);
+        s.milestones = [...s.milestones, m];
       }
       m.status = 'active';
       m.cycles = Math.max(m.cycles, 1);
@@ -691,7 +734,7 @@ function apply(s, e) {
     }
 
     case 'milestone_integrated': {
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       if (m) m.integrated = true;
       break;
     }
@@ -700,6 +743,7 @@ function apply(s, e) {
       // instance mailboxes (dwight-m2/inbox.md) are shown under their role
       const box = PARTICIPANTS.includes(e.to) ? e.to : roleOf(e.to, s);
       if (box) {
+        s.mailboxes = { ...s.mailboxes };
         s.mailboxes[box] = {
           from: e.from, to: e.to, kind: e.kind, summary: e.summary ?? '', file: e.file ?? '', seq: e.seq, ts: e.ts ?? null, read: false,
           // hive_write.instanceId names the recipient instance whose inbox was written
@@ -711,13 +755,23 @@ function apply(s, e) {
 
     case 'agent_status': {
       const inst = instanceOf(s, e);
+      const role = agentOf(s, e.agent);
+      if (e.toolResult) {
+        const last = inst?.lastTool ?? role?.lastTool;
+        const result = matchResult(last, e);
+        if (result) {
+          if (inst) settleTool(s, inst, result);
+          if (role?.lastTool?.seq === last.seq) settleTool(s, role, result);
+          if (result.outcome === 'ok' && ['write', 'edit'].includes(last.tool) && last.targetFile) noteWritten(s, last.targetFile);
+        }
+      }
       if (inst) {
         inst.status = e.status;
         inst.activity = e.activity ?? '';
         inst.updatedAt = e.ts ?? null;
         if (e.status !== 'working') inst.tool = null;
       }
-      const a = agentOf(s, e.agent);
+      const a = role;
       if (!a) break;
       a.status = e.status;
       a.activity = e.activity ?? '';
@@ -737,7 +791,7 @@ function apply(s, e) {
         if (!s.cycleOpen && s.currentMilestoneId) {
           s.cycle += 1;
           s.cycleOpen = true;
-          const m = milestone(s, s.currentMilestoneId);
+          const m = editMilestone(s, s.currentMilestoneId);
           if (m) {
             m.cycles = Math.max(m.cycles, s.cycle);
             m.cycleOpen = true;
@@ -745,7 +799,7 @@ function apply(s, e) {
         }
       } else {
         // a parallel lane that is not the scalar current milestone counts its own cycles
-        const m = milestone(s, lane);
+        const m = editMilestone(s, lane);
         if (m && m.status === 'active' && !m.cycleOpen) {
           m.cycles += 1;
           m.cycleOpen = true;
@@ -755,14 +809,15 @@ function apply(s, e) {
     }
 
     case 'agent_tool': {
-      const call = toolCall(e);
-      const inst = instanceOf(s, e, { create: false });
+      const call = { ...toolCall(e), ...toolRef(e) };
+      const inst = instanceOf(s, e, { create: tracked(call) });
+      endPending(s, inst);
       for (const x of [inst, agentOf(s, e.agent)]) {
         if (!x) continue;
         x.tool = { ...call, startedAt: e.ts ?? null };
         x.lastTool = { ...call, ts: e.ts ?? null };
         x.updatedAt = e.ts ?? null;
-        touch(x, call, e.ts ?? null);
+        if (!tracked(call)) touch(x, call, e.ts ?? null);
       }
       const file = writtenFile(e);
       if (file) noteWritten(s, file);
@@ -773,10 +828,11 @@ function apply(s, e) {
       const d = usageDelta(e.usage);
       const key = pendingKey(e);
       const p = own(s.usagePending, key) ?? { input: 0, output: 0, cost: 0 };
-      s.usagePending[key] = { input: p.input + d.input, output: p.output + d.output, cost: p.cost + d.cost };
+      s.usagePending = { ...s.usagePending, [key]: { input: p.input + d.input, output: p.output + d.output, cost: p.cost + d.cost } };
+      prepareUsage(s, e.agent);
       addUsage(s.usage, e.agent, d, e.ts);
       // a stream from before milestoneId on agent_usage counts no milestone tokens
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       if (m) {
         m.tokens += d.input + d.output;
         if (m.progressCheck) m.progressCheck = { ...m.progressCheck, tokens: m.tokens };
@@ -789,10 +845,12 @@ function apply(s, e) {
     case 'agent_finished': {
       // Legacy JSON finishes omit instanceId; explicit ids only settle an existing lane.
       const inst = instanceOf(s, e, { create: false });
+      endPending(s, inst);
       if (inst) finishInto(inst, e);
       const delta = settleUsage(s, e);
       const a = agentOf(s, e.agent);
       if (!a) break;
+      if (a.lastTool?.instanceId === e.instanceId) endPending(s, a);
       a.lastKeyword = e.keyword ?? null;
       a.lastExitCode = Number.isInteger(e.exitCode) ? e.exitCode : null;
       a.tool = null;
@@ -806,17 +864,17 @@ function apply(s, e) {
         a.status = 'idle';
         a.activity = e.keyword ? `Finished: ${e.keyword}` : 'Idle';
       }
-      if (s.mailboxes[e.agent]) s.mailboxes[e.agent].read = true;
+      markRead(s, e.agent);
       if (Number.isInteger(e.cycle) && e.milestoneId === s.currentMilestoneId && e.cycle > s.cycle) {
         s.cycle = e.cycle;
-        const m = milestone(s, s.currentMilestoneId);
+        const m = editMilestone(s, s.currentMilestoneId);
         if (m) m.cycles = Math.max(m.cycles, e.cycle);
       }
       break;
     }
 
     case 'cycle_result': {
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       if (m) {
         if (Number.isInteger(e.cycle)) m.cycles = Math.max(m.cycles, e.cycle);
         m.lastReason = e.reason ?? null;
@@ -843,8 +901,8 @@ function apply(s, e) {
         seq: e.seq,
         ts: e.ts ?? null,
       };
-      s.gates[e.agent] = g;
-      const m = milestone(s, g.milestoneId);
+      s.gates = { ...s.gates, [e.agent]: g };
+      const m = editMilestone(s, g.milestoneId);
       if (m) m.gates = { ...m.gates, [e.agent]: g };
       // a serial run names an instance without having lanes
       const inst = instanceOf(s, e, { create: false });
@@ -853,7 +911,7 @@ function apply(s, e) {
     }
 
     case 'progress_check': {
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       const c = progressCheckOf(e);
       if (!m || !c) break;
       m.progressCheck = c;
@@ -864,7 +922,7 @@ function apply(s, e) {
     }
 
     case 'circuit_breaker': {
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       if (m && e.state !== 'reset' && count(e.tokens) !== null) m.tokens = e.tokens;
       if (Number.isInteger(e.maxFailedCycles) && e.maxFailedCycles > 0) s.maxFailedCycles = e.maxFailedCycles;
       if (Number.isInteger(e.failedCycles)) s.failedCycles = e.failedCycles;
@@ -876,7 +934,8 @@ function apply(s, e) {
       } else if (e.state === 'reset') {
         s.breaker = 'closed';
         s.trip = null;
-        for (const x of s.milestones) if (!e.milestoneId || x.id === e.milestoneId) x.trip = null;
+        if (m) m.trip = null;
+        if (!e.milestoneId) s.milestones = s.milestones.map(x => x === m ? x : { ...x, trip: null });
         // like src/core/state.js: the reset drops the check, and its tokens count only next to stalledCycles
         if (m) {
           m.progressCheck = null;
@@ -896,21 +955,21 @@ function apply(s, e) {
     // skip and [BLOCKED]/infra pauses do not always come with a reset.
     case 'hitl_response': {
       // feedback or retry starts the milestone's count again: the last check is dropped and the token window is 0
-      const m = milestone(s, e.milestoneId ?? s.hitl?.milestoneId);
+      const m = editMilestone(s, e.milestoneId ?? s.hitl?.milestoneId);
       if (m && (e.decision === 'feedback' || e.decision === 'retry')) {
         m.progressCheck = null;
         m.tokens = 0;
       }
       if (m) m.trip = null;
       s.hitl = null;
-      if (s.mailboxes.human) s.mailboxes.human.read = true;
+      markRead(s, 'human');
       s.lastDecision = { decision: e.decision, feedback: e.feedback ?? null };
       if (s.status === 'paused') s.status = 'running';
       break;
     }
 
     case 'milestone_finished': {
-      const m = milestone(s, e.milestoneId);
+      const m = editMilestone(s, e.milestoneId);
       if (m) {
         m.status = e.status;
         m.cycleOpen = false;
@@ -921,10 +980,11 @@ function apply(s, e) {
       }
       s.activeMilestoneIds = s.activeMilestoneIds.filter((id) => id !== e.milestoneId);
       // the milestone is over for every lane, a failed one too; its error text stays as the lane's activity
-      for (const i of Object.values(s.instances)) {
+      s.instances = { ...s.instances };
+      for (const [id, i] of Object.entries(s.instances)) {
         if (i.milestoneId === e.milestoneId) {
-          i.status = 'done';
-          i.tool = null;
+          s.instances[id] = { ...i, status: 'done', tool: null };
+          endPending(s, s.instances[id]);
         }
       }
       if (e.milestoneId === s.currentMilestoneId || !s.currentMilestoneId) {
@@ -947,6 +1007,7 @@ function apply(s, e) {
       break;
 
     case 'run_finished':
+      if (e.integrated) s.integrated = projectChanges(e.integrated);
       s.status = RUN_STATUS_BY_RESULT[e.status] ?? 'finished';
       s.result = e.status ?? null;
       s.summary = e.summary ?? null;
@@ -955,17 +1016,17 @@ function apply(s, e) {
       s.cycleOpen = false;
       closeBreaker(s);
       // A finished run has nobody working or waiting any more; real errors stay on their cards.
-      for (const a of Object.values(s.agents)) {
+      s.agents = { ...s.agents };
+      for (const [id, a] of Object.entries(s.agents)) {
         if (a.status !== 'done' && a.status !== 'error' && a.status !== 'idle') {
-          a.status = 'idle';
-          a.tool = null;
+          s.agents[id] = { ...a, status: 'idle', tool: null };
         }
       }
-      for (const i of Object.values(s.instances)) {
-        if (i.status === 'error') continue;
-        i.status = 'done';
-        i.tool = null;
+      s.instances = { ...s.instances };
+      for (const [id, i] of Object.entries(s.instances)) {
+        if (i.status !== 'error') s.instances[id] = { ...i, status: 'done', tool: null };
       }
+      finishTools(s);
       s.activeMilestoneIds = [];
       s.currentMilestoneId = null;
       break;
@@ -990,22 +1051,84 @@ function toolCall(e) {
 
 // The file an agent_tool event wrote or edited, '' for any other event. What "N files written" counts, in the run
 // rail and under the reply in the Chat view alike.
-export function writtenFile(e) {
-  if (e?.type !== 'agent_tool' || (e.tool !== 'write' && e.tool !== 'edit')) return '';
+export function writtenFile(e, result) {
+  if (e?.type !== 'agent_tool' || (tracked(e) && result?.outcome !== 'ok') || (e.tool !== 'write' && e.tool !== 'edit')) return '';
   return toolCall(e).targetFile ?? '';
 }
 
 // How many files the run's agents wrote, as "N files written" says it.
 export const countWritten = (s) => (Number.isInteger(s?.writtenCount) ? s.writtenCount : Array.isArray(s?.written) ? s.written.length : 0);
 
+// The last 500 names drive the UI. Count distinct published paths beyond
+// that window without copying a growing Set on every immutable update.
+// Full blocks of equal size merge like a binary carry. The growing block
+// is always new, so replay can branch from any earlier snapshot.
+const WRITE_BLOCK = WRITTEN_MAX / 4;
+
 function noteWritten(s, file) {
-  const count = countWritten(s);
-  const list = (s.written ??= []);
-  const at = list.lastIndexOf(file);
+  const prior = s.written ?? [];
+  const blocks = s.writtenBlocks;
+  const tail = s.writtenTail ?? [];
+  const indexed = blocks && (tail.includes(file) || blocks.some(block => block.has(file)));
+  const at = !blocks || indexed || s.writtenLimited ? prior.lastIndexOf(file) : -1;
+  if (at >= 0 && at === prior.length - 1) return;
+  const list = s.written = prior.slice(at < 0 && prior.length === WRITTEN_MAX ? 1 : 0);
   if (at >= 0) list.splice(at, 1);
-  s.writtenCount = at >= 0 ? count : count + 1;
   list.push(file);
-  if (list.length > WRITTEN_MAX) list.splice(0, list.length - WRITTEN_MAX);
+  if (at >= 0 || indexed || s.writtenLimited) return;
+  if (s.writtenCount >= WRITTEN_LIMIT) {
+    s.writtenLimited = true;
+    delete s.writtenBlocks;
+    delete s.writtenTail;
+    return;
+  }
+  s.writtenCount++;
+  if (!blocks) {
+    if (list.length === WRITTEN_MAX) s.writtenBlocks = [new Set(list)];
+    return;
+  }
+  const next = tail.slice();
+  next.push(file);
+  if (next.length < WRITE_BLOCK) {
+    s.writtenTail = next;
+    return;
+  }
+  const copy = blocks.slice();
+  const part = new Set(next);
+  while (copy.length && copy.at(-1).size === part.size) {
+    for (const name of copy.pop()) part.add(name);
+  }
+  copy.push(part);
+  s.writtenBlocks = copy;
+  s.writtenTail = [];
+}
+
+// Settle a request on its original line, even with other lanes interleaved.
+// When the row has aged out, the lane can still confirm a successful file operation.
+function settleTool(s, owner, result) {
+  const call = owner.lastTool;
+  owner.lastTool = { ...call, result };
+  if (result.outcome === 'ok') touch(owner, call, call.ts);
+  const at = s.log.findLastIndex(row => row.seq === call.seq);
+  if (at < 0 || s.log[at].result) return;
+  const row = s.log[at];
+  s.log = s.log.slice();
+  s.log[at] = { ...row, result, tone: resultTone(result), text: row.text + ' · ' + resultLabel(result) };
+}
+
+function endPending(s, owner) {
+  if (tracked(owner?.lastTool) && !owner.lastTool.result) settleTool(s, owner, UNKNOWN_RESULT);
+}
+
+function finishTools(s) {
+  for (const map of [s.instances, s.agents]) {
+    for (const [id, owner] of Object.entries(map)) {
+      if (tracked(owner.lastTool) && !owner.lastTool.result) {
+        map[id] = { ...owner };
+        endPending(s, map[id]);
+      }
+    }
+  }
 }
 
 // newest first, each path once
@@ -1024,11 +1147,20 @@ function usageDelta(u) {
 
 const pendingKey = (e) => text(e.instanceId) || text(e.agent) || '?';
 
+// addUsage is also a public in-place accumulator. Only the current total and
+// current agent can change. Published chart points are immutable.
+function prepareUsage(s, agent) {
+  const id = typeof agent === 'string' && agent ? agent : '?';
+  const byAgent = { ...s.usage.byAgent };
+  if (Object.hasOwn(byAgent, id)) byAgent[id] = { ...byAgent[id] };
+  s.usage = { ...s.usage, series: s.usage.series.slice(), byAgent };
+}
+
 // One delta { input, output, cost } into a usage object (changed in place): the totals, the agent's share and one
 // more cumulative point.
 export function addUsage(u, agent, d, ts, calls = 1) {
   const id = typeof agent === 'string' && agent ? agent : '?';
-  if (!Object.hasOwn(u.byAgent, id)) u.byAgent[id] = { input: 0, output: 0, cost: 0, tokens: 0, calls: 0 };
+  if (!Object.hasOwn(u.byAgent, id)) u.byAgent = { ...u.byAgent, [id]: { input: 0, output: 0, cost: 0, tokens: 0, calls: 0 } };
   for (const x of [u, u.byAgent[id]]) {
     x.input += d.input;
     x.output += d.output;
@@ -1052,14 +1184,24 @@ function settleUsage(s, e) {
   const pending = own(s.usagePending, key);
   const u = usageDelta(e.usage);
   const rest = Object.fromEntries(['input', 'output', 'cost'].map((k) => [k, Math.max(0, u[k] - (pending?.[k] ?? 0))]));
-  if (rest.input || rest.output || rest.cost) addUsage(s.usage, e.agent, rest, e.ts, pending ? 0 : 1);
-  delete s.usagePending[key];
+  if (rest.input || rest.output || rest.cost) {
+    prepareUsage(s, e.agent);
+    addUsage(s.usage, e.agent, rest, e.ts, pending ? 0 : 1);
+  }
+  if (pending) {
+    s.usagePending = { ...s.usagePending };
+    delete s.usagePending[key];
+  }
   return rest;
 }
 
 // an own role key only: an event naming 'constructor' must not reach the prototype
 function agentOf(s, id) {
-  return typeof id === 'string' && Object.hasOwn(s.agents, id) ? s.agents[id] : null;
+  const previous = own(s.agents, id);
+  if (!previous) return null;
+  const agent = { ...previous, totals: { ...previous.totals } };
+  s.agents = { ...s.agents, [id]: agent };
+  return agent;
 }
 
 function settled(c) {
@@ -1072,6 +1214,7 @@ function keeps(c, next) {
 }
 
 function finishInto(a, e) {
+  a.totals = { ...a.totals };
   a.lastKeyword = e.keyword ?? null;
   a.lastExitCode = Number.isInteger(e.exitCode) ? e.exitCode : null;
   a.tool = null;
@@ -1166,6 +1309,7 @@ const ONGOING = new Set(['thinking', 'working', 'waiting', 'blocked', 'starting'
 export function interruptedView(state, exit = {}) {
   if (!state?.runId || state.result) return state;
   const s = structuredClone(state);
+  finishTools(s);
   s.status = 'exited';
   s.exit = { at: exit.at ?? null, exitCode: Number.isInteger(exit.exitCode) ? exit.exitCode : null };
   // the clock stops when the process did
@@ -1366,7 +1510,7 @@ export function describe(e, state = null) {
     case 'outside_write':
       return { tone: 'warn', text: `Wrote outside the project, not covered by undo: ${clip(e.path, 240)}` };
     case 'hitl_response':
-      return { tone: 'warn', text: `Decision: ${e.decision}${e.feedback ? ` - ${clip(e.feedback, 120)}` : ''}` };
+      return { tone: 'warn', text: `${automaticDecision(e) ? 'Automatic decision' : 'Decision'}: ${e.decision}${e.feedback ? ` - ${clip(e.feedback, 120)}` : ''}` };
     case 'milestone_finished':
       return { tone: e.status === 'passed' ? 'good' : 'bad', text: `${e.milestoneId} ${e.status}${e.reason ? `: ${clip(e.reason, 140)}` : ''}` };
     case 'milestone_integrated':

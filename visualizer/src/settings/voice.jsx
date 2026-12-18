@@ -26,7 +26,7 @@ function Model({ m, pending, store, confirm }) {
         <>
           <ProgressBar label={`Download of ${m.label}`} value={p ?? 0} isIndeterminate={p === null} hasValueLabel={p !== null} />
           {p === null && <Text type="supporting">{sizeText(m.download.received)}</Text>}
-          <Button size="sm" label="Cancel" isDisabled={pending} onClick={() => store.cancel(m.id)} />
+          <Button size="sm" label="Cancel" isDisabled={pending} onClick={() => store.cancel(m.id, m.download)} />
         </>
       )}
       {m.installed && !m.download && (

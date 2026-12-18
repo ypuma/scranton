@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { pipelineChatAdapter } from '../../visualizer/public/js/chat-adapter-pipeline.js';
+import { currentQuestion, pipelineChatAdapter } from '../../visualizer/public/js/chat-adapter-pipeline.js';
 import { parseRunDoc, parseRunList } from '../../visualizer/public/js/pipeline-model.js';
 import { createChatView } from '../../visualizer/public/js/chat-view.js';
 import { installTree } from './fixtures/tree-dom.js';
@@ -81,4 +81,36 @@ test('hostile and overlong role/reply text remains bounded literal DOM text, nev
   assert.equal(list.querySelectorAll('img').length, 0);
   assert.equal(list.querySelectorAll('a').length, 0);
   assert.match(list.textContent, /<img src=x onerror=alert\(1\)>/);
+});
+
+test('a changed gate with the same digest prefix cannot reuse an old question or offer the wrong review', () => {
+  const digest = '3'.repeat(64), next = '3'.repeat(62) + 'ab';
+  for (const pending of [{ gate: 'delivery', digest }, { gate: 'plan', digest: next }]) {
+    const r = { runId: 'gate-a', status: { status: 'awaiting_approval', task: 'Ship', pending },
+      events: [event(1, 'gate_waiting', { gate: 'plan', digest })] };
+    const questions = entries(r).filter(x => x.kind === 'question');
+    assert.equal(questions.length, 2);
+    assert.equal(questions[0].tone, null);
+    assert.equal(questions[1].tone, 'warn');
+    assert.notEqual(questions[0].id, questions[1].id);
+    assert.match(questions[1].id, new RegExp(pending.gate));
+    assert.equal(currentQuestion(questions[0], r), false);
+    assert.equal(currentQuestion(questions[1], r), true);
+    assert.equal(currentQuestion(questions[1], { ...r, runId: 'earlier' }), false);
+    assert.equal(currentQuestion({ ...questions[1], id: 'ask-gate-a-4' }, r), false);
+    assert.equal(currentQuestion(questions[1], { ...r, status: { ...r.status, pending: null } }), false);
+  }
+});
+
+test('Pipeline demo review, decision and outcome identify the sample destination', () => {
+  const view = run(fixture.basic, {
+    status: { run_id: 'sample12', status: 'succeeded', simulated: true, task: 'Addition', delivery: { applied: true },
+      usage: { calls: 1, input_tokens: 512, output_tokens: 512, estimated_cost: 1 } },
+    events: [event(1, 'gate_waiting', { gate: 'delivery', digest: 'abc' }),
+      event(2, 'gate_decided', { gate: 'delivery', decision: 'approve', by: 'human' })],
+  });
+  const rows = entries(view);
+  for (const kind of ['question', 'human', 'reply']) assert.match(rows.find(x => x.kind === kind).text, /sample folder/);
+  assert.match(rows.at(-1).context, /Demo/);
+  assert.doesNotMatch(rows.at(-1).context, /tokens|\$/);
 });

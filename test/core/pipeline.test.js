@@ -190,3 +190,25 @@ test('native probe accepts bubblewrap only from a Linux engine, and only with it
   const wrongNetwork = await probePipelineNative(engine({ platform: 'linux', low: { ...mode('low'), check_network: 'allow' }, strict: mode('strict') }));
   assert.equal(wrongNetwork.modes.low.available, false);
 });
+
+test('native probe accepts Seatbelt only for macOS with offline checks and mode-specific setup', async t => {
+  const { probePipelineNative } = await import('../../src/core/pipeline-command.js');
+  const dir = fs.mkdtempSync(path.resolve('.scratch/pipeline-probe-mac-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const probe = async (platform, change = {}) => {
+    const file = path.join(dir, 'fixture.mjs');
+    const mode = windows_mode => ({ protocol: 1, available: true, backend: 'seatbelt', windows_mode,
+      check_network: 'none', setup_network_allowed: windows_mode === 'low', reason: null, ...change });
+    const native = { platform, low: mode('low'), strict: mode('strict') };
+    fs.writeFileSync(file, 'process.stdout.write(' + JSON.stringify(JSON.stringify({ native })) + ')');
+    return probePipelineNative({ argv: [process.execPath, file] });
+  };
+  const mac = await probe('darwin');
+  assert.equal(mac.available, true);
+  assert.deepEqual(mac.modes.low, { available: true, reason: null, backend: 'seatbelt', checkNetwork: 'none', setupNetworkAllowed: true });
+  assert.equal(mac.modes.strict.setupNetworkAllowed, false);
+  assert.equal((await probe('win32')).available, false);
+  assert.equal((await probe('linux')).available, false);
+  assert.equal((await probe('darwin', { check_network: 'allow' })).available, false);
+  assert.equal((await probe('darwin', { setup_network_allowed: true })).modes.strict.available, false);
+});

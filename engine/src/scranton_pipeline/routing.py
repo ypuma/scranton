@@ -104,7 +104,7 @@ def decision(route: Callable[[PipelineState], str | list[str]], state: PipelineS
     elif target == "run_lane":
         reason = "parallel_wave"
     elif route is after_merge:
-        reason = "wave_merged" if target == "verify" else "replan_requested"
+        reason = "wave_merged" if target == "verify" else "parallel_unavailable" if target == "select_step" else "replan_requested"
     elif route is after_verify and state.get("mode") == "integration" and state.get("feedback"):
         reason = "integration_failed"
     elif target == "replan":
@@ -115,6 +115,8 @@ def decision(route: Callable[[PipelineState], str | list[str]], state: PipelineS
         reason = "workspace_ready"
     elif target in ("plan_context", "implement_context"):
         reason = "need_context"
+    elif route is after_review and target == "review" and state.get("review_progress") and not state.get("feedback"):
+        reason = "review_page"
     elif target in ("plan", "implement", "review"):
         reason = {
             "after_plan": "output_invalid", "after_select": "all_steps_done",
@@ -135,7 +137,12 @@ def decision(route: Callable[[PipelineState], str | list[str]], state: PipelineS
     return target, reason
 
 
-def after_merge(state: PipelineState) -> Literal["finalize", "replan", "verify"]:
+def after_merge(state: PipelineState) -> Literal["finalize", "replan", "verify", "select_step"]:
     if state.get("failure") or state.get("outcome"):
         return "finalize"
-    return "replan" if state.get("replan_request") else "verify"
+    if state.get("replan_request"):
+        return "replan"
+    # If every copy became unavailable after dispatch, there is nothing to verify.
+    if state.get("serial_steps") and state.get("wave", {}).get("records") == []:
+        return "select_step"
+    return "verify"

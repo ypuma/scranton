@@ -17,6 +17,16 @@ Participants (`hive_write` from/to): the five agent ids plus `human`.
   offset 0); MUST skip lines that are not valid JSON (e.g. a partially written last line); MUST ignore
   unknown event types and unknown fields.
 
+The Team server reads only complete LF-terminated records. For live questions, Goal usage and sidebar summaries, it keeps bounded collections of derived values and byte offsets. It checks file identity, size and timestamps and verifies both ends of a previous prefix before consuming appended data. An unchanged poll reads no journal body. This assumes one append-only writer under the run lease. Replacing a journal or changing its size or timestamps triggers revalidation. The cache cannot identify arbitrary in-place edits made to the middle of a growing file. Reopening an interrupted run replays the complete prefix before trimming an unfinished tail. A failed append rolls back to its starting offset before retry. A failed rollback stops that recorder until recovery.
+
+Registry overviews retain short per-run summaries alongside file identities and timestamps.
+The Team cache allows up to 65,536 entries and 20 × 1,048,576 combined string units.
+The Pipeline cache allows up to 16,384 terminal entries and 6 × 1,048,576 units.
+Caps include path, fingerprint and fields, measured in UTF-16 code units. Object overhead is separate.
+Neither overview cache stores request, reply or tool output text. A completed project list retires
+absent entries. Interrupted scans preserve completed entries. Detailed histories, context
+construction and admission have their own reads. See [Registry coordination](CONTROL.md#registry-coordination).
+
 Every event: `{ "v": 1, "seq": <int, starts at 1, strictly increasing within a run>, "ts": "<ISO-8601 UTC>", "runId": "<string>", "type": "<type>" }` plus:
 
 | type | fields |
@@ -32,7 +42,7 @@ Every event: `{ "v": 1, "seq": <int, starts at 1, strictly increasing within a r
 | progress_check | milestoneId: string, cycle: number, verdict: "progress" \| "stalled", source: "rule" \| "michael", rule: "no_change" \| "repeat" \| null, reason: string (<=300 chars), changed: boolean \| null (unknown), stalledCycles: number, maxStalledCycles: number, tokens: number, tokenBudget: number |
 | circuit_breaker | milestoneId: string, state: "tripped" \| "reset", failedCycles: number, maxFailedCycles: number; when tripped also cause: "stalled" \| "budget" \| "limit", stalledCycles: number, maxStalledCycles: number, tokens: number, tokenBudget: number |
 | hitl_request | milestoneId: string \| null, reason: string, options: string[] |
-| hitl_response | milestoneId: string \| null, decision: "feedback" \| "retry" \| "skip" \| "abort", feedback?: string, by?: "policy" (additive: set when `--on-breaker abort\|skip` decided without a human) |
+| hitl_response | milestoneId: string \| null, decision: "feedback" \| "retry" \| "skip" \| "abort", feedback?: string, by?: "policy" \| "unattended" (additive, "policy" for `--on-breaker abort\|skip`, "unattended" for an automatic abort without a terminal) |
 | milestone_finished | milestoneId: string, status: "passed" \| "skipped" \| "failed" \| "aborted" |
 | run_finished | status: "success" \| "partial" \| "aborted" \| "failed", summary: string |
 | log | level: "info" \| "warn" \| "error", message: string |
@@ -189,7 +199,7 @@ A Registry project chat may contain both Team journals and Pipeline runs. The ch
 
 Real runs default to own agent workflows, private shadow worktrees and the Scranton OS sandbox. Explicit Docker (`scranton-tools:24-r2`) is tool-only; host requires explicit trust. No automatic installation/pull/build or silent host fallback. Demo uses the scripted provider and labels simulated host execution.
 
-- `run_started.execution`: `{maxParallel,isolation,sandbox:{mode,image,network},persistentSessions,maxReplans,simulated?}`. `simulated:true` is set only by the explicit scripted demo command; real trusted-host runs do not set it. The slot limit counts complete developer → QA → integration pipelines, not individual role invocations.
+- `run_started.execution`: `{maxParallel,isolation,sandbox:{mode,image,network},persistentSessions,maxReplans,simulated?}`. Only an explicit scripted demo sets `simulated:true`. If recovery must record a missing start before the worker reported any settings, the demo lease supplies only `execution: {simulated:true}`. Other execution settings are unknown. The slot limit counts complete developer → QA → integration pipelines, not individual role invocations.
 - `plan_ready.milestones[].dependsOn: string[]`. IDs are `m1` through `m7`. Omission means the previous milestone; explicit `[]` means independent. Unknown, duplicate and cyclic prerequisites are rejected. Only successful integration satisfies an edge. Skipped/rejected prerequisites yield `milestone_finished {status:"blocked",reason}` for dependents, without launching them.
 - Worktree mode, `maxParallel > 1`: Developer and gate messages of a milestone with unordered siblings carry a `## Parallel milestones` section naming them, because its checkout lacks their changes. When all milestones pass and no milestone transitively depends on every other one, the QA Tester (`angela`, if it is a gate) runs one integration check on a checkout of the integrated result: `hive_write {from:"michael",to:"angela",kind:"handoff",milestoneId:null,cycle:null}`, then a normal invocation with `milestoneId: null`. `[TEST_PASSED]` keeps `success` and logs `Integration check passed: ...`; any other outcome logs a warning and finishes `partial` with summary `All N milestones passed, but the integration check failed: <reason>` (or `could not run`). It fails only for what combining breaks (a failing test or a listed criterion); other findings are notes. The check never writes to the workspace and asks no human.
 - `instance_started {instanceId,agent,milestoneId,sessionId,worktree,sandbox}` announces each invocation. Planner ID is `michael`; milestone IDs are `dwight-m1`, `angela-m1`, etc. Session IDs are UUIDs and remain stable across retries of the same instance within a run. Each invocation is a workflow; canonical history persists in its durable history stream, not automatically across new invocations.
@@ -255,17 +265,21 @@ In conversation mode only, the Planner's staged system prompt appends a short ov
 
 ## Goal mode
 
-The optional `goal.expectedTests` array in chat metadata maps check IDs to exact Node test titles as `{id, name}`. The mapping applies to every attempt. In a final QA checklist, `testName` binds a claim to a passing title in the shell request cited by `testRun`. A configured title takes precedence, and a conflicting title blocks approval. The checkpoint records the chosen title and `testMatched`. Only an untruncated, recognized Node spec or TAP report can establish a match. Skipped and todo entries and enclosing suites do not count. A check can instead say `"inspection": true` without `testRun` or `testName` when no test is required. These fields are optional for earlier goals.
+The optional `goal.expectedTests` array in chat metadata maps check IDs to exact Node test titles as `{id, name}`. The mapping applies to every attempt. In a final QA checklist, `testName` binds a claim to a passing title in the shell request cited by `testRun`. A configured title takes precedence, and a conflicting title blocks approval. The checkpoint records the chosen title and `testMatched`. Only an untruncated, single Node test report with identifiable titles can establish a match. Use TAP whenever there are suites. A spec report can print the same lines for an empty suite and a passing test, even when the heading and pass counts agree. A spec report without suites must account for every passing title. Skipped entries, TODO entries and enclosing suites do not count. A check can instead say `"inspection": true` without `testRun` or `testName` when no test is required. These fields are optional for earlier goals.
+
+A later observed failure of the same named test invalidates a pass from an earlier shell in that verification. Cite a passing command after the failure. An unresolved named check still needs a title and shell evidence on the next attempt. An explicitly renamed test can replace an unconfigured title. The 30-check limit applies to each incoming report. Unresolved IDs survive omissions across reports, so a larger backlog may take several rounds to clear. A blocked or interrupted verifier does not reset the last failed checklist used to decide whether another automatic repair made progress.
 
 The registry records `goal.attemptLog` in claim order. Each entry starts with `runId`, `number` and `startedAt`. Finished entries include the outcome, recorded token and call counts, missing usage, outside writes and whether a backup was observed when known. `goal status --json` returns the resulting `history` in chronological order. A killed attempt can still be counted from its own journal. `historyMissing` counts older attempts whose identities are unavailable. A normal chat follow-up never fills a gap in the goal history. The [local dashboard](CONTROL.md#project-goal) reads the same snapshot. No new event types are needed for these fields.
 
 The goal checkpoint and the existing event stream serve different purposes. The outbox and `agent_finished.keyword` preserve the agent's original answer. In goal mode, the orchestrator reviews that answer before advancing. A rejected pass emits a warning through `log`. For staged gates, `gate_result` records the effective verdict. Follow `cycle_result`, `milestone_finished` and ultimately `run_finished` for the outcome. An agent's pass keyword alone cannot establish that a milestone was integrated or a goal completed.
 
-The checker accepts a report with a single verdict on its own final line. It reads up to 30 unique checks across fenced JSON or unlabelled blocks containing a `checks` array. It also recognizes a trailing JSON object starting with the `checks` property on its own line. Each check has an `id`, a `status` of `passed`, `failed` or `blocked`, and nonempty string `evidence`. Failed checks override a pass with the role's failure keyword. A blocker, invalid checklist or omitted unresolved ID overrides a pass with `BLOCKED`. The checkpoint keeps unresolved IDs separately per milestone and gate and in the final QA report. A later plain text pass cannot clear those IDs. This adds no new event fields.
+The checker accepts a report with a single verdict on its own final line. It reads up to 30 unique checks across fenced JSON or unlabelled blocks containing a `checks` array. It also recognizes unfenced JSON objects starting on a new line with the `checks` property, including before code examples and between paragraphs. Each check has an `id`, a `status` of `passed`, `failed` or `blocked`, and nonempty string `evidence`. Failed checks override a pass with the role's failure keyword. A blocker, invalid checklist or omitted unresolved ID overrides a pass with `BLOCKED`. The checkpoint keeps unresolved IDs separately per milestone and gate and in the final QA report. A later plain text pass cannot clear those IDs. This adds no new event fields.
 
 Each CLI goal attempt is a Team run with its own run ID in the goal’s chat Hive. The goal retains the plan, gate evidence, findings, and the last meaningful progress in `control/goal-progress.json`, outside the event contract. When the saved evidence matches the workspace and gate policy, reused milestones emit `milestone_finished` with `status:"passed"` and a reason, without launching another agent. Resumed or changed deliveries go through the configured gates before integration. Following the last passed milestone, a `hive_write` handoff asks the QA Tester to verify the integrated project against the complete saved objective. This includes single-milestone runs. The final `agent_finished` for `angela` has no milestone ID. A passing verdict allows `run_finished.status` to be `success`; a failed, blocked or missing final verdict produces `partial`. An interrupted run can reuse a saved final verdict for the identical verified snapshot. Interruptions use the existing abort path.
 
 The checkpoint's optional `finalQA.shell` summarizes the final verifier's shell tool requests. It counts `ok`, `error` and `unknown` outcomes, marks scripted runs and keeps the last ten references in `recent`. Each reference contains `seq` from an `agent_tool` event in `finalQA.runId`, `tool`, `status` and a numeric `exitCode` when available. It includes no command text or output. A reference with `truncated: true` can still show counts from the end of the output, but cannot establish a test title. A tool request can fail before process launch. When the output contains one consistent Node spec or TAP summary, `tests` records `total`, `passed`, `failed`, `cancelled`, `skipped` and `todo` counts. An absent summary means the count is unknown.
+
+The optional `testReport` gives the reason a command needs closer inspection. `multiple` means several summaries, and `untyped` means ambiguous titles. Neither can establish a named match. `failed` and `empty` mean the output showed failures or no passing tests despite the absence of one usable summary. Neither can support a cited pass. A failure still visible in a clipped tail can invalidate an earlier pass. A failure that fell outside the retained output cannot be identified. A test title may occur in multiple files. Use unique titles when specifying goals.
 
 A final QA check can cite a test command with `"testRun": 1`. Number shell requests from one within this final verification, counting both `bash` and `powershell`, including unsuccessful requests. The checkpoint adds `testResult` to the check with the journal reference and its own `runId`, even when the request is older than the last ten or the finding carries over from another attempt. A missing request has `status: "missing"` and no event number. A supplied `testRun` must be a positive integer. The verifier marks a claimed pass as blocked if the cited request is missing, uncertain, unsuccessful, lacks a zero exit code or reports failed, cancelled or zero passing tests. Text-only and inspection evidence remain valid. A reference records what the command reported and cannot establish that it exercised the requested behavior.
 
@@ -315,9 +329,38 @@ Older journals lack these fields; consumers fall back to `detail`. Instance `too
 these fields and `startedAt`/`ts`; `touchedFiles` is newest-first, unique by path, capped at eight
 `{path,kind:"read"|"write"|"edit",ts}` entries.
 
+New `agent_tool` starts can include an opaque `toolCallId` (24 lowercase hex
+digits). A following `agent_status` can carry
+`toolResult:{toolCallId,tool,outcome,durationMs?,exitCode?,truncated?,staleAfter?}`.
+Pair on run, agent, instance, tool and ID. The first matching result wins.
+`outcome` is one of `ok`, `failed`, `invalid`, `denied`, `expired`, `skipped`,
+`timeout`, `conflict`, `unknown`. A start alone is a request. Count a tracked
+write only on `ok`. The dashboard keeps 500 recent target labels and counts distinct
+published labels up to 50,000 per run. At the next distinct label it shows a lower
+bound and drops the index. Labels can coincide after redaction or clipping. Actual
+integration and restore point counts take precedence over this activity count.
+An unfinished call is unknown at termination. A budget
+veto after announcing the call yields `skipped` and no execution time.
+`durationMs` is a nonnegative integer for the tool body, excluding approval.
+A shell can supply an integer `exitCode`. `truncated:true` means partial output.
+A positive `staleAfter` counts earlier failed write or edit targets in this
+response without a subsequent successful change to that target. The shell
+exit code still describes the command. Such a result is diagnostic only.
+It cannot serve as final goal verification.
+Readers still accept older starts with no tracking ID.
+
+`run_finished.integrated` is optional. When available it reports the net
+project diff as `{total,paths}` at finish. The count can exceed the sample of
+up to 30 unique relative paths, each at most 240 characters. A parent directory
+segment is excluded. Dots within a filename are preserved, including routes
+such as `app/[...slug]/page.tsx`. These paths are display and history hints.
+They grant no permission to read or edit files. Zero is distinct
+from missing evidence. A successful tool call alone cannot establish
+integration. Changes in temporary worktrees can be rejected or superseded.
+
 `agent_usage {agent,instanceId,milestoneId:string|null,model:string|null,usage:{input,output,cost,cacheRead?,cacheWrite?}}`
-carries one successful request's usage delta, with the normal v/seq/ts/runId envelope. `milestoneId` attributes the delta to that milestone (including the Planner's progress checks); planning/reporting use null. Older journals may omit it.
-The own workflow emits usage only for successfully checkpointed requests, including compaction; failed-attempt billing is outside this accounting contract. Streaming snapshots are not counted.
+carries one recorded attempt's usage delta, with the normal v/seq/ts/runId envelope. `milestoneId` attributes the delta to that milestone (including the Planner's progress checks); planning/reporting use null. Older journals may omit it.
+New workflows include reported usage on failed attempts as well as successful requests and compaction. A charge without a usage report cannot be reconstructed. Streaming snapshots are excluded.
 `agent_finished.usage` remains the invocation total. Usage events are not Activity or conversation rows.
 
 `state.usage` is `{input,output,cost,tokens,calls,startedAt,byAgent,series}`. Tokens mean input + output.

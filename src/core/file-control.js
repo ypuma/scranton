@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withFsRetry } from './util.js';
+import { readRunLease, matchingStop, withRunLease } from './run-lease.js';
 
 export function validDecision(value, options) {
   return value && options.includes(value.decision) &&
@@ -11,6 +12,15 @@ export function validDecision(value, options) {
 }
 
 const validStamp = (ts) => typeof ts === 'string' && /^\d{4}-\d\d-\d\dT/.test(ts) && Number.isFinite(Date.parse(ts));
+
+const receiptPath = (hive, runId, seq) => path.join(hive, 'human', 'archive', `response-${runId}-${seq}.json`);
+
+// Check in delivery order. The runner moves the pending file atomically
+// before it appends hitl_response. A rejected or lost file can be retried.
+export function responseSubmitted(hive, runId, seq) {
+  const present = file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+  return present(path.join(hive, 'human', 'response.json')) || present(receiptPath(hive, runId, seq));
+}
 
 export function rejectResponse(hiveDir, log) {
   const file = path.join(hiveDir, 'human', 'response.json');
@@ -41,7 +51,7 @@ export async function waitForResponse(hiveDir, request, { signal, log }) {
             validStamp(value.ts) && validDecision(value, request.options)) {
           const archive = path.join(hiveDir, 'human', 'archive');
           fs.mkdirSync(archive, { recursive: true });
-          withFsRetry(() => fs.renameSync(file, path.join(archive, `response-${request.runId}-${request.seq}.json`)));
+          withFsRetry(() => fs.renameSync(file, receiptPath(hiveDir, request.runId, request.seq)));
           return value;
         }
         rejectResponse(hiveDir, log);
@@ -57,14 +67,28 @@ export async function waitForResponse(hiveDir, request, { signal, log }) {
 
 export function pollStop(hiveDir, runId, abort, log) {
   const file = path.join(hiveDir, 'control', 'stop.json');
+  // A transient read at attachment must not silently disable the listener
+  // forever. Never adopt a different owner later while polling a stop.
+  let owner = readRunLease(hiveDir);
+  if (owner?.recoveryRequired) owner = readRunLease(hiveDir);
+  if (owner?.recoveryRequired) throw Error('Cannot attach the stop listener without verified ownership');
   return setInterval(() => {
     try {
       if (!fs.existsSync(file)) return;
-      let value;
-      try { value = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* discard below */ }
-      withFsRetry(() => fs.rmSync(file, { force: true }));
-      if (value?.v === 1 && value.runId === runId && validStamp(value.ts)) abort('Interrupted by stop request');
-      else log('warn', 'Discarded invalid or mismatched stop request');
+      const received = withRunLease(hiveDir, current => {
+        if (current?.recoveryRequired || current?.token !== owner?.token ||
+            current && current.runId !== runId) return;
+        let value;
+        try { value = JSON.parse(withFsRetry(() => fs.readFileSync(file, 'utf8'))); }
+        catch (err) {
+          if (err.code === 'ENOENT') return;
+          if (!(err instanceof SyntaxError)) throw err;
+        }
+        withFsRetry(() => fs.rmSync(file, { force: true }));
+        return value?.v === 1 && validStamp(value.ts) && matchingStop(value, owner ?? { runId });
+      });
+      if (received) abort('Interrupted by stop request');
+      else if (received === false) log('warn', 'Discarded invalid or mismatched stop request');
     } catch (err) {
       log('warn', `Cannot read stop request: ${err.message}`);
     }

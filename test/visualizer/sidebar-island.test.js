@@ -40,6 +40,9 @@ test('projects, chats, the chat on screen, the actions row, presses and focus', 
   assert.deepEqual(links.map((a) => a.getAttribute('href')), ['#/p/core/c/b', '#/p/core/c/a']);
   assert.equal(links[1].getAttribute('aria-current'), 'page', 'the chat on screen');
   assert.match($('projects').textContent, /1 needs you/);
+  assert.equal(links[0].querySelector('.chat-glyph')?.dataset.status, 'needs_human');
+  assert.match(links[0].textContent, /needs you/);
+  assert.ok(links[0].querySelector('.chat-attention'), 'compact visual badge on a background chat');
   assert.equal($('nav-capacity').textContent, '1 running · up to 4 in parallel');
 
   await run(() => links[0].click());
@@ -58,7 +61,7 @@ test('projects, chats, the chat on screen, the actions row, presses and focus', 
   assertSameNode(document.activeElement, links[1], 'opening the list focuses the chat on screen');
 
   await run(() => view.set({ projects: [], single: true, canCreate: false }));
-  assert.match($('nav-empty').textContent, /^No project yet/);
+  assert.match($('nav-empty').textContent, /add a project folder/);
   assert.equal($('nav-mode').textContent, 'One project');
   assert.equal($('project-new').missing, true, 'a single-project server makes no projects');
   await run(() => view.set({ shown: false }));
@@ -79,4 +82,66 @@ test('a Registry project offers its Pipeline skills next to Dreams; a single-pro
   assert.equal(button(), null, 'the routes exist only on a Registry server');
   await run(() => view.set({ single: false, skills: false }));
   assert.equal(button(), null, 'without a page handler there is no button');
+});
+
+test('quick open is independent of sidebar visibility and lets the keyboard pick an action', { skip: islandsSkip }, async () => {
+  const { act, mountSidebar } = await loadIsland('nav/index.jsx');
+  const view = fakeView({ projects: [{ ...PROJECT, expanded: false }] });
+  const run = (fn) => act(async () => { await fn(); await sleep(30); });
+  await run(() => mountSidebar(host('sidebar-island'), { nav: { view } }));
+  const key = (el, name) => el.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, metaKey: name === 'k', bubbles: true }));
+  $('quick-open').el.focus();
+  await run(() => key(document, 'k'));
+  assert.ok($('quick-dialog').el.open);
+  assert.ok(!$('sidebar').el.contains($('quick-dialog').el));
+  assert.match($('quick-list').textContent, /Second/);
+  const field = $('quick-input').input;
+  await run(() => key(field, 'ArrowUp'));
+  assert.equal(document.querySelector('#quick-list [aria-selected="true"]')?.textContent, 'New projectAction');
+  await run(() => key(field, 'Enter'));
+  assert.deepEqual(view.calls, [['newProject']]);
+  assert.ok(!$('quick-dialog').el.open);
+});
+
+test('the projects divider adjusts within bounds and resets from the keyboard', { skip: islandsSkip }, async () => {
+  const { act, mountSidebar } = await loadIsland('nav/index.jsx');
+  const view = fakeView({ projects: [PROJECT] });
+  await act(async () => { mountSidebar(host('sidebar-island'), { nav: { view } }); });
+  const separator = document.querySelector('[aria-controls="sidebar"][role="separator"]');
+  const width = () => Number(separator.getAttribute('aria-valuenow'));
+  const key = name => act(async () => {
+    separator.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true }));
+  });
+  assert.equal(separator.getAttribute('aria-orientation'), 'vertical');
+  await key('Home');
+  assert.equal(width(), 232);
+  await key('ArrowLeft');
+  assert.equal(width(), 232);
+  await key('ArrowRight');
+  assert.equal(width(), 242);
+  assert.equal(document.body.style.getPropertyValue('--sidebar-width'), '242px');
+  await key('Enter');
+  assert.equal(width(), 252);
+});
+
+test('quick open holds the picked chat through a reorder and refuses to substitute another after deletion', { skip: islandsSkip }, async () => {
+  const { act, mountSidebar } = await loadIsland('nav/index.jsx');
+  const view = fakeView({ projects: [PROJECT] });
+  const run = (fn) => act(async () => { await fn(); await sleep(30); });
+  await run(() => mountSidebar(host('sidebar-island'), { nav: { view } }));
+  await run(() => $('quick-open').el.click());
+  const field = $('quick-input').input;
+  const key = (name) => field.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true }));
+  const selected = () => document.querySelector('#quick-list [aria-selected="true"]');
+  await run(() => key('ArrowDown'));
+  assert.match(selected().textContent, /First/);
+  await run(() => view.set({ projects: [{ ...PROJECT, chats: [...PROJECT.chats].reverse() }] }));
+  assert.match(selected().textContent, /First/);
+  await run(() => view.set({ projects: [{ ...PROJECT, chats: [PROJECT.chats[0]] }] }));
+  assert.equal(Boolean(selected()), false);
+  await run(() => key('Enter'));
+  assert.deepEqual(view.calls, []);
+  assert.ok($('quick-dialog').el.open);
+  await run(() => key('ArrowDown'));
+  assert.match(selected().textContent, /Second/);
 });

@@ -16,7 +16,7 @@ The Linux x64 AppImage passed a project run, automatic update from 0.9.0 to 0.10
 
 On Linux, versions 0.9.0 and 0.10.0 can report **Scranton startup failed** with **unknown path** if the desktop has no XDG Documents setting. Check `XDG_DOCUMENTS_DIR` in your desktop’s `user-dirs.dirs` file. Creating the folder alone did not resolve this in testing. The development launcher now uses `~/Documents` when the setting is unavailable.
 
-Keep Git available. Team uses Seatbelt on macOS and requires an installed, usable `bwrap` on Linux; the [Pipeline Scranton sandbox](pipeline.md#check-and-setup-sandboxes) also uses `bwrap` on Linux. [Dictation](voice.md) is Windows-only, and Pipeline runs on macOS need Docker or explicit trusted host execution. Host execution is not OS isolation.
+Keep Git available. Both engines use Seatbelt on macOS and require a working `bwrap` on Linux for native isolation. Read the [Pipeline sandbox settings](pipeline.md#check-and-setup-sandboxes) for setup commands that need network access. [Dictation](voice.md) is Windows-only.
 
 If the Linux window lags or exits after a “Failed to create GBM buffer” error, try `WEBKIT_DISABLE_DMABUF_RENDERER=1` before the launch command. For example, run `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Scranton_0.10.0_amd64.AppImage` from the directory containing that file. For a desktop entry, prefix the existing command in its `Exec=` line with `env WEBKIT_DISABLE_DMABUF_RENDERER=1`. If that does not help, try `WEBKIT_DISABLE_COMPOSITING_MODE=1` and report which setting worked.
 

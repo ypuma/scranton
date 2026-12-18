@@ -1,4 +1,5 @@
 import hashlib
+import os
 
 import pytest
 
@@ -153,3 +154,108 @@ def test_workspace_io_failure_rolls_back_validated_set(tmp_path, monkeypatch):
     assert raised.value.code == "edit_io_error"
     assert (tmp_path / "a").read_bytes() == b"original\r\n"
     assert not (tmp_path / "b").exists()
+
+@pytest.mark.parametrize("target", ["a", "b", "c"])
+@pytest.mark.parametrize("at", ["before_next", "while_failed", "after_crash"])
+def test_failed_apply_never_replaces_an_editors_save(tmp_path, monkeypatch, target, at):
+    args = fixture(tmp_path)
+    source = args["source"]
+    user = source / target
+    original = patches.write_bytes_atomic
+    fired = False
+
+    def change(path, data, **kwargs):
+        nonlocal fired
+        if at == "while_failed" and path == source / "c" and not fired:
+            fired = True
+            user.write_bytes(b"edited")
+            raise OSError("disk fault")
+        original(path, data, **kwargs)
+        if path == source / "a" and not fired and at != "while_failed":
+            fired = True
+            if at == "after_crash":
+                raise SystemExit("stop")
+            user.write_bytes(b"edited")
+
+    monkeypatch.setattr(patches, "write_bytes_atomic", change)
+    if at == "after_crash":
+        with pytest.raises(SystemExit):
+            patches.apply_to_source(**args)
+        user.write_bytes(b"edited")
+    result = patches.apply_to_source(**args)
+    assert user.read_bytes() == b"edited"
+    assert result.conflicts and not result.applied
+    assert any(item["path"] == target for item in result.conflicts)
+    if target != "a":
+        assert (source / "a").read_bytes() == b"old\r\n"
+    if target != "b":
+        assert (source / "b").read_bytes() == b"delete"
+    if target != "c":
+        assert not (source / "c").exists()
+
+
+@pytest.mark.parametrize("after", ["edit", "revert", "delete"])
+def test_completed_apply_is_a_receipt_even_if_the_source_changes(tmp_path, after):
+    args = fixture(tmp_path)
+    terminal = patches.apply_to_source(**args)
+    source = args["source"]
+    if after == "edit":
+        (source / "a").write_bytes(b"new local content")
+    elif after == "revert":
+        (source / "a").write_bytes(b"old\r\n")
+    else:
+        (source / "c").unlink()
+    snapshot = {p.name: (p.read_bytes(), p.stat().st_ino) for p in source.iterdir()}
+    assert patches.apply_to_source(**args) == terminal
+    assert {p.name: (p.read_bytes(), p.stat().st_ino) for p in source.iterdir()} == snapshot
+
+
+def test_a_crash_during_rollback_must_finish_rollback_on_recovery(tmp_path, monkeypatch):
+    args = fixture(tmp_path)
+    source = args["source"]
+    original = patches.write_bytes_atomic
+    failed = False
+
+    def fail(path, data, **kwargs):
+        nonlocal failed
+        if path == source / "c" and not failed:
+            failed = True
+            raise OSError("disk fault")
+        original(path, data, **kwargs)
+        if failed and path.parent == source:
+            raise SystemExit("killed after restoring one file")
+
+    monkeypatch.setattr(patches, "write_bytes_atomic", fail)
+    with pytest.raises(SystemExit):
+        patches.apply_to_source(**args)
+    monkeypatch.undo()
+    result = patches.apply_to_source(**args)
+    assert result.rolled_back and result.conflicts
+    assert (source / "a").read_bytes() == b"old\r\n"
+    assert (source / "b").read_bytes() == b"delete"
+    assert not (source / "c").exists()
+
+
+@pytest.mark.parametrize("name", ["a", "c"])
+def test_a_save_while_the_temporary_file_is_synced_survives(tmp_path, monkeypatch, name):
+    args = fixture(tmp_path)
+    target = args["source"] / name
+    original = patches.write_bytes_atomic
+
+    def interleave(path, data, **kwargs):
+        if path == target:
+            fsync = os.fsync
+
+            def concurrent_save(fd):
+                fsync(fd)
+                target.write_bytes(b"saved while syncing")
+
+            with monkeypatch.context() as context:
+                context.setattr(os, "fsync", concurrent_save)
+                return original(path, data, **kwargs)
+        return original(path, data, **kwargs)
+
+    monkeypatch.setattr(patches, "write_bytes_atomic", interleave)
+    result = patches.apply_to_source(**args)
+    assert target.read_bytes() == b"saved while syncing"
+    assert result.conflicts

@@ -332,7 +332,9 @@ Tracezeilen und `grounding`-/`procedure`-Events verwenden `plan:r<revision>` fü
 
 `RunStatus.progress` ergänzt `plan_revision` (0 = ursprünglicher Plan), `replans_left`, `steps_done` und `lanes:[{step_id,title,state,attempt}]`. Die Laneliste ist außerhalb einer Wave leer; sichtbare Zustände sind `running`, `passed`, `failed`, `merged` (bei Abbruch auch `cancelled`). Das Plan-Gate ergänzt `pending.revision` und `pending.replan_reason`; `replan` ist ein zwingendes Risikoflag. Berichte enthalten `plan_revisions` und `waves`. Neue Events: `replan_requested {code,message,scope}`, `replanned {revision}`, `wave_started {wave,steps}`, `lane_started {lane}`, `lane_finished {lane,status}`, `wave_merged {wave,merged,failed}`; Lanezuordnung steht in `data.lane`. Routegründe ergänzen `replan_requested`, `replanned`, `parallel_wave`, `wave_merged`, `integration_failed`.
 
-Die **Scranton-Sandbox** ist für Pipeline in dieser Version nur unter Windows verfügbar. `low` verwendet ein eingeschränktes Token mit niedriger Integritätsstufe: der eigene Arbeitsordner und der private Tempordner sind beschreibbar, normale Dateien mittlerer Integrität bleiben lesbar, und auch Checks haben Netz. `strict` verwendet einen AppContainer ohne Capabilities; gelesen werden kann nur, was für AppContainer zugänglich ist. Checks und Setup haben kein Netz. `setup[i].network:true` ist dort ein Konfigurationsfehler vor der Ausführung. Für Setup mit Netz und netzlose Checks stattdessen Docker wählen. Scranton mountet kein `/workspace/.pipeline`; Setupausgaben bleiben im Arbeitsordner.
+Die **Scranton-Sandbox** nutzt auf macOS Seatbelt und auf Linux bubblewrap. Checks haben dort kein Netz. Nur `low` erlaubt es einzelnen Setup-Befehlen mit `network:true`. Auf macOS braucht die CLI wie unter Windows das absolute JSON-argv in `SCRANTON_PIPELINE_NATIVE_COMMAND`. Der Supervisor setzt es beim Start. Näheres unter [Isolation](../docs/ISOLATION.md#pipeline-check-and-setup-isolation).
+
+Unter Windows verwendet `low` ein eingeschränktes Token mit niedriger Integritätsstufe: der eigene Arbeitsordner und der private Tempordner sind beschreibbar, normale Dateien mittlerer Integrität bleiben lesbar, und auch Checks haben Netz. `strict` verwendet einen AppContainer ohne Capabilities; gelesen werden kann nur, was für AppContainer zugänglich ist. Checks und Setup haben kein Netz. `setup[i].network:true` ist dort ein Konfigurationsfehler vor der Ausführung. Für Setup mit Netz und netzlose Checks stattdessen Docker wählen. Scranton mountet kein `/workspace/.pipeline`; Setupausgaben bleiben im Arbeitsordner.
 
 Die Desktopintegration bindet den Runner automatisch. Für direkte CLI-Aufrufe mit `scranton` setze `SCRANTON_PIPELINE_NATIVE_COMMAND` auf ein JSON-Array mit den absoluten Pfaden zu Node und `tools/pipeline-sandbox.js` (z. B. `["C:/path/to/node.exe","C:/path/to/scranton/tools/pipeline-sandbox.js"]`). Der Runner benötigt Scrantons passenden Windows-Helfer. Fehlt die Bindung oder schlägt der Probe fehl, ist die Sandbox nicht verfügbar; es gibt keinen Fallback.
 
@@ -424,6 +426,15 @@ Commandprotokoll v1: Request `{"v":1,"role":"planner","model":"MODEL_ID","system
 
 Die Host-Bridge `tools/pipeline-complete.js --provider P --model M [--thinking T] <request.json> <response.json>` verwendet Scrantons eigene LLM-Clients und Credentialstore für eine Completion mit `tools:[]`, ohne Agentensession. Der Supervisor meldet `via:"bridge"` und konfiguriert `provider:"command"`. Kompatible API-Key-Konten können weiterhin `via:"direct"` verwenden. Modellaufrufe laufen auf dem Host, unabhängig von der Pipeline-Check-Sandbox. Automatisierte Tests nutzen lokale/scripted Provider; historische Pi-Smokes sind kein Nachweis des neuen Transports.
 
+The optional v1 rejection response is a closed object up to 128 bytes.
+`SCRANTON_PIPELINE_RESULT_HINTS=1` accepts a single `rejection` key.
+Exit 75 with `rate_limited` and exit 1 with `sign_in`, `context_exceeded`,
+`model_unavailable` or `limit_reached` use one call and zero generation tokens.
+When `SCRANTON_PIPELINE_RETRY_HINTS=1` is also present, exit 75 may include
+`retry_after_ms` as a non-negative safe integer. A delay alone carries no
+evidence of refusal. Usage stays charged for ambiguous failures. Valid responses,
+including partially observed usage, take precedence over refusal shortcuts.
+
 ## Historischer Pi-Bridge-Lauf (kein Nachweis der eigenen Bridge)
 
 **Historisch, vor dem Runtimewechsel:** Ein echter Lauf wurde am **2026-11-09 um 22:37** über die Desktop-HTTP-API auf dem Drei-Dateien-Projekt `.scratch/pipeline/real-smoke/project` ausgeführt: alle drei Rollen `openai/gpt-6.1-sol` **via pi**, ChatGPT-Subscription des Benutzers, Trusted-Host-Sandbox. Planner: 2 Aufrufe (ein Kontextzug), Implementer: 1, Reviewer: 1; pi meldete **7647 Input-/601 Outputtokens**. Baselinecheck rot, finaler Check grün, Ein-Zeilen-Diff; die Quelldatei änderte sich erst nach Lieferfreigabe; Abschluss **`succeeded`**. Dieser eine Lauf belegt **nicht** andere Provider, größere Repositories, Reparatur-/Revisionsschleifen mit echten Modellen oder Dockerbetrieb mit echten Modellen.
@@ -452,7 +463,7 @@ Direkte Antworten sind nur in der initialen Planungsrunde möglich: Planrevision
 
 Native Buildziele sind macOS arm64 (kein Intel-Build) sowie Linux **glibc** arm64 und x64, zusätzlich zu Windows x64. Dies ist kein Nachweis ausgeführter macOS-/Linux-Releases; native CI und separater installierter Lifecycle müssen die jeweiligen Artefakte noch bestätigen. Keine musl-/Universal-/Cross-Builds. [Native Desktopmatrix, Abhängigkeiten und Artefakte](../docs/DESKTOP.md#native-builds-und-ci-matrix).
 
-Die eigenständige Entwicklerinstallation verlangt weiterhin selbst bereitgestelltes Python und Git. Auf macOS/Linux ist `scranton` für Pipeline noch nicht verfügbar; die mitgelieferte Demo unten wählt ausdrücklich Host. Beispiel auf einem nativen POSIX-Host mit Python 3.14, vom Repositoryroot (eine vorhandene venv nicht während anderer Läufe ersetzen):
+Die eigenständige Entwicklerinstallation verlangt weiterhin selbst bereitgestelltes Python und Git. Die mitgelieferte Demo unten wählt ausdrücklich Host. Der native Pfad lässt sich auf dem Mac mit `node evidence/verify-pipeline-macos.mjs` aus dem Repositoryroot prüfen. Beispiel auf einem nativen POSIX-Host mit Python 3.14, vom Repositoryroot (eine vorhandene venv nicht während anderer Läufe ersetzen):
 
 ```sh
 mkdir -p .scratch/pipeline/tmp .scratch/pipeline/pip-cache

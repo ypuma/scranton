@@ -1,6 +1,8 @@
 // A composer that messages a running agent instance: the recipient, the message with its count and mic host, why it
 // cannot be sent or the shortcut, Send, and the status line. Rendered from one mount of chat-steer.js; the Messages
 // tab and the Chat view each have one, with their own element ids, on one session.
+import { Dictation } from '../shared/dictation.jsx';
+import { submitKey } from '../shared/focus.js';
 import { useEffect } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -35,7 +37,8 @@ export function SteerComposer({ store, label, placeholder, ownStatus = true, sty
   const ids = s.ids;
   useEffect(() => {
     if (!s.focus.to) return;
-    requestAnimationFrame(() => field(s.focus.to === 'to' ? ids.to : ids.text)?.focus());
+    const frame = requestAnimationFrame(() => field(s.focus.to === 'to' ? ids.to : ids.text)?.focus());
+    return () => cancelAnimationFrame(frame);
   }, [s.focus.seq]);
   if (!s.shown) return null;
   const submit = (ev) => {
@@ -43,23 +46,23 @@ export function SteerComposer({ store, label, placeholder, ownStatus = true, sty
     store.submit();
   };
   const keys = (ev) => {
-    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) submit(ev);
+    if (submitKey(ev)) submit(ev);
   };
   const options = s.recipients.length ? s.recipients.map((r) => ({ value: r.id, label: r.label })) : [{ value: NONE, label: 'no running instance' }];
   return (
-    <VStack gap={1} style={style}>
+    <VStack gap={1} style={style} className={ownStatus ? 'steer-dock' : undefined}>
       <form id={ids.form} noValidate aria-label={label} data-off={String(s.off)} onSubmit={submit}>
-        <VStack gap={2}>
-          <TextArea id={ids.text} label="Message" isLabelHidden value={s.text} rows={2} htmlMaxLength={16000} placeholder={placeholder}
+        <VStack gap={2} className={ownStatus ? 'compose-box' : undefined}>
+          <TextArea id={ids.text} label="Message" isLabelHidden value={s.text} rows={ownStatus ? 1 : 2} htmlMaxLength={16000} placeholder={placeholder}
             onChange={store.setText} onKeyDown={keys} status={s.invalid.text ? { type: 'error' } : undefined}
             aria-describedby={`${ids.count} ${ids.block}`} />
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <div style={{ flex: '0 1 16rem', minWidth: '10rem' }}>
-              <Selector id={ids.to} label="To" options={options} value={s.to || NONE} isDisabled={s.toDisabled} status={s.invalid.to ? { type: 'error' } : undefined}
+          <HStack gap={2} vAlign="center" wrap="wrap" className="steer-actions">
+            <VStack className="steer-target">
+              <Selector id={ids.to} label="To" isLabelHidden={ownStatus} size="sm" variant={ownStatus ? 'secondary' : 'input'} options={options} value={s.to || NONE} isDisabled={s.toDisabled} status={s.invalid.to ? { type: 'error' } : undefined}
                 onChange={(v) => v && v !== NONE && store.setTo(v)} aria-describedby={ids.block} />
-            </div>
+            </VStack>
             <Text type="supporting" id={ids.block} style={{ flex: '1 1 auto', minWidth: 0 }}>{s.block}</Text>
-            <span className="dictate" data-dictate={ids.text} hidden />
+            <Dictation target={ids.text} owner={s.scope} recipient={s.to} />
             <Text type="supporting" id={ids.count}>{s.count}</Text>
             <Button id={ids.send} type="submit" size="sm" variant="primary" label={s.sendLabel} isDisabled={s.sendDisabled} />
           </HStack>

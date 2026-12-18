@@ -99,7 +99,10 @@ test('routes, errors and replay wording', () => {
   assert.match(replaySummary(r), /2 separate cohorts/);
   assert.match(replaySummary({ worlds: 2, evaluations: [] }), /at least 3 complete chains/);
   assert.match(recommendationText(r.recommendations[0], false), /cohort cccccccc: retry limit 3 could be 2\. Not applied/);
-  const on = recommendationText(r.recommendations[0], true);
+  const team = recommendationText(r.recommendations[0], true);
+  assert.match(team, /Team.*historical only/i);
+  assert.doesNotMatch(team, /may start with/);
+  const on = recommendationText({ ...r.recommendations[0], engine: 'pipeline' }, true);
   assert.match(on, /may start with 2, but only if its configured limit is 3, its check recipe matches this cohort and the recorded sources still verify; otherwise it keeps its own limit\. It never raises a limit\.$/);
   assert.doesNotMatch(on, /Used from the next run on/, 'eligibility is conditional, use is never promised');
   assert.match(recommendationText({ ...r.recommendations[0], cohort: '' }, true), /Not applied: no check recipe cohort/);
@@ -340,7 +343,8 @@ test('settings: schedule and policy opt-in are saved separately; a bad interval 
   await h.$('dreams-settings').fire('submit');
   assert.deepEqual(h.requests.at(-1).body, { intervalMinutes: 720, applyPolicy: true });
   const rec = h.$('dreams-recs').childNodes[0].textContent;
-  assert.match(rec, /Applying recommendations is on, so a new Team run may start with 2, but only if its configured limit is 3/);
+  assert.match(rec, /Team.*historical only/i);
+  assert.doesNotMatch(rec, /may start with/);
   assert.doesNotMatch(rec, /Used from the next run on/);
 });
 

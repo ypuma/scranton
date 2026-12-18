@@ -35,11 +35,52 @@ For deterministic tests inject `llm: createScriptedProvider(turns)` and a full `
 descriptor. This avoids credential lookup. Inject credentials explicitly when testing
 Automatic/custom-model selection. Injected runtimes and credentials remain caller-owned.
 
+## Starting, attaching and recovering
+
 Register all workflows before launching a runtime. `registerAgentWorkflow(runtime, defaults)`
-allows recovery without a live runner binding; defaults hold the LLM/spawn/callback adapters.
-Workflow inputs retain only plain serializable data. Runtime databases and at-most-once
-markers must be retained together. The default runtime pool is process-owned and can be
-closed with `shutdownAgentRuntimes()`.
+provides process-local adapters for unattended recovery. An explicit injection takes
+precedence over `options.dependencies` and registered defaults. Undefined values
+keep the previous adapter. The first local caller owns the input and callbacks.
+Later callers attach to its result. An explicit abort reaches the owner.
+A second handle cannot reset or shorten the owner's timeout.
+
+Use an explicit `invocationKey` or `workflowId` for retries across processes.
+An unkeyed call gets a fresh UUID even when the previous process used the same
+run and agent. The default pool is keyed by canonical Hive and executor. Hold
+the run lease and close the pool with `shutdownAgentRuntimes()`. DBOS allows
+one active runtime per process. Keep the workflow database and its at-most-once
+marker directory together.
+
+A versioned manifest records provider and spawn kinds, shared access, callback
+names, and digests for a scripted scenario or an optional `executorPolicy`
+string. The orchestrator includes the sandbox mode, isolation, network choice,
+Docker image when applicable and worktree in that digest. The manifest contains
+no callback implementations or credentials. The caller remains responsible for
+its adapters. The runner can verify the kind and declared policy of an adapter.
+It cannot prove two functions behave identically.
+
+When required adapters are missing, recovery waits before the first operation.
+Reattach the original key with the missing adapters. A mismatched attachment
+reports `binding_incompatible` and leaves the job pending. Adding an observer or a
+check inside a step is safe. Adding chat or orchestration, changing usage handling,
+or inserting a budget checkpoint would change capabilities or replay order.
+Completed results can be retrieved without reconstructing the adapters. A
+different executor or code version requires explicit operator recovery.
+The app version fingerprints the agent, tool and durable code, model adapters and
+catalogues, native and Docker sandbox adapters, access checks and process
+cleanup. It includes credential adapter code, diagnostic masking, keyword
+and usage handling, and their shared utilities.
+It does not fingerprint host executables, account contents or the OS.
+
+## Provider retry policy
+
+New workflow inputs use `retryPolicyVersion: 2`. A successful first call occupies the existing step. Each retry has its own checkpoint and preserves the same logical step in the output stream. A transient failure stores the chosen retry time, a short reason code and any reported usage. It carries no response content or tool arguments. A successful answer is the only one appended to history. An unfinished attempt can still be repeated if the process dies before its checkpoint.
+
+A logical request makes at most five attempts. Wait at least the exponential backoff and the provider's valid HTTP `Retry-After` delay. Add up to 10% positive jitter, capped at one second, inside the checkpoint. Stop instead of retrying early when the delay exceeds the remaining agent deadline or the ten-minute total automatic wait allowance for this request. A prior usage report counts against the budget before the next attempt. An explicit pre-stream HTTP 429 with no usage does not itself produce a missing-usage event. A connection failure can still leave billing uncertain.
+
+`node evidence/verify-provider-wait.mjs` kills two fixture processes during durable waits. It checks an active and an expired wait, preserved operations, attempt numbering, reported usage, visible output and a completed replay. Recovery needs the same binding, executor, app version and workflow ID. It does not resume a whole Team run.
+
+## Tool execution
 
 No OS sandbox is implemented here; default spawn is direct. `options.spawn` or a bound
 `options.sandbox.spawn` supplies the tools `ctx.spawn` seam. Explicit spawn takes priority.
@@ -48,33 +89,178 @@ The orchestrator prepares the configured native/Docker executor and supplies its
 explicit trusted-host mode uses direct spawn. Usage/assistant and tool-end callbacks are
 checkpointed; live deltas remain attempt-scoped. Cancellation can leave
 agent_state at its last phase; terminal workflow status is authoritative. `kill('user')`
-reports `interrupted`; `abort()` reports `aborted`. Compaction failures are warnings, not
-failed answers; history is retained and overflow trimming still retries.
+reports `interrupted`. `abort()` reports `aborted`.
 
-`onToolEnd` receives the tool name, `isError` and `uncertain`. For shell tools it also
+New inputs use `loopPolicyVersion: 1`. The last permitted turn is for a
+text report using that role's status keywords. The system prompt and tool
+declarations stay stable. The closing instruction is appended to the request
+only. A model that still proposes tools receives a skipped result for each
+one in durable history. The workflow fails at its turn cap without executing
+those tools or trusting a status written beside them.
+
+The workflow validates the allowlist and arguments before requesting approval.
+For gated writes and edits, new workflows check the path and record a fingerprint
+of file metadata or absence before showing the prompt. If the role has ungated
+read access, preflight rejects invalid edits and stale overwrites. It records
+the expected before and after digests, then rechecks the approved revision
+and verifies the actual bytes at execution. Otherwise the preflight reads no
+file contents. A changed revision at preparation requires a new
+decision. A touch or remount can cause a conservative conflict. Timestamps alone
+cannot establish that the bytes are identical. Older workflow inputs keep the
+earlier step order.
+
+New Team workflows use `fileReviewVersion: 2`. To replace a nonempty file
+with `write`, the agent needs every line of the current revision in earlier
+turns, its own known replacement, or an explicit `replaceUnread: true`.
+The flag is visible at approval. It cannot waive approval, path checks or a
+stale revision. Creating a file or filling an empty one needs no prior read.
+A confirmed absence guards against silently replacing a file created later.
+
+Only the pages actually returned count. Results of calls proposed alongside
+a write become available on the following turn. A missing page produces a
+specific line and, when needed, a byte offset within that line.
+The [reader](../tools/README.md#file-reading) credits a long line only after
+all its bytes are present for the same revision. An exact, unique edit preserves unrelated
+content. After a partial read it also resets coverage because line numbers
+can change. If an editor saved a different revision before the exact edit,
+the previous observation still protects against a stale replacement.
+
+Observations rebuild from checkpointed results and pass into explicitly
+continued sessions. A summary drops line coverage for omitted results
+but keeps the digests for conflict checks. A retained exchange restores
+only the exact read pages still present. A later mutation in that exchange
+invalidates those pages. Legacy digests with
+unknown coverage have the same conservative treatment on continuation.
+Shell reads and other agents supply no evidence. The model sees no private
+fingerprints or digests. The guard checks what was included in context.
+It cannot prove understanding or constrain a permitted shell command.
+
+`approval.js` owns the durable gate. The workflow, tool step and call ID
+identify one request. Replay rebuilds the set of previously requested IDs
+before the next wait, even if the message history was compacted. The UI
+and CLI send the displayed step back. The first submitted decision wins.
+
+`agent-control.js` validates the worker and confirms the stored answer.
+Managed Team waits belong to one public lease revision. Standalone SDK
+workflows can wait without a lease. An interrupted, replaced or stopping
+worker cannot accept a new answer through the CLI or dashboard. The server
+shares one ownership snapshot per listing and reads a new one per decision.
+Stopping just after submission can still cancel a call.
+
+SQLite can read the winning message even after consumption. New DBOS
+workflows expose a small per-step receipt after validating the message.
+The caller compares the effective access mode, including an explicit read
+grant on a write request. Contradictory answers surface a conflict. An
+unavailable receipt leaves the answer unconfirmed. Always inspect the tool
+result before assuming an effect. The terminal checks the step and deadline
+before resending after a transport failure. It offers the exact retry command
+after six unsuccessful sends.
+
+The shorter of the agent's remaining elapsed time and the approval window
+determines the displayed deadline. A reply received after that deadline is
+too late even after recovery. The dispatcher checks the agent deadline before
+and after launch guards. In-process cancellation still interrupts live calls.
+
+The dispatcher processes a response in order. A truncated assistant response
+executes zero calls and gets one shorter retry. The retry adds a transient runtime
+message and keeps the original system prompt. It does not enter saved history.
+Each answered call has one result in history before completion observers run.
+After a timeout, conflict or uncertain outcome only reads, searches and
+listings may follow until the model has seen what happened. Later effects get a
+"not executed" result. Denied, expired and invalid requests are separate outcomes.
+
+After an ordinary failed edit or write, a later shell command in the same
+response may still inspect the workspace. Its result tells the agent if
+an earlier change failed. The callback's optional `staleAfter` counts such
+targets and disqualifies this command as final verification. A successful
+change on the same path clears that path's warning for later commands.
+
+The workflow waits for synchronous and asynchronous budget checks. It checks
+before each model request, before approval, again at tool launch and again
+between preparing and applying a guarded edit. Failure of a check stops the
+batch. A committed veto records "not executed" even on recovery. If a start
+was announced, its matching end has reason `skipped`. A crash with only an
+at-most-once marker still means the outcome is unknown.
+
+`onToolEnd` receives the tool name, `isError` and `uncertain`. It can include a
+reason, truncation flag and test summary. The second and third arguments are
+the durable step and execution time in milliseconds. Approval wait and downtime
+are excluded. For shell tools it also
 receives a numeric `exitCode` when the executor has one. Denial before launch and
 interruption can leave that field absent. A single consistent Node spec or TAP
 summary supplies optional `tests` counts (total, passed, failed, cancelled, skipped
 and todo). The callback omits command text and output.
 
-For final goal QA only, the callback can also supply `testHashes` for passing
-Node test titles in spec or TAP output. When the shell output is clipped, the
-callback supplies `truncated: true` and omits the hashes. The verifier compares
-hashes in memory to `testName` and `--expect-test`. The goal checkpoint keeps
-the cited title and match result. It omits the hashes and other observed titles.
+For final goal QA only, the callback can also supply `testHashes` and
+`failedTestHashes` for passing and failing Node test titles in spec or TAP
+output. The verifier compares hashes in memory to `testName` and
+`--expect-test`. The goal checkpoint keeps the cited title, match result and
+optional [report diagnostic](../../../docs/EVENTS.md#goal-mode), omitting the
+hashes and all uncited titles.
+
+A later observed failure supersedes an earlier pass of that title. Clipping
+prevents a positive match even if pass counts survive. Failures still visible
+in the appendix can invalidate earlier passes. Spec output with suites cannot
+distinguish a passing test from an empty suite. TAP supplies the type. The
+verifier can ask for one narrower command and a typed report before its
+verdict. The ordinary approval rules apply to each request. The host never
+changes a command to force a reporter or reruns it on its own.
 
 Final goal verification sets `numberShellRequests`. Its shell tool results in
 model context and durable history start with `[shell #1]`, `[shell #2]` and so
-on, including denials. Other tool results and ordinary runs keep their format.
+on, including denials. New QA invocations can add a short diagnostic after
+that prefix when the shell output cannot establish a test claim. Other tool
+results and ordinary runs keep their format.
 
-The result also reports `contextTokens` (tokens of the last model request, the number the
-compaction check uses), `contextWindow` and `turns`. To continue an earlier conversation, pass
-`messages`: that invocation's `readAgentHistory` plus one new user message, with the same
+## Continuing a conversation
+
+The result also reports `contextTokens` (tokens of the last model request),
+`contextWindow` and `turns`. Before each model turn the compaction check includes
+new results and steering since the last usage record. Summary requests preserve
+the latest tool pairs and share the available space among large results. History
+survives summary failure. There is no post-answer summary call. If the provider
+rejects the request for context size, the runner can try one compacted main
+request. Summary requests and reported usage on failed attempts count
+toward the budget.
+
+New inputs use `compactionPolicyVersion: 1`. The current assignment has
+a share of the user-text budget even after long steering. A proactive
+summary can retain the latest complete tool exchange, including later
+steering in order. The replacement needs a smaller prefix and room for
+the next growth interval (5% of the trigger or 512 estimated tokens,
+whichever is larger). Pre-summary usage is removed from the copied
+assistant message. The durable original is unchanged. If the provider
+rejects this request for size, one retry uses the summary alone and
+discards the restored coverage.
+
+When the trigger is reached again, first check whether dropping just
+the previously summarized exchange makes room. If so, preserve all
+subsequent results without another model request. The replacement
+updates only the affected file keys. Reads made since the summary
+still count. A single exchange too large to keep in full falls back
+to the summary and may require another read.
+
+An empty, incomplete or tool-using summary can get one text-only retry
+after the main request actually overflows. A full window at an output
+cutoff can also trigger recovery. No fallback reissues a failed provider
+request or a vetoed step. The final reporting turn first tries its
+original evidence. After a successful summary, only growth beyond the
+new prompt advances the next proactive threshold. A hard rejection can
+still trigger recovery. Earlier inputs retain their original sequence.
+
+To continue a session, create a fresh `fileReads = new Map()` and read the earlier
+`messages = await readAgentHistory(client, id, { forContinuation: true, fileReads })`.
+Append a new user message and pass both `messages` and `fileReads` with the same
 `sessionId`. Lead mode (`src/core/lead.js`) does this for delegated agents, and passes
 `onOrchestrate(name, args)`, which executes the orchestration tools (`plan_set`, `delegate`,
 `milestone_finish`, `ask_human`, `team_status`) on the host. That callback must not run its
 work in the calling step's async context: a child workflow started there counts as nested and
 is refused. `createCommandQueue` in `lead.js` shows the hand-off.
+
+Continuation pairs receipts by position within each assistant turn. If cancellation
+preempted a result write, known unstarted calls are marked as such. Otherwise the
+runner reports an unknown outcome and asks for inspection. The raw history reader
+still returns only what was durably recorded.
 
 ## Workflow identity and hive scope
 

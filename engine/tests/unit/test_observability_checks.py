@@ -71,3 +71,21 @@ def test_real_checks_order_fail_fast_timeout_and_missing_executable(tmp_path):
     assert results[0].status == "timed_out"
     results = run_checks([CheckConfig(id="missing", argv=["missing-command-scranton-991"])], sandbox=sandbox, log_dir=tmp_path / "logs", label="missing", stop=None)
     assert results[0].status == "error"
+
+
+def test_status_matches_shared_contract_and_masks_untrusted_fields(monkeypatch):
+    from pathlib import Path
+
+    from scranton_pipeline.public_records import public_status
+    from scranton_pipeline.tools import secrets
+
+    monkeypatch.setattr(secrets, "_KNOWN", set())
+    sample = json.loads((Path(__file__).parents[3] / "test/core/fixtures/public-status.json").read_text())
+    Redactor(sample["known"])
+    status = RunStatus.model_validate(sample["input"])
+    shown = public_status(status)
+    assert {key: shown[key] for key in sample["input"]} == sample["expected"]
+    exact = "abcd" * 16
+    Redactor([exact])
+    info = public_status(status.model_copy(update={"pending": {"gate": "foo-cred", "digest": exact}}))
+    assert info["pending"] == {"gate": "[REDACTED]", "digest": "[REDACTED]"}

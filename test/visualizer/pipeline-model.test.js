@@ -758,6 +758,7 @@ test('announcement names a revised plan gate', () => {
 // ------------------------------------------------------------ sections 21, 23 and 24: evidence grounding, guidance
 
 // exactly the status.grounding example of section 24
+const crit = (id, verified_by, state, by, checks = []) => ({ id, verified_by, state, by, checks });
 const G24 = {
   mode: 'enforce', answer: 1.0, trajectory: 0.875, unadjusted: 0.9375, violation_rate: 0.1667, adjusted: 0.651, tier: 'major', outputs: 6,
   violations: { false_absence: 1 }, criteria: [{ id: 'c1', verified_by: 'checks', state: 'demonstrated', by: 'baseline', checks: ['unit'] }],
@@ -801,7 +802,6 @@ const PLAN_DOC = parsePlan({ acceptance_criteria: [
 
 // guards the CRITERION_STATES / DEMONSTRATED_BY words, the `checks` and `note` lines and the score lines of evidenceView
 test('evidenceView: every criterion state in plain words, the check ids, the score with its parts, the plan text by id', () => {
-  const crit = (id, verified_by, state, by, checks = []) => ({ id, verified_by, state, by, checks });
   const g = parseStatus(runStatus({ grounding: { ...G24, criteria: [
     crit('c1', 'checks', 'demonstrated', 'baseline', ['unit']), crit('c2', 'checks', 'demonstrated', 'probe', ['unit', 'e2e']),
     crit('c3', 'review', 'attested', 'review'), crit('c4', 'checks', 'met_not_demonstrated', 'none'), crit('c5', 'checks', 'not_met', 'none', ['unit']),
@@ -984,4 +984,73 @@ test('buildRunBody: grounding and guidance are always sent, enforce and off unle
   }
   assert.deepEqual(pick(buildRunBody({ demo: true, task: '', delivery: 'apply', sandbox: 'docker', grounding: 'observe', guidance: true })), ['observe', true]);
   assert.deepEqual(pick(buildRunBody({ demo: true, task: '', delivery: 'apply', sandbox: 'docker' })), ['enforce', false]);
+});
+
+test('chat status and run info use settled usage without counting reservations twice', () => {
+  const status = runStatus({ usage: { calls: 10, input_tokens: 800, output_tokens: 500, estimated_cost: 1.2,
+    reserved_calls: 2, reserved_input_tokens: 200, reserved_tokens: 300 } });
+  assert.deepEqual(parseStatus(status).usage, { calls: 8, inputTokens: 600, outputTokens: 400, cost: null });
+  const doc = parseRunDoc({ status, usage: { calls: 9, input: 623, output: 430, cost: null, budgetTokens: 800, reservedTokens: 64 } });
+  assert.deepEqual(doc.status.usage, { calls: 9, inputTokens: 623, outputTokens: 430, cost: null });
+});
+
+test('provider wait messages distinguish refusal, delayed retry eligibility and unknown errors', () => {
+  const format = (data) => eventText({ type: 'llm_call', data: { role: 'planner', model: 'm', ok: false, ...data } });
+  assert.match(format({ reason: 'rate_limited', retry_after_ms: 2200 }), /rate limited · provider wait 3s/);
+  assert.match(format({ reason: 'transport', retry_after_ms: 122000 }), /unavailable · provider wait 2m 02s/);
+  assert.match(format({ reason: 'limit_reached' }), /account limit reached/);
+  assert.doesNotMatch(format({ reason: 'UNKNOWN-SECRET', retry_after_ms: '100' }), /SECRET|wait/);
+  assert.doesNotMatch(format({ ok: true, reason: 'rate_limited', retry_after_ms: 9999 }), /limited|wait/);
+});
+
+test('criterion evidence separates missing coverage, changed inputs and baseline errors from real failures', () => {
+  const criteria = [
+    { ...crit('c1', 'checks', 'demonstrated', 'baseline', ['unit', 'lint']), previous: [{ id: 'unit', status: 'timed_out' }, { id: 'lint', status: 'error' }] },
+    crit('c2', 'checks', 'undecided', 'none', []),
+    { ...crit('c3', 'checks', 'unclear', 'none', ['unit']), batch_modified_tracked: true },
+    { ...crit('c4', 'checks', 'demonstrated', 'baseline', ['unit']), previous: [{ id: 'unit', status: 'bad' }] },
+  ];
+  const checks = [{ id: 'unit', status: 'failed', batch_modified_tracked: true, log_truncated: true, baseline_unchanged: true }];
+  const s = parseStatus(runStatus({ checks, grounding: { ...G24, criteria } }));
+  const c = evidenceView(s.grounding).criteria;
+  assert.equal(c[0].detail, 'passes now · unit timed out before · lint could not run before');
+  assert.equal(c[1].label, 'no required checks');
+  assert.ok(c[1].loud && !c[1].checks);
+  assert.equal(c[2].detail, 'checks changed tracked files');
+  assert.ok(c[2].loud);
+  assert.equal(c[3].detail, 'passes now');
+  assert.ok(s.checks[0].batchModifiedTracked && s.checks[0].logTruncated && s.checks[0].baselineUnchanged);
+});
+
+test('probe evidence credits a confirmed reversal only for matching checks and discards invalid comparisons', () => {
+  const criteria = [crit('c1', 'checks', 'demonstrated', 'probe', ['unit'])];
+  const pair = { id: 'unit', status: 'demonstrated', control: 'passed', restored: 'failed', repeat_restored: 'failed', repeat_control: 'passed' };
+  const show = (pairs, extra) => evidenceView(parseStatus(runStatus({ grounding: {
+    ...G24, criteria, probe: { status: 'demonstrated', pairs, ...extra },
+  } })).grounding);
+  const proof = show([pair]);
+  assert.match(proof.criteria[0].detail, /twice without the change/);
+  assert.equal(proof.pairs[0].outcome, 'Confirmed twice');
+  assert.deepEqual(proof.pairs[0].withChange, ['passed', 'passed']);
+  assert.deepEqual(proof.pairs[0].withoutChange, ['failed', 'failed']);
+  for (const bad of [{ id: 'other' }, { repeat_restored: 'timed_out' }, { repeat_control: 'oops' }, { reason: 'weird' }]) {
+    const v = show([{ ...pair, ...bad }]);
+    assert.doesNotMatch(v.criteria[0].detail, /twice|fail/);
+  }
+  const changed = show([null, 'junk', pair], { reason: 'workspace_changed' });
+  assert.equal(changed.pairs.length, 1);
+  assert.equal(changed.pairs[0].outcome, 'Workspace changed during comparison');
+  assert.doesNotMatch(changed.criteria[0].detail, /twice|fail/);
+  assert.ok(changed.criteria[0].loud);
+  assert.equal(show([{ ...pair, reason: 'inconsistent' }]).pairs[0].outcome, 'Results changed between runs');
+  assert.equal(show([{ ...pair, reason: 'budget' }]).pairs[0].outcome, 'Time budget reached');
+  assert.equal(show([{ ...pair, reason: 'toString' }]).pairs[0].outcome, 'Inconclusive');
+});
+
+test('a missing partial patch has unknown file count and an explicit zero remains zero', () => {
+  for (const [value, expected] of [[null, null], [undefined, null], [-1, null], [0, 0], [30, 30]]) {
+    const s = parseStatus(runStatus({ delivery: { files: value } }));
+    assert.equal(s.delivery.files, expected);
+  }
+  assert.equal(parsePlan({ steps: [{ files: [{ path: 'src/thing\u2067.js' }] }] }).steps[0].files[0].path, 'src/thing<U+2067>.js');
 });

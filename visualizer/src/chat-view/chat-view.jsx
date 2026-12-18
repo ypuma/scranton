@@ -1,13 +1,14 @@
 // The Chat view's transcript: a chat's runs as one conversation (public/js/chat-view.js), the agents working now at
 // its end (chat-live.js), and Jump to latest. It follows the newest entry unless the reader scrolled back, keeps
 // their place while the view is hidden, and never answers anything itself.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { FOLLOW_SLACK_PX } from '/js/chat-view.js';
+import { memo, useLayoutEffect, useRef, useState } from 'react';
+import { useTranscriptPosition } from './position.js';
 import { splitKeyword, keywordWords, isLong, entryLabel, REPLY_LABEL } from '/js/chat-entries.js';
 import { formatWhen } from '/js/format.js';
 import { STATUS_GLYPH } from '/js/pipeline.js';
 import { useStore } from '../use-store.js';
 import { CopyButton, RichText } from '../shared/text.jsx';
+import { Mark } from '../shared/mark.jsx';
 import { PlanBrief } from '../shared/plan.jsx';
 
 function Time({ ts }) {
@@ -20,7 +21,7 @@ function Head({ x, keyword, copy }) {
   const waiting = !keyword && x.kind === 'question' && x.tone === 'warn';
   return (
     <div className="chat-head">
-      {/* a reply is named by what it is, then by who wrote it */}
+      {x.kind === 'reply' && <Mark />}
       {x.kind === 'reply' && <span className="chat-kind">{REPLY_LABEL[x.replyKind] ?? 'Reply'}</span>}
       <span className="chat-who">{x.who?.name || 'Scranton'}</span>
       {x.kind !== 'reply' && x.who?.title && <span className="chat-role">{x.who.title}</span>}
@@ -34,7 +35,7 @@ function Head({ x, keyword, copy }) {
 }
 
 // cont: the entry follows its speaker's label line (chat-entries.js followers), so it does without its own
-function Entry({ item, open, store, plan }) {
+const Entry = memo(function Entry({ item, open, store, plan }) {
   const { x, cont, offer } = item;
   // one quiet line: who, where, what
   if (x.kind === 'activity') {
@@ -60,7 +61,7 @@ function Entry({ item, open, store, plan }) {
   const long = !brief && isLong(text);
   return (
     <article className={copyable ? 'chat-entry copy-host' : 'chat-entry'} data-entry={x.id} data-kind={x.kind} data-cont={String(cont)} data-tone={x.tone || undefined}
-      aria-label={entryLabel(x)} data-final={x.kind === 'agent' ? String(x.final === true) : undefined} data-long={String(long)} data-open={open ? '' : undefined}>
+      data-docked={x.docked || undefined} aria-label={entryLabel(x)} data-final={x.kind === 'agent' ? String(x.final === true) : undefined} data-long={String(long)} data-open={open ? '' : undefined}>
       <Head x={x} keyword={keyword} copy={copyable && <CopyButton text={text} what={x.kind === 'reply' ? `the ${(REPLY_LABEL[x.replyKind] ?? 'Reply').toLowerCase()}` : 'this message'} />} />
       {text.trim() && (
         // what a person typed is shown as typed; what a model wrote goes through the Markdown subset
@@ -83,7 +84,7 @@ function Entry({ item, open, store, plan }) {
       {offer && <button type="button" className="btn btn-small chat-ask" data-ask={x.id} onClick={() => store.ask(x.id)}>{offer}</button>}
     </article>
   );
-}
+});
 
 function Tools({ g, store }) {
   const t = g.tools;
@@ -98,13 +99,110 @@ function Tools({ g, store }) {
   );
 }
 
-function Run({ g, s, store }) {
-  const items = g.entries.map((item) => <Entry key={item.x.id} item={item} open={s.expanded.has(item.x.id)} store={store} plan={s.plan} />);
-  if (g.tools) items.splice(Math.min(1, items.length), 0, <Tools key="tools" g={g} store={store} />);
-  return <section className="chat-run" data-run-id={g.runId}>{items}</section>;
+// Give the newest part of a large replay one frame of its own. A stable end id
+// per batch lets WebKit lay out the newly inserted siblings independently.
+const BATCH = 64;
+function useHistory(g, active, reader) {
+  const [ends] = useState(() => {
+    if (g.earlier || g.entries.length <= 360) return null;
+    const ids = new Set();
+    for (let i = g.entries.length - 1; i > 0; i -= BATCH) ids.add(g.entries[i].x.id);
+    return ids;
+  });
+  const [cursor, setCursor] = useState(() => ends && g.entries.at(-BATCH).x.id);
+  const index = cursor && !g.earlier ? g.entries.findIndex(item => item.x.id === cursor) : 0;
+  const pending = index > 0;
+  // A new tail event every frame must not keep cancelling the scheduled prepend.
+  const nextId = index > BATCH ? g.entries[index - BATCH].x.id : null;
+  const filling = useRef(false);
+  const finish = () => { filling.current = true; setCursor(null); };
+  useLayoutEffect(() => {
+    if (filling.current) reader.restore();
+    filling.current = false;
+    if (!active || !pending) return undefined;
+    let frame;
+    function next() {
+      if (reader.atStart() || nextId == null) return finish();
+      if (reader.scrolling()) {
+        frame = requestAnimationFrame(next);
+        return;
+      }
+      filling.current = true;
+      setCursor(nextId);
+    }
+    frame = requestAnimationFrame(next);
+    return () => cancelAnimationFrame(frame);
+  }, [pending, nextId, active, reader]);
+  return { ends, index: Math.max(0, index), finish };
 }
 
-function LiveEntry({ a, live }) {
+// Measure once before allowing the browser to skip offscreen layout. Keep
+// the actual entries in the document for selection and find-in-page.
+function HistorySlice({ children }) {
+  const box = useRef(null);
+  useLayoutEffect(() => {
+    const node = box.current;
+    const height = node.getBoundingClientRect().height;
+    if (height && globalThis.ResizeObserver) {
+      node.style.containIntrinsicBlockSize = 'auto ' + height + 'px';
+      node.style.contentVisibility = 'auto';
+    }
+  }, []);
+  return <section ref={box} role="presentation" className="chat-slice">{children}</section>;
+}
+
+function batches(rows, ends, draw) {
+  if (!ends) return rows.map(draw);
+  const blocks = [];
+  let page = [];
+  for (const item of rows) {
+    page.push(draw(item));
+    if (ends.has(item.x.id)) {
+      blocks.push(<HistorySlice key={'batch-' + item.x.id}>{page}</HistorySlice>);
+      page = [];
+    }
+  }
+  if (page.length) blocks.push(<section key="latest" role="presentation" className="chat-slice">{page}</section>);
+  return blocks;
+}
+
+const Run = memo(function Run({ g, expanded, plan, day, store, reader, follow, active }) {
+  const { ends, index, finish } = useHistory(g, active, reader);
+  const draw = item => <Entry key={item.x.id} item={item} open={expanded.has(item.x.id)} store={store} plan={plan} day={day} />;
+  // Only fold routine work between request and reply. A reply must not reparent
+  // a message being read. Already folded exchanges stay folded on scroll.
+  const unfolded = useRef(false);
+  const request = g.entries[0]?.x.kind === 'request';
+  const reply = g.entries.at(-1)?.x;
+  const work = g.entries.slice(1, -1);
+  const fold = (follow || !unfolded.current) && !g.tools && request && reply?.kind === 'reply' && reply.tone === 'ok'
+    && (work.length >= 3 || work.some(({ x }) => x.kind === 'agent' && x.text?.trim() && x.text.trim() === reply.text?.trim()))
+    && work.every(({ x, offer }) => (x.kind === 'activity' || x.kind === 'agent')
+      && (!x.tone || x.tone === 'ok') && !x.plan?.length && !offer);
+  useLayoutEffect(() => { unfolded.current = !fold; });
+  const items = [];
+  if (request) items.push(draw(g.entries[0]));
+  const start = Math.max(index, request ? 1 : 0);
+  if (fold) {
+    const label = work.length === 1 ? work[0].x.who?.name || '1 step' : work.length + ' steps';
+    items.push(
+      <details className="work-log" key="work" onToggle={reader.read}>
+        <summary onClick={() => { reader.opening(); if (index) finish(); }}>Agent activity · {label}</summary>
+        {batches(g.entries.slice(start, -1), ends, draw)}
+      </details>,
+      draw(g.entries.at(-1)),
+    );
+  } else {
+    if (index) items.push(<button type="button" className="msg-more" key="fill" onClick={() => { reader.focus(); finish(); }}>
+      Show all earlier messages now
+    </button>);
+    items.push(...batches(g.entries.slice(start), ends, draw));
+  }
+  if (g.tools) items.splice(Math.min(1, items.length), 0, <Tools key="tools" g={g} store={store} />);
+  return <section className="chat-run" data-run-id={g.runId} aria-busy={index ? true : undefined}>{items}</section>;
+});
+
+const LiveEntry = memo(function LiveEntry({ a, canThink, live }) {
   const body = useRef(null);
   const t = a.text;
   // the newest lines are the ones to read: the box shows its end
@@ -117,139 +215,29 @@ function LiveEntry({ a, live }) {
       </div>
       <span className="chat-live-label" hidden={!t}>{t?.label}</span>
       <p className="chat-live-body mono" aria-live="off" hidden={!t} ref={body}>{t ? `${t.cut ? '... ' : ''}${t.body}` : ''}</p>
-      <button type="button" className="msg-more chat-live-more" hidden={!live.canThink} onClick={() => live.openThinking()}>Open in Thinking</button>
+      <button type="button" className="msg-more chat-live-more" hidden={!canThink} onClick={() => live.openThinking()}>Open in Thinking</button>
     </article>
   );
-}
+});
 
-// skips the first run of an effect: it answers a count that went up, not the one it started with
-function useBumped(value, fn) {
-  const first = useRef(true);
-  useEffect(() => {
-    if (first.current) {
-      first.current = false;
-      return;
-    }
-    fn();
-  }, [value]);
-}
-
-export function ChatView({ store, live }) {
-  const s = useStore(store);
-  const l = useStore(live);
-  const scroller = useRef(null);
-  const list = useRef(null);
-  const jumpRef = useRef(null);
-  const [jump, setJump] = useState({ follow: true, unseen: 0 });
-  const r = useRef({ follow: true, readTop: 0, unseen: 0, lastHeight: 0, seen: new Set(), drawn: null, lived: null, changed: false, added: 0, stick: false, epoch: s.epoch }).current;
-
-  // A hidden view has no box: every measurement is 0, so it would always read as at the bottom.
-  const laidOut = () => (scroller.current?.clientHeight ?? 0) > 0;
-  const atBottom = () => {
-    const el = scroller.current;
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_SLACK_PX;
-  };
-  const showJump = () => {
-    // the button is about to go: the transcript it belongs to takes the focus, not the page
-    if (r.follow && document.activeElement === jumpRef.current) scroller.current?.focus({ preventScroll: true });
-    setJump({ follow: r.follow, unseen: r.unseen });
-  };
-  const toBottom = () => {
-    if (!scroller.current) return;
-    scroller.current.scrollTop = scroller.current.scrollHeight;
-    r.follow = true;
-    r.unseen = 0;
-    showJump();
-  };
-  if (s.epoch !== r.epoch) {
-    // another chat: nothing of the previous conversation carries over
-    r.epoch = s.epoch;
-    r.follow = true;
-    r.readTop = 0;
-    r.unseen = 0;
-    r.seen = new Set();
-  }
-  // before the page changes: whether the reader followed (follow, not only the position: a box that just shrank
-  // because the dock grew is off the bottom), and how many entries of the run on screen are new
-  if (s !== r.drawn || l !== r.lived) {
-    r.stick = r.follow || (laidOut() && atBottom());
-    if (s !== r.drawn) {
-      r.changed = true;
-      for (const g of s.groups) {
-        for (const { x } of g.entries) {
-          if (r.seen.has(x.id)) continue;
-          r.seen.add(x.id);
-          if (!g.earlier) r.added += 1;
-        }
-      }
-    }
-    r.drawn = s;
-    r.lived = l;
-    r.liveChanged = true;
-  }
-  // an entry that goes takes its button, and the focus with it: the transcript gets the focus, never the page
-  r.held = Boolean(list.current?.contains(document.activeElement));
-  useLayoutEffect(() => {
-    if (r.held && !list.current.contains(document.activeElement)) scroller.current.focus({ preventScroll: true });
-    if (r.changed) {
-      r.changed = false;
-      const added = r.added;
-      r.added = 0;
-      if (r.stick) toBottom();
-      else {
-        r.unseen += added;
-        showJump();
-      }
-    } else if (r.liveChanged && r.stick && scroller.current) {
-      // a reader at the end of the transcript stays there while the working agents grow
-      scroller.current.scrollTop = scroller.current.scrollHeight;
-    }
-    r.liveChanged = false;
-  });
-  // opening a run or an entry is reading it: the next entry must not scroll it away
-  useBumped(s.measure, () => {
-    if (laidOut()) r.follow = atBottom();
-    showJump();
-  });
-  useBumped(s.bottom, toBottom);
-  // on screen again: entries that came in while the view had no box could not scroll it, so a follower gets the
-  // newest entry and a reader the place they left
-  const showAgain = () => {
-    if (!laidOut()) return;
-    if (r.follow) toBottom();
-    else scroller.current.scrollTop = r.readTop;
-  };
-  useBumped(s.reveal, showAgain);
-  // shown by the view switch, or resized by the dock growing under it: the scroller says so itself
-  useEffect(() => {
-    if (!globalThis.ResizeObserver) return undefined;
-    const ro = new ResizeObserver(() => {
-      const h = scroller.current.clientHeight;
-      if (h > 0 && r.lastHeight === 0) showAgain();
-      else if (h > 0 && r.follow) toBottom();
-      r.lastHeight = h;
-    });
-    ro.observe(scroller.current);
-    return () => ro.disconnect();
-  }, []);
-  const onScroll = () => {
-    if (!laidOut()) return;
-    r.follow = atBottom();
-    r.readTop = scroller.current.scrollTop;
-    if (r.follow) r.unseen = 0;
-    showJump();
-  };
+export function ChatView({ store, live, visible }) {
+  const active = useStore(visible) ?? true;
+  const s = useStore(store, active);
+  const l = useStore(live, active);
+  const { scroller, list, jumpRef, reader, jump } = useTranscriptPosition(s, l);
   return (
     <>
-      <div className="chatview-scroll" id="chat-view-scroll" tabIndex={0} role="group" aria-label="Conversation, newest at the bottom" ref={scroller} onScroll={onScroll}>
+      <div className="chatview-scroll" id="chat-view-scroll" tabIndex={0} role="group" aria-label="Conversation, newest at the bottom" ref={scroller}
+        onScroll={reader.scroll} onWheelCapture={reader.interact} onTouchStartCapture={reader.interact}
+        onKeyDownCapture={reader.interact} onPointerDownCapture={reader.interact}>
         <div className="chatview-list" id="chat-view-list" ref={list}>
-          {s.groups.map((g) => <Run key={g.runId} g={g} s={s} store={store} />)}
+          {s.groups.map((g) => <Run key={g.runId} g={g} expanded={s.expanded} plan={s.plan} day={s.day} store={store} reader={reader} follow={jump.follow} active={active} />)}
         </div>
         <div className="chat-live" id="chat-live" role="group" aria-label="Agents working now" hidden={!l.agents.length}>
-          {l.agents.map((a) => <LiveEntry key={a.id} a={a} live={live} />)}
+          {l.agents.map((a) => <LiveEntry key={a.id} a={a} canThink={l.canThink} live={live} />)}
         </div>
       </div>
-      <button type="button" className="jump" id="chat-view-jump" hidden={jump.follow} ref={jumpRef} onClick={toBottom}>{jump.unseen ? `${jump.unseen} new · Jump to latest` : 'Jump to latest'}</button>
+      <button type="button" className="jump" id="chat-view-jump" hidden={jump.follow} ref={jumpRef} onClick={reader.pin}>{jump.unseen ? `${jump.unseen} new · Jump to latest` : 'Jump to latest'}</button>
     </>
   );
 }

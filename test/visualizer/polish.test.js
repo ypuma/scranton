@@ -37,7 +37,7 @@ test('only a pending human alert is eligible for consolidation; reason and termi
   }
   const css = read('styles.css');
   // the answer panel is an island that draws #hitl only while a decision is open
-  assert.match(css, /\.main:has\(#hitl\) > \.alert\[data-kind="human"\] \{ display: none; \}/);
+  assert.match(css, /\.main:has\(#hitl\) #alert-island \.alert\[data-kind="human"\] \{ display: none; \}/);
 });
 
 test('the transcript establishes a containing block for absolute accessible labels without clipping focus or changing follow logic', () => {

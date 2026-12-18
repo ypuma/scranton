@@ -33,7 +33,7 @@ export function createFormDialogStore({ onClosed = () => {} } = {}) {
       if (snap.open) set({ ...snap, ...change, fields: { ...snap.fields, ...change.fields } });
     },
     setField(name, value) {
-      if (!snap.open) return;
+      if (!snap.open || snap.busy) return;
       // limits: the longest text a field takes, as maxlength cut it
       const max = snap.limits?.[name];
       if (typeof value === 'string' && max) value = value.slice(0, max);
@@ -46,7 +46,9 @@ export function createFormDialogStore({ onClosed = () => {} } = {}) {
       const mine = action;
       if (!mine || snap.busy || snap.waiting) return;
       set({ ...snap, busy: true, error: '' });
-      const r = (await mine(snap.fields)) ?? {};
+      let r;
+      try { r = (await mine(snap.fields)) ?? {}; }
+      catch { r = { error: 'Could not confirm the change. Check the project list before trying again.' }; }
       if (action !== mine) return;
       set({ ...snap, busy: false, error: r.error ?? '', invalid: r.field ?? null, focus: r.field ? { to: r.field, seq: ++seq } : snap.focus });
     },

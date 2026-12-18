@@ -43,28 +43,45 @@ export function createVoiceSettingsStore({ voice, audio = { startLevelTest }, ti
     testTimer = null;
     const t = test;
     test = null;
-    if (t && t !== 'starting') t.stop();
+    if (t) voice.testing?.(false);
+    t?.controller.abort();
+    t?.meter?.stop();
+    testNote = QUIET;
     level = 0;
     changed();
   }
 
   async function startTest() {
-    test = 'starting';
+    if (voice.session()) {
+      testNote = { text: 'Finish dictation before testing the microphone.', tone: 'error' };
+      changed();
+      return;
+    }
+    const current = { controller: new AbortController(), meter: null };
+    voice.testing?.(true);
+    test = current;
     testNote = QUIET;
     changed();
     let t;
     try {
-      t = await audio.startLevelTest({ onLevel: (v) => { level = v; changed(); } });
+      t = await audio.startLevelTest({
+        signal: current.controller.signal,
+        onLevel(v) {
+          if (test !== current || Math.round(level * 100) === Math.round(v * 100)) return;
+          level = v;
+          changed();
+        },
+      });
     } catch (err) {
-      if (test !== 'starting') return;
+      if (test !== current) return;
       stopTest();
       testNote = { text: ERRORS[captureError(err)], tone: 'error' };
       changed();
       return;
     }
-    if (test !== 'starting') return t.stop();
-    test = t;
-    testNote = { text: 'Speak: the bar follows your voice. Nothing is recorded.', tone: '' };
+    if (test !== current) return t.stop();
+    current.meter = t;
+    testNote = { text: 'Speak to check the input level.', tone: '' };
     testTimer = timers.setTimeout(stopTest, TEST_MS);
     changed();
   }
@@ -97,9 +114,9 @@ export function createVoiceSettingsStore({ voice, audio = { startLevelTest }, ti
     setLanguage: (language) => { if (language !== (voice.status()?.language ?? 'auto')) act(() => voice.settings({ language })); },
     setModel: (id) => act(() => voice.settings({ model: id })),
     download: (id) => act(() => voice.download(id)),
-    cancel: (id) => act(async () => {
+    cancel: (id, progress) => act(async () => {
       cancelling.add(id);
-      const out = await voice.remove(id);
+      const out = await voice.remove(id, progress ?? {});
       if (!out.ok) cancelling.delete(id);
       return out;
     }),

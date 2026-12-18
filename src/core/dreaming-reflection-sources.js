@@ -1,11 +1,9 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { knownSecrets, maskDiagnostic } from './diagnostic-secrets.js';
+import { digest as hash } from './dreaming/storage.js';
+import { historyBudget, historyRuns, journal, json, validName as id } from './dreaming/history.js';
 import { redact, boundedRedact, REFLECTION_SIZE } from './dreaming/reflection.js';
 
-const hash = (v) => createHash('sha256').update(v).digest('hex');
-const id = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
-const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
 // Short parts keep their full text; what they leave unused goes to longer parts (water-filling).
 function share(lengths, budget = REFLECTION_SIZE.runChars, cap = REFLECTION_SIZE.partChars) {
   const out = lengths.map(() => 0);
@@ -25,66 +23,19 @@ const fail = () => { throw Error('Unavailable reflection source'); };
 export function createDreamingReflectionSources({ dataDir, projectId, env = process.env }) {
   if (!id(projectId)) fail();
   const base = path.resolve(dataDir), scope = `projects/${projectId}`;
-  function safe(rel) {
-    let p = base;
-    for (const part of ['', ...rel.split('/')]) {
-      if (part) { if (!id(part.replace(/\.[a-z]+$/, '')) && !/^[A-Za-z0-9_.-]+$/.test(part) || part === '.' || part === '..') fail(); p = path.join(p, part); }
-      const s = fs.lstatSync(p);
-      if (s.isSymbolicLink() || fs.realpathSync(p) !== p) fail();
-    }
-    return p;
-  }
-  function entries(rel) {
-    try {
-      const dir = fs.opendirSync(safe(rel)), names = [];
-      try { let e; while ((e = dir.readSync())) { if (names.length === 128) fail(); names.push(e.name); } }
-      finally { dir.closeSync(); }
-      return names.filter(id).sort();
-    } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
-  }
-  function read(rel, budget, json = true) {
-    const p = safe(rel), fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    try {
-      const s = fs.fstatSync(fd), max = json ? 262144 : 2097152;
-      if (!s.isFile() || s.nlink !== 1 || s.size > max || s.size > budget.bytes) fail();
-      const b = Buffer.alloc(s.size + 1); let n = 0, count;
-      while (n < b.length && (count = fs.readSync(fd, b, n, b.length - n, null))) n += count;
-      if (n !== s.size || fs.fstatSync(fd).size !== n) fail();
-      budget.bytes -= n;
-      const raw = b.subarray(0, n), text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
-      const value = json ? JSON.parse(text) : text;
-      if (json && !object(value)) fail();
-      return { value, source: { path: rel, sha256: hash(raw) } };
-    } finally { fs.closeSync(fd); }
-  }
-  function clean(value) {
+  function clean(value, secrets) {
     if (typeof value !== 'string') return '';
-    let text = value;
-    for (const [name, v] of Object.entries(env)) if (/KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(name) && typeof v === 'string' && v.length >= 4) text = text.split(v).join('[redacted]');
-    return redact(text.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-      .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
-      .replace(/\bBearer\s+\S+|\b(?:sk|ghp|github_pat)[-_][A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gi, '[redacted]')
-      .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]')
+    return redact(maskDiagnostic(value, secrets).replace(/[\x00-\x1f]/g, ' ')
       .replace(/\b[A-Za-z]:[\\/][^\s"<>]+|\\\\[^\s"<>]+|(^|[\s"'(=])\/[^\s"<>]+/g, ' [private path]')
       .replace(/https?:\/\/[^\s]+/gi, (url) => { try { const u = new URL(url); return u.username || u.password || u.search || u.hash ? '[private URL]' : url; } catch { return '[private URL]'; } }).trim());
   }
   function collectReflection() {
-    const runs = [], limitations = new Set(), budget = { bytes: 16 * 1024 * 1024 };
+    const runs = [], limitations = new Set(), budget = historyBudget();
     const excluded = () => limitations.add(unavailable);
-    function journal(rel, engine, runId) {
-      const r = read(rel, budget, false);
-      if (!r.value.endsWith('\n')) fail();
-      const rows = r.value.trimEnd().split('\n').map((s) => JSON.parse(s));
-      if (!rows.length || rows.length > 10000 || rows.some((e, i) => !object(e) || e.seq !== i + 1 || (engine === 'team' ? e.v !== 1 || e.runId !== runId : e.run_id !== runId))) fail();
-      if (rows[0].type !== 'run_started' || rows.at(-1).type !== 'run_finished') fail();
-      return { rows, source: r.source };
-    }
-    function team(hive, archiveId = null) {
-      const root = archiveId === null ? hive : `${hive}/runs/${archiveId}`;
-      const first = read(`${root}/events.jsonl`, budget, false);
-      const start = JSON.parse(first.value.split('\n')[0]);
-      if (!id(start.runId) || (archiveId !== null && archiveId !== start.runId)) fail();
-      const r = journal(`${root}/events.jsonl`, 'team', start.runId), end = r.rows.at(-1);
+    function team(root, archiveId, chatId) {
+      const hive = scope + '/chats/' + chatId + '/hive';
+      const r = journal(base, root + '/events.jsonl', budget, 'team', archiveId);
+      const start = r.rows[0], end = r.rows.at(-1);
       if (start.execution?.simulated || start.demo || start.internal || !['success', 'partial', 'failed', 'aborted'].includes(end.status)) return;
       const parts = [];
       for (const e of r.rows.toReversed()) {
@@ -106,36 +57,31 @@ export function createDreamingReflectionSources({ dataDir, projectId, env = proc
       runs.push({ key: `team:${start.runId}:${hive}`, at: end.ts, parts, sources: [source] });
     }
     function pipeline(root, runId) {
-      const s = read(`${root}/status.json`, budget), m = read(`${root}/run.json`, budget);
+      const read = (file) => json(base, file, budget);
+      const s = read(`${root}/status.json`), m = read(`${root}/run.json`);
       if (s.value.run_id !== runId || m.value.run_id !== runId || m.value.demo || m.value.internal || !['succeeded', 'failed', 'cancelled', 'rejected'].includes(s.value.status)) return;
-      const r = journal(`${root}/events.jsonl`, 'pipeline', runId), parts = [];
+      const r = journal(base, root + '/events.jsonl', budget, 'pipeline', runId), parts = [];
       if (r.rows.at(-1).data?.status !== s.value.status) fail();
       parts.push({ role: 'user', text: m.value.task, at: m.value.created_at });
       parts.push({ role: 'outcome', text: `Recorded Pipeline terminal status: ${s.value.status}.`, at: s.value.updated_at });
       const sources = [s.source, m.source, r.source];
       try {
-        const reply = read(`${root}/delivery/reply.json`, budget);
+        const reply = read(`${root}/delivery/reply.json`);
         parts.push({ role: 'assistant', text: reply.value.text, at: s.value.updated_at, sources: [s.source, m.source, reply.source] });
       } catch (e) { if (e.code !== 'ENOENT') excluded(); }
       for (const c of Array.isArray(s.value.checks) ? s.value.checks.slice(-3) : []) if (['passed', 'failed', 'timed_out', 'error'].includes(c?.status)) parts.push({ role: 'outcome', text: `Recorded check status: ${c.status}.`, at: s.value.updated_at });
       runs.push({ key: `pipeline:${runId}:${root}`, at: s.value.updated_at, parts, sources });
     }
-    let chats = [];
-    try { chats = entries(`${scope}/chats`); } catch { excluded(); }
-    for (const chatId of chats) try {
-      const root = `${scope}/chats/${chatId}`, meta = read(`${root}/chat.json`, budget).value;
-      if (meta.id !== chatId || meta.projectId !== projectId || meta.demo || meta.internal) fail();
-      if (meta.mixed || meta.engine === 'pipeline') for (const run of entries(`${root}/pipeline/runs`)) { try { pipeline(`${root}/pipeline/runs/${run}`, run); } catch { excluded(); } }
-      if (meta.mixed || meta.engine !== 'pipeline') {
-        if (path.resolve(meta.hiveDir ?? '') !== path.join(base, root, 'hive')) fail();
-        for (const run of entries(`${root}/hive/runs`)) { try { team(`${root}/hive`, run); } catch { excluded(); } }
-        try { team(`${root}/hive`); } catch (e) { if (e.code !== 'ENOENT') excluded(); }
-      }
-    } catch { excluded(); }
-    const signals = [];
-    const selected = [...new Map(runs.map((r) => [r.key, r])).values()].filter((r) => Number.isFinite(Date.parse(r.at))).sort((a, b) => b.at.localeCompare(a.at) || a.key.localeCompare(b.key)).slice(0, 4);
+    for (const { engine, root, runId, chatId } of historyRuns(base, projectId, budget, excluded)) {
+      try {
+        if (engine === 'team') team(root, runId, chatId);
+        else pipeline(root, runId);
+      } catch { excluded(); }
+    }
+    const signals = [], secrets = knownSecrets(env);
+    const selected = [...new Map(runs.map((r) => [r.key, r])).values()].filter((r) => Number.isFinite(Date.parse(r.at))).sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.key.localeCompare(b.key)).slice(0, 4);
     for (const run of selected) {
-      const parts = run.parts.slice(0, 8), cleaned = parts.map((part) => clean(part.text)), allowance = share(cleaned.map((t) => t.length));
+      const parts = run.parts.slice(0, 8), cleaned = parts.map((part) => clean(part.text, secrets)), allowance = share(cleaned.map((t) => t.length));
       let remaining = REFLECTION_SIZE.runChars;
       for (const [i, part] of parts.entries()) {
         const text = boundedRedact(cleaned[i], Math.min(allowance[i], remaining));

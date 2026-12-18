@@ -15,6 +15,13 @@ export function summaryLine(text, max = 110) {
   return '';
 }
 
+export function breakerReason(title, failure) {
+  const report = summaryLine(failure, 300);
+  if (!report) return clip(title, 300);
+  const heading = clip(title, 180);
+  return clip(heading + (/[.!?:]$/.test(heading) ? ' ' : ': ') + report, 300);
+}
+
 export function planRequestBody(request, conversation = false) {
   return [
     '# Planning request',

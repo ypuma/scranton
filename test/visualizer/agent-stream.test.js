@@ -278,3 +278,18 @@ test('fallback: the /live poll runs only for agents without an open stream, unch
   const old = createAgentStreams({ url: () => null, fetch: server.ask, timers: manualTimers() });
   assert.equal(mergeLive({ get: () => ({ doc: parseLive(liveDoc), at: now }) }, old, now).doc.runId, 'other');
 });
+
+test('retry marker drops the interrupted answer until the next live attempt', () => {
+  const stream = createStreamTail(), step = 'llm:1';
+  const retry = { attempt: 2, until: new Date().toISOString(), reason: 'temporary' };
+  stream.push({ type: 'attempt_start', step, attempt: 1 });
+  stream.push({ v: 1, step, attempt: 1, seq: 0, kind: 'text', delta: 'discard' });
+  assert.equal(stream.push({ type: 'retry_wait', step, attempt: 1, retry }), true);
+  assert.deepEqual(stream.instance('dwight').retry, retry);
+  assert.equal(stream.instance('dwight').text, null);
+  assert.equal(stream.push({ v: 1, step, attempt: 1, seq: 1, kind: 'text', delta: 'too late' }), false);
+  stream.push({ type: 'attempt_start', step, attempt: 2 });
+  assert.equal(stream.instance('dwight').retry, undefined);
+  stream.push({ v: 1, step, attempt: 2, seq: 0, kind: 'text', delta: 'fresh' });
+  assert.equal(stream.instance('dwight').text, 'fresh');
+});

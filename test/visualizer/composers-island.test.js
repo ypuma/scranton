@@ -83,3 +83,68 @@ test('steering: recipient, message, block line, Send, its status line in place o
   await run(() => steer.set({ shown: false }));
   assert.equal($('chat-view-form').missing, true, 'out of the Chat view, or without a run, no form');
 });
+
+test('only a new shortcut outside composition can start a run or send a message', { skip: islandsSkip }, async () => {
+  const { act, mountComposers } = await loadIsland('chat/index.jsx');
+  const composer = fakeStore(FOLLOWUP, ['submit']);
+  const steer = fakeStore(STEER, ['submit']);
+  await act(async () => {
+    mountComposers({ followup: host('followup-island'), steer: host('steer-island') }, { followup: composer, steer });
+  });
+  for (const [id, store] of [['followup-text', composer], ['chat-view-input', steer]]) {
+    const key = async (attrs) => act(async () => {
+      const ev = new window.KeyboardEvent('keydown', { key: 'Enter', metaKey: true, cancelable: true, bubbles: true });
+      for (const [name, value] of Object.entries(attrs)) Object.defineProperty(ev, name, { value });
+      $(id).input.dispatchEvent(ev);
+    });
+    for (const attrs of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) await key(attrs);
+    assert.deepEqual(store.calls, [], id);
+    await key({});
+    assert.deepEqual(store.calls, [['submit']], id);
+  }
+});
+
+test('changing the owner of the same editor cancels dictation immediately, including while permission is pending', { skip: islandsSkip }, async () => {
+  const { act, mountComposers } = await loadIsland('chat/index.jsx');
+  const { createDictation } = await import('../../visualizer/public/js/dictation.js');
+  const { fakeServer, fakeTimers, status, settle } = await import('./fixtures/voice.js');
+  const server = fakeServer(status());
+  const clock = fakeTimers();
+  const starts = [], stops = [];
+  const permission = Promise.withResolvers();
+  const audio = { async startCapture({ signal }) {
+    const n = starts.push(signal);
+    if (n === 2) await permission.promise;
+    return { cancel: () => stops.push(n) };
+  } };
+  const hostA = host('followup-island'), hostB = host('steer-island');
+  const voice = createDictation({ fetcher: server.fetcher, audio, timers: clock });
+  await settle();
+  const composer = fakeStore({ ...FOLLOWUP, scope: 1 }, ['submit', 'setText']);
+  const steer = fakeStore({ ...STEER, scope: 1 }, ['submit', 'setTo', 'setText']);
+  const run = fn => act(async () => { fn(); await settle(); });
+  await run(() => mountComposers({ followup: hostA, steer: hostB }, { followup: composer, steer }));
+  const record = async id => {
+    const mic = document.querySelector('[data-dictate="' + id + '"]');
+    assert.equal(mic?.hidden, false, id);
+    await run(() => mic.querySelector('.dictate-mic').click());
+  };
+  const text = $(IDS.text).input;
+  await record(IDS.text);
+  await run(() => steer.set({ to: 'angela-m2' }));
+  assertSameNode($(IDS.text).input, text);
+  assert.deepEqual(stops, [1]);
+  await record('followup-text');
+  await run(() => composer.set({ scope: 2 }));
+  assert.equal(starts[1].aborted, true);
+  await run(() => permission.resolve());
+  assert.deepEqual(stops, [1, 2]);
+  await record(IDS.text);
+  await run(() => steer.set({ scope: 2 }));
+  await record('followup-text');
+  await run(() => composer.set({ shown: false }));
+  assert.deepEqual(stops, [1, 2, 3, 4]);
+  assert.equal(voice.session(), null);
+  assert.equal(server.voiceCalls('/api/voice/transcribe').length, 0);
+  assert.equal(clock.pending(250), 0);
+});

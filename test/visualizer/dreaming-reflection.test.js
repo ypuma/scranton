@@ -141,7 +141,7 @@ function harness({ answers = {}, held = [], over = {}, models = MODELS, proposeB
     const m = /^\/api\/projects\/([a-z0-9-]+)\/dreaming(?:\/([a-z/]+))?$/.exec(url);
     const key = `${m[1]}:${m[2] ?? 'status'}`;
     const body = opts.body === undefined ? undefined : JSON.parse(opts.body);
-    requests.push({ url, key, method: opts.method ?? 'GET', body });
+    requests.push({ url, key, method: opts.method ?? 'GET', body, headers: opts.headers });
     const answer = () => {
       if (answers[key]) return reply(...answers[key]);
       const doc = server[m[1]];
@@ -547,4 +547,176 @@ test('the disclosure states the same limits the server enforces', async () => {
   const { REFLECTION_SIZE } = await import('../../src/core/dreaming/reflection.js');
   const ui = await import('../../visualizer/public/js/dreaming.js');
   assert.deepEqual([ui.RUN_EXCERPT_MAX, ui.INPUT_MAX_CHARS, ui.COMPLETION_MAX_CHARS], [REFLECTION_SIZE.runChars, REFLECTION_SIZE.inputChars, REFLECTION_SIZE.outputChars]);
+});
+
+test('a stale action reports the conflict and never silently switches to the newest rollback point', async () => {
+  const h = harness({ over: { revision: SHA, canRollback: true, ...readyOver(),
+    undo: { settings: { enabled: true, reflectionEnabled: true }, restored: ['Offline tests'], removed: ['Old note'], discardsProposal: true } } });
+  await h.open();
+  const store = h.panel.store;
+  store.rollback();
+  const consent = h.confirms.at(-1);
+  assert.match(consent.detail, /Offline tests/);
+  assert.match(consent.detail, /Old note/);
+  assert.match(consent.detail, /may charge/i);
+  assert.match(consent.detail, /pending proposal/i);
+  h.server.core.revision = '2'.repeat(64);
+  store.retry(); await h.flush();
+  assert.match((await consent.action()).error, /changed/i);
+  assert.equal(h.posts().length, 0);
+});
+
+for (const kind of ['rollback', 'apply', 'propose']) {
+  test('a ' + kind + ' confirmation cannot pretend to succeed during a different write', async () => {
+    const h = harness({ held: ['core:sweep'], over: { revision: SHA, canRollback: true, ...(
+      kind === 'apply' ? readyOver() : { reflectionModel: 'anthropic/claude-x' }) } });
+    await h.open();
+    const store = h.panel.store;
+    store[kind]();
+    const pending = store.sweep();
+    try { assert.match((await h.confirms.at(-1).action()).error, /wait|progress/i); }
+    finally { await h.release('core:sweep'); await pending; }
+    assert.equal(h.posts().length, 1);
+    assert.equal(h.posts()[0].headers['If-Match'], '"dreams-' + SHA + '"');
+  });
+}
+
+test('force a new Generate confirmation if model, limits or request revision changed', async () => {
+  const h = harness({ over: { reflectionModel: 'anthropic/claude-x', revision: SHA } });
+  await h.open();
+  const store = h.panel.store;
+  store.propose();
+  h.server.core.reflectionMaxOutputTokens = 512;
+  store.retry(); await h.flush();
+  assert.match((await h.confirms.at(-1).action()).error, /changed/i);
+  store.propose();
+  store.setField('model', modelKey('openrouter', 'vendor/model-a'));
+  assert.match((await h.confirms.at(-1).action()).error, /changed/i);
+  store.propose();
+  assert.match(h.confirms.at(-1).detail, /512 output tokens/);
+  h.server.core.revision = '1'.repeat(64);
+  store.retry(); await h.flush();
+  assert.match((await h.confirms.at(-1).action()).error, /changed/i);
+  assert.equal(h.posts().length, 0);
+});
+
+test('a refused update reads current settings, keeps the draft and never resends it automatically', async () => {
+  const answers = { 'core:settings': [412, { error: 'Concurrent settings change' }] };
+  const h = harness({ answers, over: { revision: SHA } });
+  await h.open();
+  const store = h.panel.store;
+  store.setField('interval', '45');
+  Object.assign(h.server.core, { intervalMinutes: 21, revision: '2'.repeat(64) });
+  await store.saveSettings(); await h.flush();
+  const settings = () => store.snapshot().content.settings;
+  assert.equal(h.requests.at(-1).key, 'core:status');
+  assert.equal(h.posts().length, 1);
+  assert.equal(settings().fields.interval, '45');
+  assert.equal(settings().saveDisabled, true);
+  assert.match(settings().conflict, /21/);
+  await store.saveSettings();
+  assert.equal(h.posts().length, 1);
+  store.keepDraft();
+  delete answers['core:settings'];
+  await store.saveSettings();
+  assert.deepEqual(h.posts().at(-1).body, { intervalMinutes: 45 });
+  assert.equal(h.posts().at(-1).headers['If-Match'], '"dreams-' + '2'.repeat(64) + '"');
+});
+
+test('an unrelated server edit and an explicit sweep both preserve the unsaved draft', async () => {
+  const h = harness({ over: { revision: SHA } });
+  await h.open();
+  const store = h.panel.store;
+  store.setField('interval', '45');
+  Object.assign(h.server.core, { applyPolicy: true, revision: '3'.repeat(64) });
+  store.retry(); await h.flush();
+  assert.equal(store.snapshot().content.settings.fields.applyPolicy, true);
+  await store.sweep();
+  assert.equal(store.snapshot().content.settings.fields.interval, '45');
+  await store.saveSettings();
+  assert.deepEqual(h.posts().at(-1).body, { intervalMinutes: 45 });
+});
+
+test('an out-of-date status blocks changes but lets a user cancel the known job', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const answers = {};
+  const h = harness({ answers, over: { revision: SHA, reflectionModel: 'anthropic/claude-x' } });
+  await h.open();
+  const store = h.panel.store;
+  answers['core:status'] = [503, {}];
+  store.retry(); await h.flush();
+  assert.equal(store.snapshot().content.actions.sweepDisabled, true);
+  store.propose();
+  assert.equal(h.confirms.length, 0);
+  delete answers['core:status'];
+  h.server.core.reflection = reflection({ state: 'running', jobId: 'running' });
+  store.retry(); await h.flush();
+  answers['core:status'] = [503, {}];
+  store.retry(); await h.flush();
+  assert.equal(store.snapshot().content.reflection.cancel.disabled, false);
+  store.cancel(); await h.flush();
+  assert.equal(h.posts().at(-1).headers['If-Match'], '"dreams-' + SHA + '"');
+  assert.equal(store.snapshot().error, '');
+  store.requestClose();
+});
+
+test('a stale proposal is rejectable but never applicable and removal clears the loading state', async () => {
+  const h = harness({ over: { ...readyOver(), staleProposal: true } });
+  await h.open();
+  const store = h.panel.store;
+  const p = store.snapshot().content.reflection.proposal;
+  assert.equal(p.applyDisabled, true); assert.equal(p.rejectDisabled, false);
+  store.apply();
+  assert.equal(h.confirms.length, 0);
+  store.reject();
+  await h.confirms.at(-1).action();
+  assert.equal(h.posts().at(-1).key, 'core:proposal/reject');
+  const removed = harness({ held: ['core:status'] });
+  await removed.open();
+  removed.panel.projects({ mode: 'registry', projects: [] });
+  assert.equal(removed.panel.store.snapshot().busy, false);
+  await removed.release('core:status');
+  assert.equal(removed.panel.store.snapshot().content, null);
+});
+
+test('changing a schedule that enables charges requires a fresh confirmation with the actual model and limits', async () => {
+  const h = harness({ over: { revision: SHA, reflectionModel: 'anthropic/claude-x', reflectionEnabled: true } });
+  await h.open();
+  const store = h.panel.store;
+  store.setField('enabled', true);
+  store.setField('tokens', '512');
+  await store.saveSettings();
+  assert.equal(h.posts().length, 0);
+  assert.match(h.confirms.at(-1).detail, /anthropic\/claude-x/);
+  assert.match(h.confirms.at(-1).detail, /512 output tokens/);
+  assert.match(h.confirms.at(-1).detail, /may charge/);
+  store.setField('tokens', '1024');
+  assert.match((await h.confirms.at(-1).action()).error, /changed/i);
+  assert.equal(h.posts().length, 0);
+  await store.saveSettings();
+  await h.confirms.at(-1).action();
+  assert.deepEqual(h.posts().at(-1).body, { enabled: true, reflectionMaxOutputTokens: 1024 });
+  store.setField('enabled', false);
+  await store.saveSettings();
+  assert.deepEqual(h.posts().at(-1).body, { enabled: false });
+  assert.equal(h.confirms.length, 2, 'disabling takes effect without a paid-model confirmation');
+});
+
+test('accepting a new project cannot silently downgrade the existing revision guard', async () => {
+  assert.equal(parseDreaming(status('core', { revision: 'invalid' }), 'core'), null);
+  const h = harness({ over: { revision: SHA } });
+  await h.open();
+  delete h.server.core.revision;
+  h.panel.store.retry(); await h.flush();
+  assert.equal(h.panel.store.snapshot().content.actions.sweepDisabled, true);
+  assert.equal(h.panel.store.snapshot().retry, true);
+});
+
+test('a partial reflection warns beside the proposal and at confirmation', async () => {
+  const over = readyOver();
+  over.reflection.limitations = ['Some proposed changes were invalid and dropped.'];
+  const h = harness({ over }); await h.open();
+  assert.match(h.$('dreams-proposal-note').textContent, /omitted/i);
+  await h.$('dreams-apply-proposal').fire('click');
+  assert.match(h.confirms[0].detail, /omitted/i);
 });

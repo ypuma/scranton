@@ -22,7 +22,7 @@ export function resolvePrompt(config, id) {
   if (!agent) throw Object.assign(Error(`Unknown agent: ${id}`), { status: 404 });
   const role = (config.roles ?? BUILTIN_ROLES).find((r) => r.id === id);
   const custom = path.join(config.promptsDir ?? path.join(config.hiveDir, 'prompts'), `${id}.md`);
-  const builtinText = role.builtin ? clean(fs.readFileSync(new URL(`../../agents/${id}/SKILL.md`, import.meta.url), 'utf8')) : starterPrompt(role);
+  const builtinText = role.builtin ? clean(fs.readFileSync(new URL(`../../agents/${id}/SKILL.md`, import.meta.url), 'utf8')) : starterPrompt({ ...role, tools: agent.tools });
   const pinned = agent.skillSource === 'config';
   const source = pinned ? 'config' : fs.existsSync(custom) ? 'custom' : 'builtin';
   const file = source === 'custom' ? custom : agent.skill;
@@ -59,6 +59,17 @@ export function starterPrompt(role) {
     'End with exactly one applicable keyword in brackets alone on the last line. The skeleton intentionally contains no verdict.'
   ].join('\n');
 }
+export function catalogRole(config, role) {
+  const agent = config.agents[role.id];
+  const entry = {
+    ...role, gate: role.kind === 'gate', tools: agent.tools, toolsPinned: agent.toolsPinned === true,
+    instruction: role.instruction ?? null,
+    ...(GATE_INSTRUCTIONS[role.id] ? { defaultInstruction: GATE_INSTRUCTIONS[role.id] } : {}),
+    model: agent.modelSetting, thinking: agent.thinkingSetting, prompt: resolvePrompt(config, role.id)
+  };
+  return { ...entry, revision: createHash('sha256').update(JSON.stringify(entry)).digest('hex') };
+}
 export function agentCatalog(config) {
-  return { roles: (config.roles ?? BUILTIN_ROLES).map((role) => ({ ...role, gate: role.kind === 'gate', tools: config.agents[role.id].tools, instruction: role.instruction ?? null, ...(GATE_INSTRUCTIONS[role.id] ? { defaultInstruction: GATE_INSTRUCTIONS[role.id] } : {}), model: config.agents[role.id].modelSetting, thinking: config.agents[role.id].thinkingSetting, prompt: resolvePrompt(config, role.id) })), workflow: { default: [['oscar', 'hank'], ['angela']] }, warnings: config.agentWarnings ?? [] };
+  const roles = (config.roles ?? BUILTIN_ROLES).map((role) => catalogRole(config, role));
+  return { roles, workflow: { default: [['oscar', 'hank'], ['angela']] }, warnings: config.agentWarnings ?? [] };
 }

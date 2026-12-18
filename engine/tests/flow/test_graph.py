@@ -47,6 +47,8 @@ def test_parallel_join_and_reducers(case, monkeypatch, both_fail):
         initial = {"run_id": "test0001", "task": "Parallel", "source_dir": str(case["source"]), "delivery_mode": "patch"}
         # Fresh branch invocation uses a separate private workspace.
         deps.workspace = case["tmp"] / "parallel-workspace"
+        deps.allocation_slot = "l1-0"
+        previous = (run_dir / "allocations/main.json").read_bytes()
         if both_fail:
             def fail(state, deps):
                 raise EngineError(FailureClass.INFRASTRUCTURE, "branch_failed", "Branch failed")
@@ -54,6 +56,7 @@ def test_parallel_join_and_reducers(case, monkeypatch, both_fail):
             monkeypatch.setattr(workflow, "baseline_checks", fail)
             graph = build_graph(deps)
         graph.invoke(initial, runnable, durability="sync")
+        assert (run_dir / "allocations/main.json").read_bytes() == previous
         values = graph.get_state(runnable).values
         if both_fail:
             assert values["failure"]["code"] == "branch_failed"

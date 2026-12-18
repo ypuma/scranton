@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scranton_pipeline import cli
+from scranton_pipeline import cli, runner
 from scranton_pipeline.config import (
     DEFAULT_PROTECTED,
     DEFAULT_WRITE_PROTECTED,
@@ -158,8 +158,8 @@ def test_cli_only_sweeps_for_docker_probe(tmp_path, monkeypatch, capsys, args):
     calls = []
     monkeypatch.setattr(module, "sweep_expired", lambda: calls.append("sweep"))
     monkeypatch.setattr(module, "check_image", lambda image: {})
-    monkeypatch.setattr(cli, "start", lambda **kw: {})
-    monkeypatch.setattr(cli, "resume", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "start", lambda **kw: {})
+    monkeypatch.setattr(runner, "resume", lambda *a, **kw: {})
     monkeypatch.setattr(cli, "load_config", lambda p: config(tmp_path, sandbox="host"))
     from scranton_pipeline.demo import fixture
     monkeypatch.setattr(fixture, "run_demo", lambda *a, **kw: {})
@@ -258,3 +258,21 @@ def test_reviewer_diff_redacted_but_deliverables_raw(tmp_path):
     deps.cfg = deps.cfg.model_copy(update={"sandbox": SandboxConfig(mode="host")})
     finalize_out_of_band({**state, "outcome": "cancelled"}, deps)
     assert (tmp_path / "delivery/partial.diff").read_bytes() == raw.encode()
+
+@pytest.mark.parametrize(("platform", "name"), [("darwin", "macOS Seatbelt"), ("linux", "Linux bubblewrap")])
+@pytest.mark.parametrize("mode", ["low", "strict"])
+def test_reports_name_the_same_native_policy_as_status(tmp_path, monkeypatch, platform, name, mode):
+    from scranton_pipeline.tools import native_sandbox
+    monkeypatch.setattr(native_sandbox.sys, "platform", platform)
+    deps = dependencies(tmp_path)
+    deps.cfg = deps.cfg.model_copy(update={"sandbox": SandboxConfig(mode="scranton", windows_mode=mode)})
+    deps.native_ready = True
+    state = {"run_id": "12345678", "task": "fix", "source_dir": str(tmp_path / "source"), "delivery_mode": "patch"}
+    write_report(state, deps, status="failed")
+    text = (tmp_path / "delivery/report.md").read_text()
+    assert name in text and "Windows" not in text and "offline" in text
+    assert ("can use the network" in text) == (mode == "low")
+    deps.native_ready = False
+    write_report(state, deps, status="failed")
+    text = (tmp_path / "delivery/report.md").read_text()
+    assert "could not be confirmed" in text and name not in text

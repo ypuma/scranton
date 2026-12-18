@@ -8,7 +8,7 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from pydantic import ConfigDict, SecretStr
+from pydantic import ConfigDict
 
 from scranton_pipeline.config import ModelConfig
 from scranton_pipeline.errors import EngineError, FailureClass, TransientError
@@ -31,10 +31,13 @@ class ScriptedChatModel(BaseChatModel):
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None,
                   run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any) -> ChatResult:
         script = json.loads(Path(self.script_path).read_text(encoding="utf-8"))
-        cursor = kwargs.get("pipeline_cursor", self.ledger.calls_for(self.role))
         if isinstance(script, dict):
             script = script.get(kwargs.get("pipeline_scope", ""), [])
             cursor = kwargs.get("pipeline_scope_cursor", 0)
+        elif "pipeline_cursor" in kwargs:
+            cursor = kwargs["pipeline_cursor"]
+        else:
+            cursor = self.ledger.calls_for(self.role)
         if cursor >= len(script):
             raise EngineError(FailureClass.INFRASTRUCTURE, "script_exhausted", f"No scripted {self.role} response {cursor}")
         item = script[cursor]
@@ -51,12 +54,11 @@ class ScriptedChatModel(BaseChatModel):
 
 
 def openai_compatible(cfg: ModelConfig, env: Mapping[str, str]) -> BaseChatModel:
-    from langchain_openai import ChatOpenAI
+    from scranton_pipeline.agents.direct import direct_model
     key = env.get(cfg.api_key_env or "", "")
     if not key:
         raise EngineError(FailureClass.INVALID_INPUT, "api_key_missing", "Configured API key environment variable is missing")
-    return ChatOpenAI(model=cfg.model, base_url=cfg.base_url, api_key=SecretStr(key), max_retries=0,
-                      temperature=cfg.temperature, max_completion_tokens=cfg.max_output_tokens, timeout=cfg.timeout_s)
+    return direct_model(cfg, key, env.get("OPENAI_PROXY"))
 
 
 def build_chat_model(cfg: ModelConfig, env: Mapping[str, str], *, ledger: UsageLedger, role: Role,

@@ -1,5 +1,5 @@
 // The Thinking view on screen (js/thinking-view.js): blocks with a label row, payloads as code, tool calls as one
-// run, folding that survives a redraw, copy, the agent strip, one agent over the whole width, and "Jump to latest".
+// run, folding that survives a redraw, copy, agent modules, focus and comparison, and "Jump to latest".
 // Driven with the tree fake DOM; the stream of a column is made in thoughts.js (thinking.test.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,8 +11,6 @@ import { islandsSkip, loadIsland, host } from './fixtures/islands.js';
 import { tree, setActor } from './fixtures/flow.js';
 
 // every element under a node, the node first (the tree-dom helper, over the wrappers)
-// what has the focus, as the same wrapper the harness gives
-const active = () => tree(document.activeElement, 'node');
 const all = (n) => [n, ...n.children.flatMap(all)];
 
 const read = (file) => readFileSync(new URL(`../../visualizer/public/${file}`, import.meta.url), 'utf8');
@@ -26,6 +24,7 @@ const col = (over = {}) => ({ id: 'dwight-m1', name: 'dwight-m1', role: 'Develop
 // (src/thinking/), rendered in happy-dom and read through fixtures/flow.js's tree (tree-dom shapes).
 async function harness() {
   const lib = await loadIsland('thinking/index.jsx');
+  for (const key of ['layout', 'open.r1', 'open.other', 'open.second']) localStorage.removeItem('scranton.thinking.' + key);
   const copied = [];
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (t) => { copied.push(t); } } } });
   globalThis.ResizeObserver = undefined;
@@ -43,9 +42,6 @@ async function harness() {
   h.cols = () => $('think-cols').children;
   h.column = (id) => h.cols().find((c) => c.querySelector('.think-name').textContent === id);
   h.blocks = (id) => h.column(id).querySelectorAll('.think-item');
-  h.strip = () => $('think-view').querySelector('.think-strip');
-  h.chips = () => h.strip().querySelectorAll('.think-chip').filter((b) => !b.hidden);
-  h.chip = (id) => h.chips().find((b) => b.querySelector('.think-chip-name')?.textContent === id);
   lib.act(() => { viewbar.press('think'); });
   return h;
 }
@@ -103,7 +99,7 @@ test('a payload is a code block: JSON as a whole, a fence inside prose, and the 
   const fence = '`'.repeat(3);
   h.draw([col({ id: 'michael', name: 'michael', live: false, status: 'done', items: [
     item('t1', 'answer', JSON.stringify(plan)), item('t2', 'answer', `Run it:\n${fence}sh\nnpm test\n  --watch=false\n${fence}\nThen read the output.`, at(2)), item('t3', 'reasoning', 'Plain prose [not a payload].', at(3)),
-  ] })]);
+  ] })], false);
   const [json, fenced, prose] = h.blocks('michael');
   const pre = json.querySelector('pre');
   assert.deepEqual([pre.className, pre.dataset.lang], ['code-block copy-host', 'json']);
@@ -177,6 +173,7 @@ test('Expand all / Collapse all per column: every long block at once, new ones i
   const items = [item('t1', 'reasoning', LINES(30)), item('t2', 'answer', LINES(40, 'Row'), at(2))];
   const done = (list) => [col({ live: false, status: 'done', items: list }), col({ id: 'angela-m1', name: 'angela-m1', live: false, status: 'done', items: [item('a1', 'answer', LINES(25), at(1))] })];
   h.draw(done(items), false);
+  press(h, 'Expand all');
   const expand = h.column('dwight-m1').querySelector('.think-expand');
   const clamps = (id = 'dwight-m1') => h.blocks(id).map((b) => b.querySelector('.think-body').dataset.clamp);
   assert.deepEqual([expand.hidden, expand.textContent, expand.type], [false, 'Expand all', 'button']);
@@ -208,11 +205,11 @@ test('copy: every block copies its own text as it was written, and "Copy all" th
   const column = col({ items, open: { kind: 'answer', label: 'Answer', body: 'Writing', cut: false } });
   h.draw([column]);
   const [reasoning, tools, answer, open] = h.blocks('dwight-m1');
-  await reasoning.querySelector('.copy-btn').click();
-  await tools.querySelector('.copy-btn').click();
-  await answer.querySelector('.think-item-head').querySelector('.copy-btn').click();
-  await answer.querySelector('pre').querySelector('.copy-btn').click();
-  await open.querySelector('.copy-btn').click();
+  await h.act(async () => reasoning.querySelector('.copy-btn').click());
+  await h.act(async () => tools.querySelector('.copy-btn').click());
+  await h.act(async () => answer.querySelector('.think-item-head').querySelector('.copy-btn').click());
+  await h.act(async () => answer.querySelector('pre').querySelector('.copy-btn').click());
+  await h.act(async () => open.querySelector('.copy-btn').click());
   await h.settle();
   assert.deepEqual(h.copied, ['**Plan** it', 'Reading cli.js\nEditing cli.js', json, json, 'Writing'], 'the text of the model, not the laid out one');
   assert.equal(reasoning.querySelector('.copy-btn').dataset.state, 'copied');
@@ -220,94 +217,120 @@ test('copy: every block copies its own text as it was written, and "Copy all" th
 
   const all = h.column('dwight-m1').querySelector('.think-col-tools').querySelector('.copy-btn');
   assert.deepEqual([all.querySelector('.copy-btn-label').textContent, all.getAttribute('aria-label')], ['Copy all', 'Copy all of dwight-m1']);
-  await all.click();
+  await h.act(async () => all.click());
   assert.equal(h.copied.at(-1), columnText(column));
   // the column moved on: the button copies what is there now
   const next = col({ items: [...items, item('t3', 'answer', 'Done.', at(9))] });
   h.draw([next]);
-  await all.click();
+  await h.act(async () => all.click());
   assert.equal(h.copied.at(-1), columnText(next));
   assert.ok(h.copied.at(-1).endsWith(`Answer · ${at(9)}\nDone.`));
 });
 
-test('the agent strip: a chip per agent with its status, live ones marked, and a press brings the column into view', { skip: islandsSkip }, async () => {
-  const h = await harness();
-  const three = [
-    col({ id: 'michael', name: 'michael', role: 'Planner', status: 'done', live: false }),
-    col(),
-    col({ id: 'angela-m1', name: 'angela-m1', role: 'QA · m1', status: 'failed', live: false }),
-  ];
-  h.draw(three);
-  assert.deepEqual([h.strip().hidden, h.strip().getAttribute('role'), h.strip().getAttribute('aria-label')], [false, 'group', 'Agents of this run']);
-  assert.deepEqual(h.$('think-view').children.slice(1), [h.strip(), h.$('think-note'), h.$('think-cols')], 'built into the view, under its head, above the note and the columns');
-  assert.deepEqual(h.chips().map((b) => [b.type, b.querySelector('.think-chip-name').textContent, b.dataset.status, b.dataset.live, b.getAttribute('aria-label'), b.getAttribute('aria-current')]), [
-    ['button', 'michael', 'done', 'false', 'michael, Planner, done', null],
-    ['button', 'dwight-m1', 'working', 'true', 'dwight-m1, Developer · m1, working', null],
-    ['button', 'angela-m1', 'failed', 'false', 'angela-m1, QA · m1, failed', null],
-  ]);
-  for (const b of h.chips()) assert.equal(b.querySelector('.think-chip-glyph').getAttribute('aria-hidden'), 'true');
-  const seen = [];
-  for (const c of h.cols()) c.el.scrollIntoView = (o) => seen.push([c.querySelector('.think-name').textContent, o]);
-  await h.chip('angela-m1').click();
-  assert.deepEqual(seen, [['angela-m1', { inline: 'start', block: 'nearest' }]]);
-  assert.equal(h.$('think-cols').dataset.mode, 'all', 'side by side: nobody is hidden by it');
+const recorded = name => col({ id: name, name, live: false, status: 'done', items: [item('t1', 'answer', 'Done')] });
+const press = (h, name) => h.act(() => {
+  const button = [...document.querySelectorAll('#think-view button')].find(el => (el.getAttribute('aria-label') || el.textContent.trim()) === name);
+  assert.ok(button, name);
+  button.click();
+});
+const pick = (h, label, name) => h.act(() => {
+  const select = document.querySelector('select[aria-label="' + label + '"]');
+  select.value = name;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const shown = h => h.cols().filter(c => !c.hidden).map(c => c.dataset.col);
+const expanded = h => h.cols().filter(c => c.dataset.expanded === 'true').map(c => c.dataset.col);
 
-  // the same chips for the same agents on the next tick; one that left the run loses its chip
-  const chip = h.chip('michael');
-  h.draw([three[0], { ...three[1], status: 'done', live: false }]);
-  assert.equal(h.chip('michael'), chip);
-  assert.deepEqual(h.chips().map((b) => [b.querySelector('.think-chip-name').textContent, b.dataset.status, b.dataset.live]), [['michael', 'done', 'false'], ['dwight-m1', 'done', 'false']]);
-  // one agent needs no strip
-  h.draw([three[0]]);
-  assert.equal(h.strip().hidden, true);
+test('agent modules: the first working agent opens once, idle agents share one line and later starts stay closed', { skip: islandsSkip }, async () => {
+  const h = await harness();
+  const idle = col({ id: 'planner', name: 'Planner', status: 'idle', live: false });
+  h.draw([idle]);
+  assert.equal(h.cols().length, 0);
+  assert.ok(h.$('think-note').textContent);
+  h.draw([idle, col()]);
+  assert.deepEqual(expanded(h), ['dwight-m1']);
+  assert.match(document.querySelector('.think-idle').textContent, /Planner/);
+  const control = h.column('dwight-m1').querySelector('.think-disclosure');
+  assert.equal(control.getAttribute('aria-label'), 'dwight-m1, Developer · m1, working');
+  assert.equal(control.getAttribute('aria-expanded'), 'true');
+  await control.click();
+  const two = [col(), { ...idle, status: 'working', live: true }];
+  h.draw(two);
+  assert.deepEqual(expanded(h), []);
+  assert.equal(control.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(shown(h), ['dwight-m1', 'planner']);
+  assert.equal(h.column('Planner').dataset.live, 'true');
+  assert.ok(!document.querySelector('.think-idle'));
+  press(h, 'Expand all');
+  assert.deepEqual(expanded(h), ['dwight-m1', 'planner']);
+  press(h, 'Collapse all');
+  assert.deepEqual(expanded(h), []);
+  h.view.render({ runId: 'other', columns: two, live: true });
+  assert.deepEqual(expanded(h), ['dwight-m1']);
+  h.draw(two);
+  assert.deepEqual(expanded(h), [], 'choices belong to the run');
 });
 
-test('one agent over the whole width: the column button picks it, the strip switches and leads back, and a redraw keeps it', { skip: islandsSkip }, async () => {
+test('Focus switches agent without rebuilding the transcript and returns to the chosen disclosure', { skip: islandsSkip }, async () => {
   const h = await harness();
-  const three = [col({ id: 'michael', name: 'michael', role: 'Planner', status: 'done', live: false }), col(), col({ id: 'angela-m1', name: 'angela-m1', role: 'QA · m1', status: 'waiting', live: false })];
+  const three = [recorded('Planner'), col(), recorded('Reviewer')];
   h.draw(three);
-  const shown = () => h.cols().filter((c) => !c.hidden).map((c) => c.querySelector('.think-name').textContent);
-  const only = h.column('dwight-m1').querySelector('.think-only');
-  assert.deepEqual([only.type, only.getAttribute('aria-label'), only.getAttribute('aria-pressed'), only.title, only.hidden], ['button', 'Show only dwight-m1', 'false', 'Show only dwight-m1', false]);
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length], ['all', 3]);
-
-  await only.click();
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown()], ['one', ['dwight-m1']]);
-  assert.deepEqual([only.getAttribute('aria-pressed'), only.title, active()], ['true', 'Show all agents side by side', only]);
-  assert.deepEqual(h.chips().map((b) => [b.textContent.replace(/^\W+/, ''), b.getAttribute('aria-current')]), [['All agents', null], ['michael', null], ['dwight-m1', 'true'], ['angela-m1', null]]);
-  // remembered while the view is drawn again and again
+  const scroll = h.column('dwight-m1').querySelector('.think-scroll').el;
+  press(h, 'Focus dwight-m1');
+  assert.equal(h.$('think-cols').dataset.mode, 'focus');
+  assert.deepEqual(shown(h), ['dwight-m1']);
+  assert.ok(document.activeElement.classList.contains('think-back'));
   h.draw(three);
-  h.draw(three);
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown()], ['one', ['dwight-m1']]);
-  // a chip is now the agent that is read
-  const asked = [];
-  for (const c of h.cols()) c.el.scrollIntoView = () => asked.push(c);
-  await h.chip('michael').click();
-  assert.deepEqual([shown(), h.chip('michael').getAttribute('aria-current'), h.chip('dwight-m1').getAttribute('aria-current'), asked.length], [['michael'], 'true', null, 0]);
-  // and back
-  await h.chips()[0].click();
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length, h.chips().length, active()], ['all', 3, 3, h.chip('michael')]);
-  assert.equal(h.column('michael').querySelector('.think-only').getAttribute('aria-pressed'), 'false');
-  // the same button leaves the mode it entered
-  await only.click();
-  await only.click();
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length], ['all', 3]);
-
-  // the agent that had the width left the run: side by side again
-  await only.click();
+  pick(h, 'Focused agent', 'Planner');
+  assert.deepEqual(shown(h), ['Planner']);
+  press(h, 'All agents');
+  assert.deepEqual(shown(h), ['Planner', 'dwight-m1', 'Reviewer']);
+  assert.ok(document.activeElement === h.column('Planner').querySelector('.think-disclosure').el);
+  assert.ok(scroll === h.column('dwight-m1').querySelector('.think-scroll').el);
+  press(h, 'Focus dwight-m1');
   h.draw([three[0], three[2]]);
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown()], ['all', ['michael', 'angela-m1']]);
-  // a run of one agent is a reading column without anyone choosing it, and offers no button for it
-  h.draw([three[0]]);
-  assert.deepEqual([h.$('think-cols').dataset.mode, h.column('michael').querySelector('.think-only').hidden], ['one', true]);
-  // another chat: nobody has the width
-  h.draw(three);
-  await h.column('angela-m1').querySelector('.think-only').click();
-  h.view.reset();
-  h.draw(three);
-  assert.deepEqual([h.$('think-cols').dataset.mode, shown().length], ['all', 3]);
-  const css = read('styles.css');
-  assert.match(css, /\.think-cols\[data-mode="one"\] \{ grid-auto-columns: minmax\(0, 44rem\); justify-content: center; \}/);
+  assert.equal(h.$('think-cols').dataset.mode, 'modules');
+  h.draw([three[0]], false);
+  assert.ok(h.column('Planner').querySelector('.think-only').hidden);
+});
+
+test('Compare keeps two distinct transcripts, swaps duplicate picks and clears on run change', { skip: islandsSkip }, async () => {
+  const h = await harness();
+  const three = [recorded('A'), recorded('B'), recorded('C')];
+  h.draw(three, false);
+  press(h, 'Compare');
+  assert.equal(h.$('think-cols').dataset.mode, 'compare');
+  assert.deepEqual(shown(h), ['A', 'B']);
+  pick(h, 'Second agent', 'C');
+  assert.deepEqual(shown(h), ['A', 'C']);
+  pick(h, 'First agent', 'C');
+  assert.equal(h.column('C').dataset.slot, '0');
+  assert.equal(h.column('A').dataset.slot, '1');
+  press(h, 'A');
+  assert.equal(h.$('think-cols').dataset.current, '1');
+  h.view.render({ runId: 'second', columns: three, live: false });
+  assert.equal(h.$('think-cols').dataset.mode, 'modules');
+  assert.deepEqual(shown(h), ['A', 'B', 'C']);
+});
+
+test('Arrange and list preference persist across runs and reset independently of Details', { skip: islandsSkip }, async () => {
+  const h = await harness();
+  const two = [recorded('A'), recorded('B')];
+  h.draw(two, false);
+  press(h, 'Use list layout');
+  press(h, 'Arrange');
+  press(h, 'Move B up');
+  press(h, 'Done');
+  assert.deepEqual(shown(h), ['B', 'A']);
+  h.view.render({ runId: 'other', columns: [...two, recorded('C')], live: false });
+  assert.equal(h.$('think-cols').dataset.layout, 'list');
+  assert.deepEqual(shown(h), ['B', 'A', 'C']);
+  press(h, 'Arrange');
+  press(h, 'Reset layout');
+  press(h, 'Done');
+  assert.deepEqual(shown(h), ['A', 'B', 'C']);
+  assert.equal(h.$('think-cols').dataset.layout, 'grid');
+  assert.equal(localStorage.getItem('scranton.details.layout'), null);
 });
 
 // a column whose scroll box has a size, as on screen
@@ -388,31 +411,12 @@ test('following is a choice, not a measurement: a column without a box keeps it,
   assert.equal(scroll.scrollTop, 500, 'still reading the block that was opened');
 });
 
-test('the strip of columns says which side has more: the edge fades there', { skip: islandsSkip }, async () => {
-  const h = await harness();
-  const cols = h.$('think-cols');
-  h.draw([col(), col({ id: 'a', name: 'a' }), col({ id: 'b', name: 'b' })]);
-  assert.equal(cols.dataset.more, 'none', 'everything fits (or nothing is measured)');
-  metrics(cols.el, { clientWidth: 1000, scrollWidth: 1600, scrollLeft: 0 });
-  h.draw([col(), col({ id: 'a', name: 'a' }), col({ id: 'b', name: 'b' })]);
-  assert.equal(cols.dataset.more, 'end');
-  cols.el.scrollLeft = 300;
-  await cols.fire('scroll');
-  assert.equal(cols.dataset.more, 'both');
-  cols.el.scrollLeft = 600;
-  await cols.fire('scroll');
-  assert.equal(cols.dataset.more, 'start');
-  const css = read('styles.css');
-  for (const side of ['end', 'start', 'both']) assert.match(css, new RegExp(`\\.think-cols\\[data-more="${side}"\\] \\{ -webkit-mask-image: linear-gradient\\(`), side);
-  assert.match(css, /\.think-col \{[^}]*scroll-snap-align: start; \}/);
-});
-
 test('the header of a column: name, role and status on one line, what it does on up to two, each said whole in its title', { skip: islandsSkip }, async () => {
   const h = await harness();
-  h.draw([col({ line: 'Finished: REPORT_READY' })]);
+  h.draw([col({ line: 'Finished: REPORT_READY', items: [item('t1', 'answer', 'Report')] })]);
   const c = h.column('dwight-m1');
   assert.deepEqual([c.querySelector('.think-line').textContent, c.querySelector('.think-line').title, c.querySelector('.think-name').title, c.querySelector('.act-role').title],
-    ['Finished: REPORT_READY', 'Finished: REPORT_READY', 'dwight-m1', 'Developer · m1']);
+    ['Report ready', 'Finished: REPORT_READY', 'dwight-m1', 'Developer · m1']);
   assert.deepEqual(c.querySelector('.think-col-tools').children.map((n) => n.className), ['msg-more think-expand', 'copy-btn', 'icon-btn think-only']);
   const css = read('styles.css');
   const line = css.match(/\.think-line \{([^}]+)\}/)[1];

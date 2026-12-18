@@ -9,5 +9,5 @@ export function mountNavDialogs(host, { nav }) {
 
 // the projects and chats sidebar, drawn from nav.view
 export function mountSidebar(host, { nav }) {
-  return mountIsland(host, <Sidebar view={nav.view} />);
+  return mountIsland(host, <Sidebar view={nav.view} viewbar={nav.viewbar} />);
 }

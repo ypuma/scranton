@@ -24,13 +24,21 @@ node bin/scranton.js projects remove PROJECT-ID --data .scranton-data
 
 For instructions about the computer rather than a project (troubleshooting, configuration), use a [task chat](tasks.md): it needs no project and never appears in the project list.
 
-Copy IDs from the lists. Without `--chat`, `run` creates a thread. With it, the command adds a run to that thread. In Registry mode, the project sets the workspace and the chat sets the Hive, so `run` does not take additional `--workspace` or `--hive` flags. To create a missing folder, use `projects add ... --create`; without `--workspace`, the folder is created under `Documents\Scranton\projects\<id>`. The same real folder cannot be registered twice. Removing a project never changes workspace files. `--delete-history` also removes the associated Scranton data under the data directory.
+Copy IDs from the lists. Without `--chat`, `run` creates a thread. With it, the command adds a run to that thread. In Registry mode, the project sets the workspace and the chat sets the Hive, so `run` does not take additional `--workspace` or `--hive` flags. To create a missing folder, use `projects add ... --create`; without `--workspace`, the folder is created under `Documents\Scranton\projects\<id>`. The same real folder cannot be registered twice. Removing a project leaves the working folder alone. By default Scranton only removes its entry from the list. `--delete-history` also removes its private history and verified Team worktrees. The desktop also cleans eligible Pipeline workspaces when removing history. The project CLI leaves standalone Pipeline workspaces in place.
+
+Desktop cleanup checks the ownership of each private working copy. A folder from an older release can lack proof of ownership. Scranton keeps that folder and reports a warning. A newly registered project inside or around a custom working copy also prevents its removal.
+
+Removing a chat takes it out of the list and cleans its private worktrees and Pipeline data. The Team journal remains on disk. A task also loses its private work folder. Files written outside it stay where they are. Scranton refuses removal while a run or an unresolved owner still needs the chat.
+
+If Scranton reports that private files may remain, the entry has already left the list. Use `scranton projects list --json` to locate the data folder. The named file under `.removals/` lists the original and temporary locations intended for cleanup. A crash may leave this file even when nothing has moved. Check the registry and the actual files before deciding what to keep. Never execute commands based only on the listed paths. Scranton does not replay these records at startup.
 
 `--data DIR` (or `SCRANTON_DATA`; for some commands, config `dataDir`) enables the registry. `run --project` or `--chat` requires explicit `--data` or inherited `SCRANTON_DATA`. Otherwise, the CLI does not read a default registry; it suggests a complete command with the desktop data directory. Workspace `.env` and `scranton.config.json` cannot select a run's registry and are not loaded for explicit Registry runs. The started run prints project/chat IDs and a continuation command. `visualize --data` also enables control; keep it local. `projects` and `chats` without a data path use the desktop data directory; `projects list` reports `dataDir` in its JSON.
 
 Single mode with `--hive` and `--workspace` remains available without a registry. The UI shows the implicit project and chat with ID `default`, without project/chat management. The terminal dashboard remains bound to one Hive. See the [Control API and storage layout](../CONTROL.md#8-projekte-chat-threads-und-run-historie).
 
 ## Context system
+
+Scripted demos remain visible in chat history. Their requests, plans and scripted replies stay out of subsequent model prompts. If a standalone or older Team demo actually wrote to the project, a file receipt can still remind the model to check the current files. Samples also stay out of the chat’s token and cost totals. You can inspect their simulated calls on the individual run.
 
 A **turn** is a run that is no longer running: its request and result, including errors or interruptions. The next turn's advisory **context pack** is rebuilt deterministically from disk, without a model call or reuse of a Pi session. This applies only in Registry/desktop mode. Single-Hive behavior does not change. Projects never share context with each other.
 

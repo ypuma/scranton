@@ -40,7 +40,7 @@ const keep = (t) => (t.length > STREAM_KEEP ? { body: t.slice(t.length - STREAM_
 // The tail of one agent's stream: the reasoning and the text of the attempt that is going now. A compaction
 // request is no answer of the agent, so only `llm:` steps count. push(value) -> true when the tail changed.
 export function createStreamTail() {
-  let step = null;
+  let step = null, retry = null;
   let attempt = null;
   let thinking = '';
   let text = '';
@@ -65,7 +65,8 @@ export function createStreamTail() {
   return {
     push(v, at = new Date().toISOString()) {
       if (!v || typeof v !== 'object' || typeof v.step !== 'string' || !v.step.startsWith('llm:')) return false;
-      if (v.type === 'attempt_start') {
+      if (v.type === 'attempt_start' || v.type === 'retry_wait') {
+        retry = v.type === 'retry_wait' ? v.retry : null;
         // every marker starts over, also with the same attempt number: a recovered attempt restarts at 1
         step = v.step;
         attempt = v.attempt ?? null;
@@ -77,7 +78,7 @@ export function createStreamTail() {
         updatedAt = at;
         return true;
       }
-      if (v.v !== 1 || (v.kind !== 'text' && v.kind !== 'thinking') || typeof v.delta !== 'string' || !v.delta) return false;
+      if (retry || v.v !== 1 || (v.kind !== 'text' && v.kind !== 'thinking') || typeof v.delta !== 'string' || !v.delta) return false;
       if (step === null) {
         step = v.step;
         attempt = v.attempt ?? null;
@@ -91,7 +92,7 @@ export function createStreamTail() {
     // in the shape of a GET .../live instance (live-activity-contract section 3)
     instance(agent) {
       return {
-        agent, phase: open === 'text' ? 'text' : 'thinking',
+        agent, phase: open === 'text' ? 'text' : 'thinking', ...(retry && { retry }),
         thinking: thinking || null, thinkingCut, text: text || null, textCut, updatedAt, open,
       };
     },

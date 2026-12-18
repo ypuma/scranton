@@ -93,3 +93,12 @@ The dashboard listens on `127.0.0.1`. In reverse-proxy mode the relay also liste
 Keep the HTTPS origin private. Anyone with the pairing code and access to the origin can read project activity and operate the harness with your privileges. The relay keeps the pairing code and authenticated browser sessions in memory, not as durable logins. Manage provider credentials, sign-in/API keys and agent definitions **only from the local PC dashboard**; the phone relay does not expose those management routes. Phone controls do not include restore-point inspection or Undo/restore; use the PC dashboard or CLI for those operations. A preview URL such as `http://localhost:3000` or `http://127.0.0.1:3000` refers to the device opening it: on a phone it is not the PC, and the relay does not forward arbitrary preview servers. Use the PC for loopback previews; this guide does not expose them.
 
 The own-runtime agent output SSE and tool-approval routes are not added to the relay allowlist. Use the local PC dashboard or `scranton watch` / `scranton approve` in the selected chat scope. Existing journal/activity and human-review relay controls remain distinct from durable tool approvals.
+
+### Conditional updates
+
+The relay forwards the quoted `If-Match` header for permitted POST actions.
+This keeps a stop, release, chat message or human answer tied to the worker
+the user saw. It also forwards `X-Scranton-Notes-Revision` from the local
+server for conditional project note saves. After a conflict, refresh and
+review the current state before retrying. These headers do not add any
+routes to the relay. Tool approvals and voice recording stay local.

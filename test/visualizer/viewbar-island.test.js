@@ -61,7 +61,7 @@ test('nine named buttons, toggles and dialogs, presses to their owners, Details 
 
 test('the bar keeps its column and its phone tab bar, and a closed sidebar leaves the screen (app.css over Astryx)', () => {
   const app = readFileSync(new URL('../../visualizer/src/app.css', import.meta.url), 'utf8');
-  assert.match(app, /\.viewbar \.bar-btn \{ position: relative; flex-direction: column; width: 4\.75rem;/, 'the name under the icon, as wide as the longest name');
+  assert.match(app, /\.workspace-toolbar \.viewbar \{[^}]*flex-direction: row;/, 'the view controls share the toolbar');
   assert.match(app, /@media \(max-width: 600px\) \{\s*\.viewbar \.bar-btn \{ flex: 1 1 0; width: auto; min-width: 0;/, 'on a phone the buttons share the width');
   assert.match(app, /body\[data-nav="closed"\] \.astryx-side-nav\.sidebar, \.astryx-side-nav\.sidebar\[hidden\] \{ display: none; \}/);
   // no inline size on the buttons: it would win over the phone layout

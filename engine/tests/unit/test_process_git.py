@@ -201,3 +201,73 @@ def test_docker_failure_is_closed_and_timeout_kills_container(tmp_path):
     name = calls[0][calls[0].index("--name") + 1]
     assert calls[1:] == [["docker", "rm", "-f", name],
                          ["docker", "ps", "-a", "-q", "--filter", f"name=^/{name}$"]] * 8
+
+
+def test_check_environment_matches_tool_policy_for_explicit_passthrough():
+    import json
+    from pathlib import Path
+
+    from pydantic import ValidationError
+
+    fixture = json.loads((Path(__file__).parents[3] / "test/core/fixtures/child-environment.json").read_text())
+    source = dict.fromkeys(fixture["keep"] + fixture["drop"], "fixture")
+    assert set(scrubbed_env(source, list(source))) == set(fixture["keep"])
+    assert set(scrubbed_env({}, [], source)) == set(fixture["keep"])
+    SandboxConfig(mode="scranton", env_passthrough=fixture["keep"])
+    for name in fixture["drop"]:
+        with pytest.raises(ValidationError, match="env_passthrough"):
+            SandboxConfig(mode="scranton", env_passthrough=[name])
+
+
+def test_check_output_masks_values_before_selecting_log_and_tail(tmp_path, monkeypatch):
+    from scranton_pipeline.tools import secrets
+
+    monkeypatch.setattr(secrets, "_KNOWN", set())
+    key = "temporary-überlap-marker"
+    Redactor([key])
+    data = "first: " + key + "; preserved\n" + "middle\n" * 800 + "last: " + key + " done"
+    program = "import sys; sys.stdout.buffer.write(" + repr(data.encode("utf-8")) + ")"
+    result = run_process([sys.executable, "-c", program], cwd=tmp_path, env=scrubbed_env(os.environ, []),
+                         timeout_s=10, tail_bytes=19, max_log_bytes=20, log_path=tmp_path / "output")
+    assert result.exit_code == 0
+    assert "marker" not in result.output_tail
+    assert "temporary" not in (tmp_path / "output").read_text()
+    assert result.output_tail.endswith(" done")
+    assert result.output_bytes == len(data.encode("utf-8"))
+    assert (tmp_path / "output").stat().st_size <= 20
+
+
+def test_overlapping_known_values_are_one_redaction(monkeypatch):
+    from scranton_pipeline.tools import secrets
+
+    monkeypatch.setattr(secrets, "_KNOWN", set())
+    redactor = Redactor(["example-head", "head-middle", "middle-tail", "ababa"])
+    assert redactor.redact("example-head-middle-tail + abababa") == "[REDACTED] + [REDACTED]"
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+def test_multibyte_process_output_caps_after_heavy_masking(tmp_path, monkeypatch, redacted):
+    from scranton_pipeline.tools import secrets
+
+    monkeypatch.setattr(secrets, "_KNOWN", set())
+    key = "start " + "ü" * 10000 + " end"
+    Redactor([key])
+    data = "left" + key * 7 + "right"
+    file = tmp_path / "input.txt"
+    file.write_bytes(data.encode("utf-8"))
+    argv = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(open('input.txt','rb').read())"]
+    for size in (0, 3, 32, 4096):
+        result = run_process(argv, cwd=tmp_path, env=scrubbed_env(os.environ, []),
+                             timeout_s=10, tail_bytes=size, max_log_bytes=size, log_path=tmp_path / "output",
+                             redact_output=redacted)
+        assert result.exit_code == 0 and result.output_bytes == file.stat().st_size
+        assert len(result.output_tail.encode()) <= size
+        assert (tmp_path / "output").stat().st_size <= size
+        head = (tmp_path / "output").read_text()
+        assert "ü" not in head
+        if redacted:
+            assert "ü" not in result.output_tail
+        elif size >= 32:
+            assert "ü" in result.output_tail
+        if size >= 32:
+            assert head.startswith("left") and result.output_tail.endswith("right")

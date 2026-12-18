@@ -127,3 +127,24 @@ test('Every Pipeline child binds native and completion to this installation, pre
   }
   assert.ok(fs.statSync(path.resolve('tools/pipeline-complete.js')).isFile());
 });
+
+test('bridge binding passes a names-only inventory of selected provider aliases', async t => {
+  const { spawnPipeline } = await import('../../src/core/pipeline-command.js');
+  const { monitorPipelineChild } = await import('../../src/core/pipeline-process.js');
+  const root = fixture(t);
+  const script = put(root, 'bindings.cjs', 'console.log(JSON.stringify({ map: JSON.parse(process.env.SCRANTON_PIPELINE_BRIDGE_ENV || "null") }))');
+  const env = {
+    ...pipelineChildEnv(isolationTestEnv()), SCRANTON_PIPELINE_BRIDGE_ENV: 'null',
+    OPENAI_API_KEY: 'synthetic', ANTHROPIC_OAUTH_TOKEN: 'synthetic', ANTHROPIC_AUTH_TOKEN: 'synthetic',
+    OPENCODE_API_KEY: 'synthetic', SCRANTON_PIPELINE_KEY_REVIEWER: 'synthetic',
+  };
+  for (const action of ['run', 'resume', 'skills']) {
+    const child = spawnPipeline({ argv: [process.execPath, script] }, [action], env);
+    const result = await monitorPipelineChild(child, { timeoutMs: 3000 });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.value.map, {
+      anthropic: ['ANTHROPIC_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN'], openai: ['OPENAI_API_KEY'],
+      opencode: ['OPENCODE_API_KEY'], 'opencode-go': ['OPENCODE_API_KEY'],
+    });
+  }
+});

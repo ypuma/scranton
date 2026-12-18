@@ -34,8 +34,8 @@ function useBumped(value, fn) {
   }, [value]);
 }
 
-export function MessagesList({ store }) {
-  const snap = useStore(store);
+export function MessagesList({ store, active = true }) {
+  const snap = useStore(store, active);
   const scroller = useRef(null);
   const [expanded, setExpanded] = useState(() => new Set());
   const [chat, setChat] = useState(null);

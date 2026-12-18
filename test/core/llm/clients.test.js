@@ -121,7 +121,10 @@ test('malformed tool arguments are never returned as executable toolUse', async 
   const fixture = structuredClone(responses); fixture[7].delta = 'not-json'; fixture[8].delta = '';
   const local = await server(t, (_req, res) => res.end(sse(fixture)));
   const result = await createLLM().complete(model('openai-responses', local.url), context, { auth: { type: 'api_key', key: 'fake' } });
-  assert.equal(result.stopReason, 'error'); assert.deepEqual(result.content[2].arguments, {});
+  assert.equal(result.stopReason, 'error');
+  assert.equal(result.error.code, 'PROTOCOL_ERROR');
+  assert.deepEqual(result.content.map(b => b.type), ['thinking', 'text']);
+  assert.doesNotMatch(JSON.stringify(result), /not-json/);
 });
 
 test('missing auth and unsupported APIs fail without network; explicit auth bypasses resolver', async () => {

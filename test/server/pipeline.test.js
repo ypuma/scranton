@@ -2,13 +2,15 @@ import '../core/isolation-test-root.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createProjectRegistry } from '../../src/core/projects.js';
 import { startVisualizerServer } from '../../src/server/visualizer-server.js';
 
+const python = path.resolve('.scratch/pipeline/venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const key = 'test-pipeline-key-never-expose-79cc48';
-async function setup(t, { cap = 2, slow = 0, command, suspend = false, fail = false, env = {} } = {}) {
+async function setup(t, { credential = key, cap = 2, slow = 0, command, suspend = false, fail = false, env = {} } = {}) {
   const base = path.resolve('.scratch/pipeline/chat-node/tests'); fs.mkdirSync(base, { recursive: true });
   const dir = fs.mkdtempSync(path.join(base, 'http-'));
   const changes = { SCRANTON_PIPELINE_COMMAND: command ?? JSON.stringify([process.execPath, path.resolve('tools/fake-pipeline.js')]), SCRANTON_PIPELINE_WORKSPACE_ROOT: path.join(dir, 'workspaces'), FAKE_PIPELINE_SLOW_MS: String(slow), FAKE_PIPELINE_SUSPEND: suspend ? '1' : '0', FAKE_PIPELINE_FAIL: fail ? '1' : '0', PYTHONPYCACHEPREFIX: path.join(dir, 'bytecode'), TEMP: path.join(dir, 'tmp'), TMP: path.join(dir, 'tmp'), TMPDIR: path.join(dir, 'tmp'), ...env };
@@ -17,7 +19,7 @@ async function setup(t, { cap = 2, slow = 0, command, suspend = false, fail = fa
   const dataDir = path.join(dir, 'data'), workspace = path.join(dir, 'source'); fs.mkdirSync(workspace);
   const registry = createProjectRegistry({ dataDir }), project = registry.addProject({ name: 'Pipeline', workspace });
   const chats = [registry.createChat(project.id, { engine: 'pipeline' }), registry.createChat(project.id, { engine: 'pipeline' }), registry.createChat(project.id)];
-  const auth = { listAccounts: () => [{ id: 'openai', label: 'OpenAI', kind: 'api_key', status: 'signed_in' }, { id: 'anthropic', label: 'Subscription', kind: 'oauth', status: 'signed_in' }], listModels: async () => ({ providers: [{ id: 'openai', models: [{ id: 'gpt-4o', name: 'Test model' }] }] }), resolveAuth: async () => ({ type: 'api_key', key }), close() {} };
+  const auth = { listAccounts: () => [{ id: 'openai', label: 'OpenAI', kind: 'api_key', status: 'signed_in' }, { id: 'anthropic', label: 'Subscription', kind: 'oauth', status: 'signed_in' }], listModels: async () => ({ providers: [{ id: 'openai', models: [{ id: 'gpt-4o', name: 'Test model' }] }] }), resolveAuth: async () => ({ type: 'api_key', key: credential }), close() {} };
   const server = await startVisualizerServer({ dataDir, publicDir: dir, port: 0, maxConcurrentRuns: cap, control: { auth } });
   t.after(async () => { await server.close(); for (const [k, v] of Object.entries(previous)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } fs.rmSync(dir, { recursive: true, force: true }); });
   const responses = [];
@@ -43,7 +45,7 @@ async function setup(t, { cap = 2, slow = 0, command, suspend = false, fail = fa
   }
   const start = async (body = { task: 'Demo', demo: true }, i = 0) => { const r = await req(`${route(i)}/pipeline/runs`, body); assert.equal(r.code, 202, JSON.stringify(r)); return r.value.runId; };
   const decide = (id, s, decision = 'approve') => req(`${runRoute(id)}/decision`, { gate: s.pending.gate, digest: s.pending.digest, decision });
-  return { dir, dataDir, registry, project, chats, server, responses, req, waitDocker, route, runRoute, wait, start, decide };
+  return { dir, dataDir, registry, project, chats, server, responses, req, waitDocker, route, runRoute, wait, start, decide, auth };
 }
 
 test('Pipeline HTTP happy path, exact gates, summaries, artifacts, incremental events and removal', async (t) => {
@@ -56,6 +58,8 @@ test('Pipeline HTTP happy path, exact gates, summaries, artifacts, incremental e
   assert.equal((await f.req(`/api/projects/${f.project.id}/chats`, { title: 'New', engine: 'pipeline' })).value.chat.engine, 'pipeline');
   const id = await f.start(), first = await f.wait(id, 'awaiting_approval');
   assert.equal(first.status.pending.gate, 'plan'); assert.equal(first.plan.steps.length, 1);
+  assert.equal(first.status.simulated, true);
+  assert.equal((await f.req(f.route() + '/pipeline')).value.runs.find(r => r.runId === id).simulated, true);
   assert.equal((await f.req('/api/control')).value.pendingHuman, 1);
   assert.equal((await f.req('/api/projects')).value.projects[0].chats[0].status, 'needs_human');
   assert.equal((await f.req(`${f.route()}/pipeline/runs`, { task: 'again', demo: true })).code, 409);
@@ -68,7 +72,9 @@ test('Pipeline HTTP happy path, exact gates, summaries, artifacts, incremental e
   assert.equal(second.review.verdict, 'approve');
   assert.equal((await f.req(`${f.runRoute(id)}?after=${first.lastSeq}`)).value.events.every((e) => e.seq > first.lastSeq), true);
   assert.equal((await f.req(`${f.runRoute(id)}?after=no`)).code, 400);
-  assert.match((await f.req(`${f.runRoute(id)}/artifacts/diff`)).value.content, /fixed/);
+  const artifact = (await f.req(`${f.runRoute(id)}/artifacts/diff`)).value;
+  assert.match(artifact.content, /fixed/);
+  assert.equal(artifact.gateDigest, second.status.pending.digest);
   assert.equal((await f.req(`${f.runRoute(id)}/artifacts/config.json`)).code, 404);
   assert.equal((await f.req(`${f.runRoute(id)}/artifacts/%2e%2e%2fconfig.json`)).code, 404);
   assert.equal((await f.decide(id, second.status)).code, 202);
@@ -149,36 +155,99 @@ test('Pipeline concurrency cap counts live invocations, not approval gates; canc
   assert.equal((await f.req(f.runRoute(other, 1) + '/cancel', {})).code, 202); await f.wait(other, 'cancelled', 1);
 });
 
-for (const gate of ['plan', 'delivery']) test(`Pipeline cancellation survives the ${gate} gate owner handoff`, { timeout: 45000 }, async (t) => {
-  const base = path.resolve('.scratch/pipeline/cancel-race/tests'); fs.mkdirSync(base, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(base, 'gate-')), barrier = path.join(dir, 'barrier'), ack = path.join(dir, 'cancel.json');
-  t.after(() => fs.writeFileSync(barrier + '.release', ''));
-  const f = await setup(t, { env: { FAKE_PIPELINE_GATE_BARRIER: barrier, FAKE_PIPELINE_GATE_BARRIER_NAME: gate, FAKE_PIPELINE_CANCEL_ACK: ack } });
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const until = async (predicate) => {
-    const deadline = Date.now() + 10000;
-    while (!predicate() && Date.now() < deadline) await sleep(10);
-    assert.ok(predicate(), 'Forced gate/cancel handoff did not arrive');
+for (const gate of ['plan', 'delivery']) test(`Pipeline cancellation survives the ${gate} gate owner handoff`, { timeout: 45000 }, async t => {
+  const f = await held(t, { gate });
+  const url = f.runRoute(f.id);
+  const waiting = (await f.req(url)).value;
+  assert.equal(waiting.status.pending.gate, gate);
+  assert.equal(waiting.live, true);
+  const before = fs.readFileSync(f.owner, 'utf8');
+  assert.equal((await f.req(url + '/cancel', {})).code, 202);
+  assert.equal(fs.existsSync(f.marker), true, 'Accepted cancellation must already be on disk');
+  assert.equal((await f.req(url + '/cancel', {})).code, 202);
+  assert.equal(f.cancels(), 0, 'Live owners already watch the durable request');
+  f.release('');
+  await f.waitFor('.final');
+  assert.equal(fs.readFileSync(f.owner, 'utf8'), before);
+  assert.equal((await f.req('/api/app/busy')).value.running, 1);
+  assert.equal((await f.req(url)).value.live, true);
+  assert.equal((await f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true })).code, 409);
+  assert.equal((await f.req(f.route() + '/pipeline/runs', { task: 'Blocked', demo: true })).code, 409);
+  f.release('.final');
+  const done = await f.wait(f.id, 'cancelled');
+  assert.equal(fs.existsSync(f.owner), false);
+  assert.equal(f.cancels(), 1);
+  assert.equal(done.status.pending, null);
+  assert.equal(done.launchError, null);
+  assert.equal(done.events.filter(e => e.type === 'run_finished').length, 1);
+});
+
+async function held(t, fixture = {}) {
+  const base = path.resolve('.scratch/pipeline/cancel-race/tests');
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(base, 'owner-')), barrier = path.join(dir, 'held'), log = path.join(dir, 'invocations');
+  const release = phase => fs.writeFileSync(barrier + phase + '.release', '');
+  t.after(() => { for (const phase of ['', '.final']) release(phase); });
+  const env = {
+    FAKE_PIPELINE_INVOCATIONS: log, FAKE_PIPELINE_CANCEL_HANDOFF: barrier,
+    ...(fixture.gate && { FAKE_PIPELINE_GATE_BARRIER: barrier, FAKE_PIPELINE_GATE_BARRIER_NAME: fixture.gate }),
+    FAKE_PIPELINE_LAUNCH_ERROR: fixture.fail ? 'cancel' : ''
   };
+  const f = await setup(t, { env });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const id = await f.start();
-  if (gate === 'delivery') {
+  async function waitFor(phase) {
+    const until = performance.now() + 10000;
+    while (!fs.existsSync(barrier + phase) && performance.now() < until) await sleep(10);
+    assert.ok(fs.existsSync(barrier + phase), 'Did not reach ' + phase);
+  }
+  if (fixture.gate === 'delivery') {
     const plan = await f.wait(id, 'awaiting_approval');
     assert.equal((await f.decide(id, plan.status)).code, 202);
   }
-  await until(() => fs.existsSync(barrier + '.ready'));
-  const waiting = (await f.req(f.runRoute(id))).value;
-  assert.equal(waiting.status.status, 'awaiting_approval');
-  assert.equal(waiting.live, true);
-  assert.equal((await f.req(f.runRoute(id) + '/cancel', {})).code, 202);
-  await until(() => fs.existsSync(ack));
-  assert.deepEqual(JSON.parse(fs.readFileSync(ack)), { status: 'awaiting_approval', ownerAlive: true });
-  fs.writeFileSync(barrier + '.release', '');
-  const statusFile = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline/runs', id, 'status.json');
-  await until(() => JSON.parse(fs.readFileSync(statusFile)).status === 'cancelled');
-  const done = await f.wait(id, 'cancelled');
-  assert.equal(done.status.pending, null);
+  if (fixture.gate) await waitFor('.ready');
+  else await f.wait(id, 'awaiting_approval');
+  const run = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline/runs', id);
+  const marker = path.join(run, 'cancel.requested');
+  const owner = path.join(f.chats[0].hiveDir, 'control', 'owner.json');
+  const cancels = () => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(([cmd]) => cmd === 'cancel').length;
+  return { ...f, id, run, marker, owner, cancels, waitFor, release };
+}
+
+test('recovered Pipeline cancellation owns the chat until cleanup exits', async t => {
+  const f = await held(t);
+  fs.writeFileSync(f.marker, '');
+  const view = f.req(f.runRoute(f.id));
+  try {
+    await f.waitFor('.final');
+    assert.equal(JSON.parse(fs.readFileSync(f.owner)).runId, f.id);
+    assert.equal((await f.req('/api/app/busy')).value.running, 1);
+    assert.equal((await f.req(f.runRoute(f.id))).value.live, true);
+    assert.equal((await f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true })).code, 409);
+    assert.equal((await f.req(f.route() + '/pipeline/runs', { task: 'Blocked', demo: true })).code, 409);
+  } finally { f.release('.final'); await view; }
+  const done = await f.wait(f.id, 'cancelled');
+  assert.equal(fs.existsSync(f.owner), false);
+  assert.equal(f.cancels(), 1);
+  assert.equal(done.events.filter(e => e.type === 'run_finished').length, 1);
+});
+
+test('a failed explicit Pipeline cancel has its own error and can be retried', async t => {
+  const f = await held(t, { fail: true });
+  assert.equal((await f.req(f.runRoute(f.id) + '/cancel', {})).code, 202);
+  const view = await f.wait(f.id, 'awaiting_approval');
+  assert.equal(view.launchError, null);
+  assert.match(view.cancelError.message, /unsafe_shim_arguments/);
+  assert.equal(fs.existsSync(f.marker), true);
+  assert.equal((await f.decide(f.id, view.status)).code, 409);
+  assert.equal(f.cancels(), 1);
+  process.env.FAKE_PIPELINE_LAUNCH_ERROR = '';
+  f.release('.final');
+  assert.equal((await f.req(f.runRoute(f.id) + '/cancel', {})).code, 202);
+  const done = await f.wait(f.id, 'cancelled');
+  assert.equal(done.cancelError, null);
   assert.equal(done.launchError, null);
-  assert.equal(done.events.filter((e) => e.type === 'run_finished').length, 1);
+  assert.equal(f.cancels(), 2);
 });
 
 test('Pipeline failed cancellation stays viewable, stops automatic retries and permits an explicit retry', async (t) => {
@@ -192,21 +261,23 @@ test('Pipeline failed cancellation stays viewable, stops automatic retries and p
   const cancels = () => fs.readFileSync(invocations, 'utf8').trim().split('\n').map(JSON.parse).filter((args) => args[0] === 'cancel').length;
   // Reconcile a durable request left by an owner that has already exited at a gate.
   fs.writeFileSync(path.join(runDir, 'cancel.requested'), '');
-  const failed = await f.req(f.runRoute(id));
-  assert.equal(failed.code, 200);
-  assert.deepEqual(failed.value.status, gate.status);
-  assert.match(failed.value.cancelError.message, /unsafe_shim_arguments/);
-  assert.match(failed.value.cancelError.message, /\[REDACTED\]/);
+  const first = await f.req(f.runRoute(id));
+  assert.equal(first.code, 200);
+  assert.ok(first.value.cancelling || first.value.cancelError);
+  const failed = await f.wait(id, 'awaiting_approval');
+  assert.deepEqual(failed.status, gate.status);
+  assert.match(failed.cancelError.message, /unsafe_shim_arguments/);
+  assert.match(failed.cancelError.message, /\[REDACTED\]/);
   assert.equal(fs.readFileSync(errorFile, 'utf8').includes(process.env.SCRANTON_TEST_SECRET), false);
-  assert.match(failed.value.cancelError.message, /cancel again to retry/);
-  assert.ok(Number.isFinite(Date.parse(failed.value.cancelError.failedAt)));
-  assert.deepEqual(JSON.parse(fs.readFileSync(errorFile)), failed.value.cancelError);
+  assert.match(failed.cancelError.message, /cancel again to retry/);
+  assert.ok(Number.isFinite(Date.parse(failed.cancelError.failedAt)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(errorFile)), failed.cancelError);
   assert.equal(cancels(), 1);
   for (let i = 0; i < 4; i++) {
     const poll = await f.req(f.runRoute(id));
     assert.equal(poll.code, 200);
     assert.equal(cancels(), 1, 'Polling must not launch another cancel process');
-    assert.deepEqual(poll.value.cancelError, failed.value.cancelError);
+    assert.deepEqual(poll.value.cancelError, failed.cancelError);
     assert.deepEqual(poll.value.status, gate.status);
   }
   assert.equal(cancels(), 1, 'Polling must not launch another cancel process');
@@ -274,14 +345,21 @@ test('Pipeline server close ends parent guard and waits for a live child to susp
 });
 
 test('real Pipeline demo over HTTP traverses both gates', async (t) => {
-  const python = path.resolve('.scratch/pipeline/venv/Scripts/python.exe');
   if (!fs.existsSync(python) || !fs.existsSync('engine/src/scranton_pipeline/__main__.py')) { t.skip('Development Python runtime or Pipeline engine entrypoint is not present yet'); return; }
   const f = await setup(t, { command: JSON.stringify([python, '-m', 'scranton_pipeline']) });
   const id = await f.start(); const plan = await f.wait(id, 'awaiting_approval');
+  assert.equal(plan.status.simulated, true);
+  assert.equal((await f.req(f.route() + '/pipeline')).value.runs.find(r => r.runId === id).simulated, true);
   assert.equal(plan.status.pending.gate, 'plan'); assert.equal((await f.decide(id, plan.status)).code, 202);
   const delivery = await f.wait(id, 'awaiting_approval'); assert.equal(delivery.status.pending.gate, 'delivery');
   assert.equal((await f.decide(id, delivery.status)).code, 202); await f.wait(id, 'succeeded');
   assert.match((await f.req(f.runRoute(id) + '/artifacts/report')).value.content, /succeeded/i);
+  const scope = { dataDir: f.dataDir, projectId: f.project.id, chatId: f.chats[0].id };
+  const meta = path.join(scope.dataDir, 'projects', scope.projectId, 'chats', scope.chatId, 'pipeline', 'runs', id, 'run.json');
+  assert.equal(JSON.parse(fs.readFileSync(meta, 'utf8')).demo, true);
+  assert.equal((await import('../../src/core/pipeline-history.js')).buildPipelineHistory(scope), null);
+  const { readTurns } = await import('../../src/core/context/turns.js');
+  assert.deepEqual(readTurns({ ...scope, chat: f.chats[0] }).turns, []);
 });
 
 test('Pipeline failure reaches terminal status; event pages and named artifacts stay bounded', async (t) => {
@@ -573,7 +651,6 @@ test('Pipeline invalid models return 400 before any Docker preflight', async (t)
 });
 
 for (const scenario of ['replan', 'parallel', 'evidence']) test(`real Pipeline ${scenario} demo over HTTP traverses every gate`, async (t) => {
-  const python = path.resolve('.scratch/pipeline/venv/Scripts/python.exe');
   if (!fs.existsSync(python) || !fs.existsSync('engine/src/scranton_pipeline/__main__.py')) { t.skip('Development Python runtime or Pipeline engine entrypoint is not present yet'); return; }
   const f = await setup(t, { command: JSON.stringify([python, '-m', 'scranton_pipeline']) });
   const { execFile } = await import('node:child_process');
@@ -722,16 +799,19 @@ for (const scenario of ['basic', 'parallel', 'replan']) for (const mode of ['enf
   assert.ok(events.find((e) => e.node === 'ground').seq < events.find((e) => e.node === 'package').seq);
   if (scenario !== 'replan') assert.deepEqual(events.find((e) => e.type === 'absence_verified').data, { kind: 'missing_symbol', subject: 'genuinely_absent', files_searched: 1 });
   const runDir = path.join(pipelineDir(f), 'runs', id);
-  assert.deepEqual(delivery.status, JSON.parse(fs.readFileSync(path.join(runDir, 'status.json'))));
+  const stored = JSON.parse(fs.readFileSync(path.join(runDir, 'status.json')));
+  // Sample provenance is projected by the desktop and must not alter the engine wire.
+  assert.equal(Object.hasOwn(stored, 'simulated'), false);
+  assert.deepEqual(delivery.status, { ...stored, simulated: true });
   assert.deepEqual(events, fs.readFileSync(path.join(runDir, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse));
   assert.deepEqual(grounding.map((e) => e.data), calls.map((e, i) => ({ role: e.data.role, scope: expectedScopes[i][1], accepted: mode === 'observe' || !(scenario === 'replan' && i === 1), violations: scenario === 'replan' && i === 1 ? ['false_absence'] : [], cited: e.data.role === 'reviewer' ? 1 : 0, shown: 1, ...(scenario === 'parallel' && e.data.role === 'implementer' ? { lane: `s${i}` } : {}) })));
   assert.deepEqual(delivery.status.pending, { gate: 'delivery', digest: delivery.status.pending.digest, path: path.join(runDir, 'delivery/candidate.diff'), files: [{ path: 'demo.txt', action: 'modify', added: 1, removed: 1 }], grounding: expected, risk_flags: scenario === 'replan' ? ['criteria_not_demonstrated', ...(mode === 'observe' ? ['grounding_violations'] : [])] : [] });
   assert.match(delivery.status.pending.digest, /^[a-f0-9]{64}$/);
   const statusFile = path.join(runDir, 'status.json'), saved = fs.readFileSync(statusFile);
   try {
-    const groundStatus = { ...delivery.status, node: 'ground', phase: 'review' };
+    const groundStatus = { ...stored, node: 'ground', phase: 'review' };
     fs.writeFileSync(statusFile, JSON.stringify(groundStatus));
-    assert.deepEqual((await f.req(f.runRoute(id))).value.status, groundStatus);
+    assert.deepEqual((await f.req(f.runRoute(id))).value.status, { ...groundStatus, simulated: true });
   } finally { fs.writeFileSync(statusFile, saved); }
   assert.equal((await f.decide(id, delivery.status)).code, 202);
   const done = await f.wait(id, 'succeeded');
@@ -1027,4 +1107,614 @@ test('a thinking level reaches the bridge command; invalid or direct-API levels 
   const direct = await f.req(f.route() + '/pipeline/runs', { ...hostRun, models: models('medium') });
   assert.equal(direct.code, 400, 'the API-key fixture uses the direct transport');
   assert.match(direct.value.error, /Only signed-in accounts \(the bridge\) support a thinking level/);
+});
+
+for (const credential of ['1234', 'status', 'ab"cd\\ef']) {
+  test('Pipeline masking preserves typed fields and masks quoted credentials on disk read (' + credential.length + ')', async t => {
+    const f = await setup(t, { credential });
+    const models = Object.fromEntries(['planner', 'implementer', 'reviewer'].map(r => [r, { provider: 'openai', model: 'gpt-4o' }]));
+    const id = await f.start({ task: 'Review basics', models, sandbox: { mode: 'host', trustHost: true }, checks: [{ id: 'test', kind: 'test', command: 'node --test' }] });
+    const base = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline', 'runs', id);
+    const status = path.join(base, 'status.json');
+    for (let i = 0; i < 250; i++) {
+      if (fs.existsSync(status) && JSON.parse(fs.readFileSync(status)).status === 'awaiting_approval') break;
+      await sleep(20);
+    }
+    const item = { seq: 123456, type: 'warning', data: { message: 'Hidden ' + credential, items: [7, credential, null] } };
+    fs.appendFileSync(path.join(base, 'events.jsonl'), JSON.stringify(item) + '\n');
+    const result = await f.req(f.runRoute(id) + '?after=123455');
+    assert.equal(result.code, 200);
+    assert.equal(result.value.status.status, 'awaiting_approval');
+    const e = result.value.events[0];
+    assert.equal(e.seq, item.seq);
+    assert.equal(e.data.message, 'Hidden [REDACTED]');
+    assert.deepEqual(e.data.items, [7, '[REDACTED]', null]);
+  });
+}
+
+test('bridge reservations respect the configured output limit before spending a call', async () => {
+  const { bridgeModel } = await import('../../src/core/pipeline-supervisor.js');
+  const model = { provider: 'offline', model: 'small' };
+  assert.equal(bridgeModel(model, 2048).max_output_tokens, 2048);
+  assert.equal(bridgeModel({ ...model, thinking: 'off' }, 2048).max_output_tokens, 2048);
+  assert.equal(bridgeModel({ ...model, thinking: 'off' }, 25000).max_output_tokens, undefined);
+  assert.equal(bridgeModel(model, 250000).max_output_tokens, 32768);
+  assert.equal(bridgeModel(model, 0).max_output_tokens, 32768);
+});
+
+for (const state of ['gone', 'unknown']) test('direct inspection of an interrupted cancellation with ' + state + ' ownership', async t => {
+  const f = await held(t);
+  const control = path.dirname(f.owner);
+  const stale = { v: 1, mode: 'pipeline', runId: f.id, token: 'unreleased' };
+  fs.writeFileSync(f.owner, JSON.stringify(stale));
+  if (state === 'gone') {
+    fs.writeFileSync(path.join(control, 'heartbeat.json'), JSON.stringify({ v: 1, runId: f.id, pid: 2147483647, at: new Date().toISOString() }));
+  }
+  fs.writeFileSync(f.marker, '');
+  f.release('.final');
+  const view = await f.req(f.runRoute(f.id));
+  assert.equal(view.code, 200);
+  if (state === 'unknown') {
+    assert.equal(view.value.status.status, 'awaiting_approval');
+    assert.match(view.value.stderrTail, /ownership|recover/i);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.owner)), stale);
+    assert.equal(f.cancels(), 0);
+  } else {
+    await f.wait(f.id, 'cancelled');
+    assert.equal(fs.existsSync(f.owner), false);
+    assert.equal(f.cancels(), 1);
+  }
+});
+
+test('preview returns while the recovered cancellation is still cleaning up', async t => {
+  const f = await held(t);
+  fs.writeFileSync(f.marker, '');
+  const view = f.req(f.runRoute(f.id));
+  try {
+    await f.waitFor('.final');
+    const seen = await Promise.race([view, sleep(350).then(() => null)]);
+    assert.equal(seen?.code, 200);
+    assert.equal(seen.value.live, true);
+    assert.equal(seen.value.cancelling, true);
+  } finally { f.release('.final'); await view; }
+  await f.wait(f.id, 'cancelled');
+});
+
+test('project discovery finishes a saved cancellation without opening the chat', async t => {
+  const f = await held(t);
+  fs.writeFileSync(f.marker, '');
+  f.release('.final');
+  assert.equal((await f.req('/api/projects')).code, 200);
+  const until = performance.now() + 2500;
+  while (!f.cancels() && performance.now() < until) await sleep(20);
+  assert.equal(f.cancels(), 1);
+  await f.wait(f.id, 'cancelled');
+});
+
+test('cancellation at a late owner handoff has no second unleased child', async t => {
+  const f = await held(t, { gate: 'plan' });
+  const heldLease = fs.readFileSync(f.owner, 'utf8');
+  const { createPipelineSupervisor } = await import('../../src/core/pipeline-supervisor.js');
+  const peer = createPipelineSupervisor({ dataDir: f.dataDir, registry: f.registry });
+  t.after(() => peer.close());
+  await peer.action(f.chats[0], f.id, 'cancel', {});
+  assert.ok(fs.existsSync(f.marker));
+  for (let i = 0; i < 10; i++) assert.equal((await peer.inspect(f.chats[0], f.id)).live, true);
+  assert.equal(f.cancels(), 0);
+  f.release('');
+  await f.waitFor('.final');
+  assert.equal(fs.readFileSync(f.owner, 'utf8'), heldLease);
+  f.release('.final');
+  const until = performance.now() + 2500;
+  while (fs.existsSync(f.owner) && performance.now() < until) await sleep(20);
+  assert.equal(fs.existsSync(f.owner), false);
+  assert.equal(f.cancels(), 1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.run, 'status.json'))).status, 'cancelled');
+});
+
+test('a closing engine lock stays pending before a single cancellation is completed', async t => {
+  const f = await held(t);
+  const lock = path.join(f.run, 'lock');
+  fs.writeFileSync(lock, String(process.pid));
+  f.release('.final');
+  try {
+    assert.equal((await f.req(f.runRoute(f.id) + '/cancel', {})).code, 202);
+    await sleep(1200);
+    const view = (await f.req(f.runRoute(f.id))).value;
+    assert.equal(view.live, true);
+    assert.equal(view.cancelling, true);
+    assert.equal(view.cancelError, null);
+    assert.ok(f.cancels() >= 1 && f.cancels() <= 4);
+    assert.equal(JSON.parse(fs.readFileSync(f.owner)).runId, f.id);
+  } finally { fs.rmSync(lock, { force: true }); }
+  const done = await f.wait(f.id, 'cancelled');
+  assert.equal(done.events.filter(e => e.type === 'run_finished').length, 1);
+  assert.equal(done.cancelError, null);
+});
+
+test('retry does not inherit the previous decision error after a successful cancellation', async t => {
+  const f = await held(t);
+  process.env.FAKE_PIPELINE_LAUNCH_ERROR = 'resume';
+  const gate = await f.wait(f.id, 'awaiting_approval');
+  assert.equal((await f.decide(f.id, gate.status)).code, 202);
+  assert.match((await f.wait(f.id, 'awaiting_approval')).launchError.message, /Unsafe shim/);
+  f.release('.final');
+  assert.equal((await f.req(f.runRoute(f.id) + '/cancel', {})).code, 202);
+  const finished = await f.wait(f.id, 'cancelled');
+  assert.equal(finished.launchError, null);
+  assert.equal(finished.cancelError, null);
+});
+
+test('Pipeline artifact previews protect the raw limit without expanding past a MiB', async t => {
+  const prefix = 'fixture-ü';
+  const f = await setup(t, { credential: prefix + '-private-value' });
+  const id = await f.start(hostRun);
+  const gate = await f.wait(id, 'awaiting_approval');
+  const bytes = 1024 * 1024;
+  const file = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline', 'runs', id, 'artifacts', 'plan.json');
+  fs.writeFileSync(file, 'a'.repeat(bytes - Buffer.byteLength(prefix)) + prefix + '-private-value later');
+  const { content, truncated } = (await f.req(f.runRoute(id) + '/artifacts/plan')).value;
+  assert.equal(truncated, true);
+  assert.ok(content.startsWith('a'.repeat(bytes - 16)));
+  assert.ok(!content.includes('fixture') && !content.includes('later'));
+  assert.ok(Buffer.byteLength(content) <= bytes);
+  fs.writeFileSync(file, 'y'.repeat(bytes - 2) + '📎');
+  const result = await f.req(f.runRoute(id) + '/artifacts/plan');
+  assert.equal(result.value.truncated, true);
+  assert.equal(Buffer.byteLength(result.value.content), bytes - 2);
+  assert.ok(!result.value.content.includes('\uFFFD'));
+  await f.decide(id, gate.status, 'reject');
+});
+
+test('Pipeline build progress never publishes a partial live token', async t => {
+  const credential = 'temporary-build-credential-fixture';
+  const text = 'complete progress\nincomplete temporary-build-cre';
+  const command = JSON.stringify([process.execPath, '--input-type=module', '-e', [
+    'const args = process.argv.slice(1);',
+    'if (args.includes("build")) {',
+    '  process.stderr.write(' + JSON.stringify(text) + ');',
+    '  await new Promise(resolve => setTimeout(resolve, 700));',
+    '  process.stderr.write("dential-fixture\\nlast message\\n");',
+    '  console.log(JSON.stringify({built:true}));',
+    '} else { process.argv.splice(1,0,"fake"); await import("./tools/fake-pipeline.js"); }',
+  ].join('\n'), '--']);
+  const f = await setup(t, { command, env: { FAKE_API_KEY: credential } });
+  assert.equal((await f.req('/api/pipeline/sandbox/build', {})).code, 202);
+  let progress = false;
+  for (let i = 0; i < 80; i++) {
+    const { state, tail } = (await f.req('/api/pipeline')).value.sandbox.build;
+    if (state !== 'running') break;
+    assert.ok(!tail.includes('temporary-build'), 'incomplete token leaked before newline');
+    if (tail.includes('complete progress')) { progress = true; break; }
+    await sleep(20);
+  }
+  assert.ok(progress, 'a complete line should be readable while the command is running');
+  const result = (await waitBuild(f, 'succeeded')).build;
+  assert.match(result.tail, /last message/);
+  assert.ok(!result.tail.includes('temporary-build'));
+});
+
+for (const credential of ['plan', 'delivery', 'always', 'review', 'test', 'status', 'done', '0']) {
+  test('a local key may coincide with Pipeline controls (' + credential + ')', async t => {
+    const f = await setup(t, { credential });
+    const id = await f.start({ ...hostRun, task: 'Trigger ' + credential, checks: [{ id: 'unit', kind: 'test', command: 'node --version' }] });
+    for (const gate of ['plan', 'delivery']) {
+      const current = await f.wait(id, 'awaiting_approval');
+      assert.equal(current.status.pending.gate, gate);
+      assert.match(current.status.pending.digest, /^[a-f0-9]{64}$/);
+      assert.equal(current.status.task, 'Trigger [REDACTED]');
+      assert.equal(current.status.run_id, id);
+      assert.equal(current.status.phase, gate === 'plan' ? 'approve_plan' : 'deliver');
+      assert.equal((await f.decide(id, current.status)).code, 202);
+    }
+    const done = await f.wait(id, 'succeeded');
+    assert.equal(done.status.phase, 'done');
+    assert.equal(done.status.delivery.applied, true);
+  });
+}
+
+test('operator credential conflicts name the user field without exposing its contents', async t => {
+  const credential = 'conflict-0001';
+  const f = await setup(t, { credential });
+  for (const [section, label] of [['checks', 'command'], ['checks', 'id'], ['setup', 'command'], ['setup', 'id']]) {
+    const row = { id: 'unit', command: 'node --version', ...(section === 'checks' && { kind: 'test' }) };
+    row[label] = label === 'command' ? 'node ' + credential : credential;
+    const r = await f.req(f.route() + '/pipeline/runs', { ...hostRun, [section]: [row] });
+    assert.equal(r.code, 400);
+    assert.ok(r.value.error.includes(section + '[0].' + label), r.value.error);
+    assert.ok(!r.value.error.includes(credential));
+    assert.equal((await f.req(f.route() + '/pipeline')).value.runs.length, 0);
+  }
+});
+
+const fileDigest = content => createHash('sha256').update(content).digest('hex');
+const runRoot = (f, id) => path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline', 'runs', id);
+
+async function waitingForDelivery(t, credential = key) {
+  const f = await setup(t, { credential });
+  const id = await f.start(hostRun);
+  const plan = await f.wait(id, 'awaiting_approval');
+  assert.equal((await f.decide(id, plan.status)).code, 202);
+  const { status } = await f.wait(id, 'awaiting_approval');
+  assert.equal(status.pending.gate, 'delivery');
+  const dir = runRoot(f, id);
+  const file = path.join(dir, 'delivery/candidate.diff');
+  const snapshot = path.join(dir, 'status.json');
+  const current = JSON.parse(fs.readFileSync(snapshot));
+  const save = () => fs.writeFileSync(snapshot, JSON.stringify(current));
+  const replace = content => {
+    fs.writeFileSync(file, content);
+    current.delivery = { ...current.delivery, diff_sha256: fileDigest(content) };
+    save();
+  };
+  replace(fs.readFileSync(file));
+  return { f, id, status, file, current, save, replace, preview: () => f.req(f.runRoute(id) + '/artifacts/diff') };
+}
+
+test('the delivery preview verifies bytes beyond the displayed limit and refuses an unverified gate', async t => {
+  const { file, current, save, replace, preview, status } = await waitingForDelivery(t);
+  const limit = 1024 * 1024;
+  const patch = 'a'.repeat(limit * 2) + 'b';
+  replace(patch);
+  const ok = await preview();
+  assert.equal(ok.code, 200);
+  assert.equal(ok.value.gateDigest, status.pending.digest);
+  assert.equal(ok.value.content.length, limit);
+  assert.equal(ok.value.truncated, true);
+  fs.writeFileSync(file, patch.slice(0, -1) + 'c');
+  const wrong = await preview();
+  assert.equal(wrong.code, 409);
+  assert.equal(wrong.value.content, undefined);
+  for (const bad of [null, '[REDACTED]', 'fake']) {
+    current.delivery.diff_sha256 = bad;
+    save();
+    assert.equal((await preview()).code, 409);
+  }
+  replace(patch);
+  assert.equal((await preview()).code, 200);
+});
+
+test('the delivery preview opens only the fixed artifact, including when display paths are masked', async t => {
+  const { file, current, save, preview } = await waitingForDelivery(t);
+  current.artifacts.diff = path.join(path.dirname(file), '../status.json');
+  save();
+  assert.equal((await preview()).code, 403);
+  current.artifacts.diff = file.replace('delivery', '[REDACTED]');
+  save();
+  const ok = await preview();
+  assert.equal(ok.code, 200);
+  assert.match(ok.value.content, /fixed/);
+  current.artifacts.diff = 'delivery/candidate.diff';
+  save();
+  assert.equal((await preview()).code, 200);
+  fs.renameSync(file, file + '.moved');
+  fs.linkSync(file + '.moved', file);
+  assert.equal((await preview()).code, 403);
+  if (process.platform !== 'win32') {
+    fs.unlinkSync(file);
+    fs.symlinkSync(file + '.moved', file);
+    assert.equal((await preview()).code, 403);
+  }
+});
+
+test('the delivery preview marks actual masking separately from literal redaction markers', async t => {
+  const { f, id, status, replace, preview } = await waitingForDelivery(t, 'fixed');
+  const masked = await preview();
+  assert.equal(masked.code, 200);
+  assert.equal(masked.value.masked, true);
+  assert.equal(masked.value.content.includes('fixed'), false);
+  assert.ok(masked.value.content.includes('[REDACTED]'));
+  replace('--- a/test\n+++ b/test\n+[REDACTED]\n');
+  const literal = await preview();
+  assert.equal(literal.value.masked, false);
+  assert.equal(literal.value.truncated, false);
+  assert.ok(literal.value.content.includes('[REDACTED]'));
+  replace('--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-bug\n+fixed\n');
+  assert.equal((await f.decide(id, status)).code, 202);
+  assert.equal((await f.wait(id, 'succeeded')).status.delivery.applied, true);
+});
+
+test('plan inspection binds parsed bytes to the gate and distinguishes masking, stale, oversized and unavailable', async t => {
+  const f = await setup(t, { credential: 'Fix' });
+  const id = await f.start(hostRun);
+  const original = await f.wait(id, 'awaiting_approval');
+  const plan = path.join(runRoot(f, id), 'artifacts/plan.json');
+  const bytes = fs.readFileSync(plan);
+  assert.equal(original.plan.summary, '[REDACTED] the demo');
+  assert.equal(original.planMasked, true);
+  const inspect = async error => {
+    const { code, value } = await f.req(f.runRoute(id));
+    assert.equal(code, 200);
+    assert.equal(value.plan, null);
+    assert.equal(value.planError, error);
+    assert.equal(value.status.pending.digest, original.status.pending.digest);
+  };
+  fs.appendFileSync(plan, ' ');
+  await inspect('changed');
+  fs.writeFileSync(plan, ' '.repeat(1024 * 1024 + 1));
+  await inspect('too_large');
+  fs.unlinkSync(plan);
+  await inspect('unavailable');
+  fs.writeFileSync(plan, bytes);
+  const restored = await f.req(f.runRoute(id));
+  assert.deepEqual(restored.value.plan, original.plan);
+  assert.equal(restored.value.planError, undefined);
+  assert.equal((await f.decide(id, original.status, 'reject')).code, 202);
+  await f.wait(id, 'rejected');
+});
+
+for (const [gate, decision] of [['plan', 'reject'], ['delivery', 'reject'], ['delivery', 'approve']]) {
+  test('local ' + gate + ' ' + decision + ' does not require the model after sign-out', async t => {
+    const f = await setup(t);
+    const models = Object.fromEntries(['planner', 'implementer', 'reviewer'].map(role => [role, { provider: 'openai', model: 'gpt-4o' }]));
+    const id = await f.start({ task: 'Offline finish ' + key, models, sandbox: { mode: 'host', trustHost: true }, delivery: 'apply' });
+    let view = await f.wait(id, 'awaiting_approval');
+    if (gate === 'delivery') {
+      assert.equal((await f.decide(id, view.status, 'approve')).code, 202);
+      view = await f.wait(id, 'awaiting_approval');
+    }
+    assert.equal(view.status.pending.gate, gate);
+    const requests = path.join(f.dataDir, 'projects', f.project.id, 'chats', f.chats[0].id, 'pipeline', 'requests');
+    for (const suffix of ['.task.txt', '.launch.json']) {
+      const file = fs.readFileSync(path.join(requests, id + '.json' + suffix), 'utf8');
+      assert.ok(!file.includes(key));
+      assert.ok(file.includes('Offline finish [REDACTED]'));
+    }
+    let lookups = 0;
+    f.auth.listAccounts = () => { lookups++; return []; };
+    f.auth.resolveAuth = async () => { throw Error('signed out'); };
+    const accepted = await f.decide(id, view.status, decision);
+    assert.equal(accepted.code, 202, JSON.stringify(accepted.value));
+    const done = await f.wait(id, gate === 'plan' ? 'rejected' : 'succeeded');
+    if (gate === 'delivery') assert.equal(done.status.delivery.applied, decision === 'approve');
+    assert.equal(lookups, 0);
+    assert.equal(f.responses.join('').includes(key), false);
+  });
+}
+
+test('approving a plan still checks provider access before running its tasks', async t => {
+  const f = await setup(t);
+  const models = Object.fromEntries(['planner', 'implementer', 'reviewer'].map(role => [role, { provider: 'openai', model: 'gpt-4o' }]));
+  const id = await f.start({ task: 'Offline plan', models, sandbox: { mode: 'host', trustHost: true }, delivery: 'apply' });
+  const view = await f.wait(id, 'awaiting_approval');
+  f.auth.listAccounts = () => [];
+  const result = await f.decide(id, view.status, 'approve');
+  assert.equal(result.code, 400);
+  assert.match(result.value.error, /sign in.*approval was not recorded/i);
+  const waiting = await f.wait(id, 'awaiting_approval');
+  assert.equal(waiting.status.pending.digest, view.status.pending.digest);
+});
+
+test('real Pipeline masks saved plan, review and patch across a key rotation and a local decision', async t => {
+  if (!fs.existsSync(python) || !fs.existsSync('engine/src/scranton_pipeline/__main__.py')) return t.skip('Development engine not available');
+  // This account exists only inside each short-lived engine invocation. The
+  // supervisor reading its artifacts has no way to look either key up.
+  const wrapper = String.raw`
+import os, sys
+from scranton_pipeline.demo import fixture
+from scranton_pipeline.cli import main
+first = 'private-ø"🪴\\\\prior'
+second = 'rotated-extra-literal'
+if sys.argv[1] == "demo":
+    os.environ["SCRANTON_PIPELINE_KEY_PLANNER"] = first
+    fixture.PLAN["plan"]["summary"] = "Fix " + first
+    fixture.PLAN["plan"]["steps"][0]["title"] = "Add " + first
+    fixture.REVIEW["summary"] += " " + second
+    fixture.EDIT["edits"][0]["replacements"][0]["replace"] += "  # " + second
+elif "--gate=plan" in sys.argv:
+    os.environ["SCRANTON_PIPELINE_KEY_REVIEWER"] = second
+raise SystemExit(main())
+`;
+  const f = await setup(t, { command: JSON.stringify([python, '-c', wrapper]) });
+  const id = await f.start();
+  const first = await f.wait(id, 'awaiting_approval');
+  const get = name => f.req(f.runRoute(id) + '/artifacts/' + name);
+  const plan = await get('plan');
+  assert.equal((await f.decide(id, first.status)).code, 202);
+  const second = await f.wait(id, 'awaiting_approval');
+  const diff = (await get('diff')).value;
+  assert.equal((await f.decide(id, second.status)).code, 202);
+  const last = await f.wait(id, 'succeeded');
+  assert.equal(last.status.delivery.applied, true);
+  assert.match(fs.readFileSync(path.join(runRoot(f, id), 'demo-source/calculator.py'), 'utf8'), /a \+ b  # rotated-extra-literal/);
+  assert.equal(first.plan.summary, 'Fix [REDACTED]');
+  assert.equal(first.planMasked, true);
+  assert.equal(plan.value.masked, true);
+  assert.equal(last.plan.steps[0].title, 'Add [REDACTED]');
+  assert.match(last.review.summary, /verified \[REDACTED\]/);
+  assert.equal(diff.gateDigest, second.status.pending.digest);
+  assert.equal(diff.masked, true);
+  assert.match(diff.content, /a \+ b  # \[REDACTED\]/);
+  assert.equal((await get('diff')).value.masked, true);
+  const { readPipelineHistoryJson } = await import('../../src/core/pipeline-history.js');
+  const relative = path.relative(f.dataDir, runRoot(f, id)).split(path.sep).join('/') + '/artifacts/plan.json';
+  assert.equal(readPipelineHistoryJson(f.dataDir, relative).steps[0].title, 'Add [REDACTED]');
+  assert.doesNotMatch(f.responses.join(''), /private-|rotated-extra-literal/);
+});
+
+test('saved filters survive overlapping keys and the preview edge, and corrupt markers cannot supply content', async t => {
+  const { f, id, file, replace, preview } = await waitingForDelivery(t, 'MNOPQRST');
+  const limit = 1024 * 1024, marker = file + '.masks';
+  const content = Buffer.from('😃 ' + ' '.repeat(limit - 20) + 'ABCDEFGHIJKLMNO' + 'PQRST');
+  const at = content.indexOf('ABC');
+  const ranges = [[at, 10], [at + 4, 10]];
+  const good = { sha256: fileDigest(content), ranges };
+  replace(content);
+  fs.writeFileSync(marker, JSON.stringify(good));
+  const shown = await preview();
+  assert.equal(shown.code, 200);
+  assert.equal(shown.value.masked, true);
+  assert.equal(shown.value.truncated, true);
+  assert.equal(shown.value.content.trim(), '😃 ' + ' '.repeat(limit - 20) + '[REDACTED]');
+  assert.equal(shown.value.gateDigest.length, 64);
+  for (const bad of [null, {}, { ...good, sha256: '0'.repeat(64) }, { ...good, ranges: [[at, 600]] },
+    { ...good, ranges: [[-1, 8]] }, { ...good, ranges: [[1, 1]] }, { ...good, ranges: [[at, 'replacement']] }]) {
+    fs.writeFileSync(marker, JSON.stringify(bad));
+    const current = await preview();
+    assert.equal(current.code, 409);
+    assert.equal(current.value.content, undefined);
+  }
+  fs.writeFileSync(marker, JSON.stringify(good));
+  fs.renameSync(marker, marker + '.copy');
+  fs.linkSync(marker + '.copy', marker);
+  assert.equal((await preview()).code, 409);
+  fs.unlinkSync(marker);
+  fs.renameSync(marker + '.copy', marker);
+  assert.equal((await preview()).code, 200);
+  assert.equal((await f.req(f.runRoute(id))).value.status.pending.gate, 'delivery');
+});
+
+test('a saved mask applies only to its own artifact and respects file actions', async t => {
+  const f = await setup(t);
+  const id = await f.start(hostRun);
+  const pending = await f.wait(id, 'awaiting_approval');
+  const file = path.join(runRoot(f, id), 'artifacts/plan.json');
+  const bytes = fs.readFileSync(file);
+  assert.ok(bytes.includes('modify'));
+  const sha256 = fileDigest(bytes), ranges = ['Fix', 'modify'].map(word => [bytes.indexOf(word), word.length]);
+  fs.writeFileSync(file + '.masks', JSON.stringify({ sha256, ranges }));
+  const shown = (await f.req(f.runRoute(id))).value;
+  assert.equal(shown.plan.steps[0].files[0].action, 'modify');
+  assert.equal(shown.planMasked, true);
+  assert.ok(shown.plan.summary.startsWith('[REDACTED]'));
+  assert.equal(shown.status.progress.step_title, 'Fix');
+  assert.equal(shown.status.pending.digest, pending.status.pending.digest);
+  fs.writeFileSync(file + '.masks', '{');
+  const broken = (await f.req(f.runRoute(id))).value;
+  assert.equal(broken.plan, null);
+  assert.equal(broken.planError, 'changed');
+  assert.equal((await f.req(f.runRoute(id) + '/artifacts/plan')).code, 409);
+});
+
+for (const mode of ['resume', 'cancel']) test('recover a Pipeline launch interrupted before its first status and ' + mode, async t => {
+  if (!fs.existsSync(python) || !fs.existsSync('engine/src/scranton_pipeline/__main__.py')) return t.skip('Development engine not available');
+  const wrapper = String.raw`
+import os, sys
+from scranton_pipeline import runner
+from scranton_pipeline.cli import main
+write = runner.json_write
+def leave(path, data):
+    write(path, data)
+    if path.name == "run.json":
+        os._exit(73)
+if sys.argv[1] == "demo":
+    runner.json_write = leave
+raise SystemExit(main())
+`;
+  const f = await setup(t, { command: JSON.stringify([python, '-c', wrapper]) });
+  const id = await f.start(), run = runRoot(f, id), file = path.join(run, 'status.json');
+  const { createPipelineSupervisor } = await import('../../src/core/pipeline-supervisor.js');
+  const peer = createPipelineSupervisor({ dataDir: f.dataDir, registry: f.registry });
+  t.after(() => peer.close());
+  const limit = Date.now() + 15000;
+  while (Date.now() < limit && (!fs.existsSync(path.join(run, 'run.json')) || peer.owns(f.chats[0]) ||
+    fs.existsSync(path.join(f.chats[0].hiveDir, 'control', 'owner.json')))) await sleep(20);
+  assert.ok(fs.existsSync(path.join(run, 'run.json')));
+  const first = peer.list(f.chats[0]);
+  assert.equal(first.active, id);
+  const state = await peer.inspect(f.chats[0], id);
+  assert.equal(state.status?.status, 'suspended');
+  assert.equal(state.status.node, 'prepare_workspace');
+  assert.equal(state.launchError, null);
+  assert.equal(state.status.usage?.calls ?? 0, 0);
+  // A second interruption with no supervising process to write error.json.
+  fs.rmSync(file);
+  fs.rmSync(path.join(run, '../../requests', id + '.error.json'), { force: true });
+  const list = (await f.req(f.route() + '/pipeline')).value;
+  assert.equal(list.active, id);
+  assert.deepEqual(list.runs.map(r => [r.status, r.task]), [['running', '']]);
+  assert.equal((await f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true })).code, 409);
+  assert.equal((await f.req(f.route() + '/pipeline/runs', { task: 'Blocked', demo: true })).code, 409);
+  if (mode === 'resume') {
+    const recovered = await f.req(f.runRoute(id));
+    assert.equal(recovered.value.status?.status, 'suspended');
+    assert.equal((await f.req(f.runRoute(id) + '/resume', {})).code, 202);
+    const gate = await f.wait(id, 'awaiting_approval');
+    assert.equal(gate.status.pending.gate, 'plan');
+    assert.equal((await f.decide(id, gate.status, 'reject')).code, 202);
+    assert.equal((await f.wait(id, 'rejected')).launchError, null);
+  } else {
+    assert.equal((await f.req(f.runRoute(id) + '/cancel', {})).code, 202);
+    assert.equal((await f.wait(id, 'cancelled')).launchError, null);
+  }
+  assert.equal(fs.readFileSync(path.join(run, 'demo-source', 'calculator.py'), 'utf8'), 'def add(a, b):\n    return a - b\n');
+});
+
+for (const stage of ['running', 'starting']) test('a broken engine does not restart on every Pipeline preview while ' + stage, async t => {
+  const script = path.resolve('tools/fake-pipeline.js');
+  const wrapper = `
+    if (process.argv[1] === 'status') {
+      const file = require('node:path').join(process.argv[process.argv.indexOf('--run-dir') + 1], 'probes');
+      require('node:fs').appendFileSync(file, '.');
+      console.log(JSON.stringify({ status: 'error', failure: { code: 'unavailable' } }));
+      process.exit(2);
+    }
+    process.argv.splice(1, 0, ${JSON.stringify(script)});
+    import(require('node:url').pathToFileURL(process.argv[1]).href);
+  `;
+  const f = await setup(t, { command: JSON.stringify([process.execPath, '-e', wrapper]) });
+  const id = 'interrupted1', dir = runRoot(f, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = name => path.join(dir, name);
+  fs.writeFileSync(file('run.json'), JSON.stringify({ task: key }));
+  fs.writeFileSync(file('config.json'), '{}');
+  fs.writeFileSync(file('checkpoints.sqlite'), '');
+  if (stage === 'running') fs.writeFileSync(file('status.json'), JSON.stringify({ schema: 1, run_id: id, status: 'running' }));
+  const counts = () => fs.existsSync(file('probes')) ? fs.statSync(file('probes')).size : 0;
+  let last;
+  for (let i = 0; i < 100; i++) last = await f.req(f.runRoute(id));
+  assert.equal(counts(), 1);
+  assert.equal(last.code, stage === 'running' ? 200 : 503);
+  assert.ok(!f.responses.join('').includes(key));
+  assert.equal((await f.req(f.runRoute(id) + '/resume', {})).code, 503);
+  assert.equal(counts(), 2);
+  fs.writeFileSync(file('config.json'), '{"repaired":true}');
+  await f.req(f.runRoute(id));
+  assert.equal(counts(), 3);
+  assert.equal((await f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true })).code, 409);
+});
+
+for (const exit of ['continue', 'stop']) test('cancel is durable during initial Pipeline publication even if the owner will ' + exit, async t => {
+  if (!fs.existsSync(python) || !fs.existsSync('engine/src/scranton_pipeline/__main__.py')) return t.skip('Development engine not available');
+  const wrapper = String.raw`
+import os, sys, time
+from scranton_pipeline import runner
+from scranton_pipeline.cli import main
+write = runner.json_write
+def wait_for_signal(path, data):
+    write(path, data)
+    if path.name == "run.json":
+        end = time.monotonic() + 8
+        while not (path.parent / "cancel.requested").exists() and time.monotonic() < end:
+            time.sleep(.025)
+        if "${exit}" == "stop":
+            os._exit(73)
+if sys.argv[1] == "demo":
+    runner.json_write = wait_for_signal
+raise SystemExit(main())
+`;
+  const f = await setup(t, { command: JSON.stringify([python, '-c', wrapper]) });
+  const id = await f.start(), run = runRoot(f, id), file = path.join(run, 'run.json');
+  const limit = Date.now() + 5000;
+  while (!fs.existsSync(file) && Date.now() < limit) await sleep(20);
+  assert.ok(fs.existsSync(file));
+  assert.equal(fs.existsSync(path.join(run, 'status.json')), false);
+  const listing = await f.req(f.route() + '/pipeline');
+  const preview = await f.req(f.runRoute(id));
+  const result = await f.req(f.runRoute(id) + '/cancel', {});
+  if (result.code !== 202) fs.writeFileSync(path.join(run, 'cancel.requested'), '');
+  assert.equal(result.code, 202);
+  assert.ok(fs.existsSync(path.join(run, 'cancel.requested')));
+  const final = await f.wait(id, 'cancelled');
+  assert.equal(listing.value.active, id);
+  assert.equal(preview.code, 200);
+  assert.equal(preview.value.status.run_id, id);
+  assert.equal(preview.value.status.status, 'running');
+  assert.equal(preview.value.status.task, '');
+  assert.equal(preview.value.status.phase, 'prepare');
+  assert.equal(preview.value.live, true);
+  assert.equal(preview.value.launchError, null);
+  assert.equal(final.launchError, null);
+  assert.equal(final.events.some(e => e.type === 'gate_waiting' || e.type === 'model_started'), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'workspaces', id)), false);
 });

@@ -5,15 +5,16 @@
 // another project is dropped. Everything is plain text for the view; model text is never markup. The island in
 // visualizer/src/dreams/ renders the snapshot, including a view of every list.
 import { CLIENT_HEADERS } from './control.js';
-import { postJson } from './control-panel.js';
-import { getJson } from './accounts-store.js';
+import { sendJson } from './control-panel.js';
+import { automaticConfirm, automaticState, dirtyForm, mergeDraft } from './dreaming-settings.js';
+import { getJson } from './request.js';
 import { parseModels, modelGroups, parseModelKey } from './accounts.js';
 import { formatWhen } from './format.js';
 import {
   BUSY_POLL_MS, REFLECT_POLL_MS, PHASE_LABEL, PHASE_NOTE, SIGNALS, COUNT_LABEL, ENGINE_LABEL, SINGLE_NOTE, DEMO_NOTE, OP_LABEL, NOTE_LABEL, EVIDENCE_LABEL,
   dreamingUrl, parseDreaming, score, shortHash, isIncumbent, isRecommended, cohortLabel, countsText, stateBadge, stateText, scheduleText, intervalText,
   replaySummary, recommendationText, buildSettings, rollbackConfirm, dreamingError,
-  modelRef, refKey, refText, modelAvailable, reflectBadge, reflectNote, usageText, proposeBlock, disclosure, proposeConfirm, applyConfirm, rejectConfirm,
+  refText, modelAvailable, reflectBadge, reflectNote, usageText, proposeBlock, disclosure, proposeConfirm, applyConfirm, rejectConfirm,
   ATTEMPTED_NOTE,
 } from './dreaming.js';
 
@@ -29,6 +30,7 @@ const KIND_PATH = { apply: 'proposal/apply', reject: 'proposal/reject' };
 // what waits while a reflection job runs; Preview reads only and Cancel is the way out
 const WAITS_FOR_JOB = ['sweep', 'settings', 'rollback', 'propose', 'apply', 'reject'];
 const SAVE_WAIT = 'Saving waits until the project is idle and no proposal is being generated.';
+const omissions = (r) => r?.limitations?.some((s) => s.includes('dropped')) ?? false;
 const INCOMPLETE = 'This proposal could not be shown in full here (too long or in a form this page does not know), so it cannot be applied from this drawer. Reject it, or review it with scranton dreaming status --json.';
 const QUIET = Object.freeze({ text: '', tone: '' });
 const plural = (k, one, many) => `${k} ${k === 1 ? one : many}`;
@@ -46,9 +48,15 @@ async function getDoc(url, signal) {
 }
 
 // ------------------------------------------------------------ the lists, as plain text
-const sourcesView = (sources) => sources.map((s) => ({ text: `${s.path} · ${shortHash(s.sha256)}`, title: s.sha256 ? `${s.path}\nsha256 ${s.sha256}` : s.path }));
+function sourceLabel(path) {
+  const parts = path.split('/');
+  const run = parts.lastIndexOf('runs');
+  return run >= 0 ? parts.slice(run + 1).join(' / ') : parts.slice(-2).join(' / ');
+}
+const sourcesView = (sources) => sources.map((s) => ({ label: sourceLabel(s.path), text: `${s.path} · ${shortHash(s.sha256)}`, title: s.sha256 ? `${s.path}\nsha256 ${s.sha256}` : s.path }));
 const quotesView = (evidence) => evidence.map((q) => ({
   role: q.role, label: EVIDENCE_LABEL[q.role], quote: q.quote,
+  source: [q.path && sourceLabel(q.path), q.at && formatWhen(q.at)].filter(Boolean).join(' · '),
   meta: [q.path && `${q.path} · ${shortHash(q.sha256)}`, q.at && formatWhen(q.at)].filter(Boolean).join(' · '),
   title: q.sha256 ? `${q.path}\nsha256 ${q.sha256}` : '',
 }));
@@ -135,7 +143,8 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   let abort = null;
   let pollTimer = 0;
   let form = null;
-  let formSnap = '';
+  let formBase = null, conflict = '';
+  let stale = false;
   let formError = '';
   let invalid = null;
   let notes = { status: '', action: QUIET, settings: QUIET, reflect: QUIET, reflectError: '' };
@@ -145,17 +154,17 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   let snap = null;
 
   const shown = () => preview ?? saved;
-  // no snapshot yet: the form still shows nothing of this project, so nothing typed can be lost
-  const norm = (f) => JSON.stringify(f && { ...f, interval: f.interval.trim(), tokens: f.tokens.trim(), timeout: f.timeout.trim() });
-  const dirty = () => Boolean(saved) && formSnap !== '' && norm(form) !== formSnap;
+  const dirty = () => dirtyForm(form, formBase);
+  const review = () => saved?.revision ?? JSON.stringify([saved?.lastSweepAt, saved?.canRollback, saved?.diary, saved?.reflection, formBase]);
+  const changedSince = (before) => before !== review() ? 'Dreams changed meanwhile. Review it again before confirming.' : '';
   const generating = () => saved?.reflection?.state === 'running';
   // busy for a reason other than our project's reflection job, which the server also reports as busy. Only Preview
   // reads through a job; if a chat runs as well the server refuses it with 409.
   const serverBusy = () => saved?.state === 'busy' && !generating();
   const pending = () => saved?.reflection?.proposal ?? null;
-  const locked = () => Boolean(busy) || gone || !saved;
+  const locked = () => Boolean(busy) || gone || !saved || stale;
   const choice = () => parseModelKey(form?.model ?? '');
-  const want = (to) => { focus = { to, seq: focus.seq + 1 }; };
+  const want = (to, initial = false) => { focus = { to, seq: focus.seq + 1, initial }; };
   const target = (to) => (isOpen ? { hidden: false, focus: () => { want(to); changed(); } } : null);
 
   // the options of the reflection model select; a saved model the list does not have is still offered
@@ -177,7 +186,7 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     if (!catalog) return 'The model list is not available here (it needs the control API), so no model can be chosen.';
     if (!catalog.providers.some((p) => p.signedIn && p.models.length)) return 'No provider is signed in. Sign in or add a key under Accounts first.';
     if (c && !modelAvailable(catalog, c)) return 'The chosen model is not signed in or not offered any more.';
-    return 'Used by Generate proposal and by automatic proposals. There is no default model.';
+    return 'Generate uses the selected model. Scheduled proposals use the saved model.';
   }
 
   // always the saved status: a preview is about local consolidation only
@@ -198,20 +207,26 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       proposal = {
         id: p.id, summary: p.summary || 'The model gave no summary.',
         meta: [p.model && `Model ${p.model}`, p.createdAt && `created ${formatWhen(p.createdAt)}`, plural(k, 'change', 'changes')].filter(Boolean).join(' · '),
-        note: !p.complete ? INCOMPLETE : !k ? 'The model proposed no changes. Reject the proposal to clear it; nothing is applied.'
-          : 'A quote shows where a change came from, not that it is right. Check every change before you apply the proposal.',
+        note: s.staleProposal ? 'The saved settings or evidence changed. Reject this outdated proposal to clear it.' : !p.complete ? INCOMPLETE : !k ? 'The model proposed no changes. Reject the proposal to clear it; nothing is applied.'
+          : omissions(r) ? 'Some suggestions were omitted. The summary may refer to them. Only the changes below will be applied.'
+          : 'Check each change against its source before applying the proposal.',
         ops: p.operations.map(opView),
-        applyDisabled: wait || !p.complete || !k, rejectDisabled: wait,
+        applyDisabled: wait || s.staleProposal || !p.complete || !k, rejectDisabled: wait,
       };
     }
     return {
       disclosure: disclosure({ tokens: s.reflectionMaxOutputTokens, timeout: s.reflectionTimeoutSeconds }),
+      automatic: automaticState(s),
+      selected: c ? refText(c) : 'No model selected',
+      budget: `${s.reflectionMaxOutputTokens.toLocaleString('en-US')} tokens · ${s.reflectionTimeoutSeconds} seconds`,
+      draftLimits: form && (form.tokens.trim() !== String(s.reflectionMaxOutputTokens) || form.timeout.trim() !== String(s.reflectionTimeoutSeconds)) ?
+        'Generate uses the saved limits. Save your changes to use the new limits.' : '',
       state: { text: stateTextValue, tone: stateTone },
       when: r.state === 'running' ? (r.startedAt ? `Started ${formatWhen(r.startedAt)}` : 'Started') : r.finishedAt ? `Ended ${formatWhen(r.finishedAt)}` : '',
-      note: reflectNote(r), usage: showUsage ? usageText(usage) : '',
+      note: s.cancelRequested ? 'Cancellation requested. Waiting for the model process to finish.' : reflectNote(r), usage: showUsage ? usageText(usage) : '',
       proposeDisabled: locked() || Boolean(block),
       proposeHint: block || `Uses ${refText(c)}, chosen under Settings. You confirm before anything is sent.${r.finishedAt ? ` ${ATTEMPTED_NOTE}` : ''}`,
-      cancel: generating() ? { disabled: Boolean(busy) || gone } : null,
+      cancel: generating() ? { disabled: Boolean(busy) || gone || s.cancelRequested } : null,
       error: notes.reflectError, status: notes.reflect,
       proposal,
       notes: r.memory.map((m) => ({
@@ -237,12 +252,14 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       project: project ? project.name : '',
       empty: note || (gone ? '' : !saved && loading ? 'Loading dreams...' : ''),
       error: note ? '' : gone ? 'This project is no longer in the project list. Nothing more can be done here.' : loadError || actError,
-      retry: !note && !gone && Boolean(loadError) && !loading,
+      retry: !note && !gone && stale && !loading,
+      stale, active: busy, refreshing: loading && Boolean(saved),
       status: notes.status,
       busy: Boolean(busy) || (loading && !saved),
       foot: dirty() ? 'Unsaved settings' : preview ? 'Preview shown, not saved' : generating() ? 'Generating a proposal' : pending() ? 'Proposal waiting for review' : '',
       content: showContent ? {
         state: { text: stateTextValue, tone: stateTone },
+        countsList: [['Recorded', d.counts.episodes], ['Candidates', d.counts.candidates], ['Promoted', d.counts.promoted], ['Replayed', d.counts.worlds]],
         last: d.lastSweepAt ? `Last saved sweep ${formatWhen(d.lastSweepAt)}` : 'No sweep saved yet',
         stateNote: stateText(saved ?? d), counts: countsText(d.counts),
         schedule: saved ? scheduleText(saved, (t) => formatWhen(t)) : '',
@@ -252,9 +269,9 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
           rollbackNone: !saved?.canRollback, rollbackTitle: !saved?.canRollback ? NOTHING_TO_ROLL_BACK : ROLLBACK_TITLE, status: notes.action,
         },
         settings: form ? {
-          fields: form, disabled: locked(),
+          fields: form, disabled: Boolean(busy) || gone, conflict,
           intervalHint: Number.isInteger(typed) && typed > 0 ? `About ${intervalText(typed)} between automatic sweeps. The default is 360.` : 'The default is 360 minutes.',
-          saveDisabled: locked() || !dirty() || saveWait, reset: dirty(), error: formError, invalid,
+          saveDisabled: locked() || Boolean(conflict) || !dirty() || saveWait, reset: dirty(), error: formError, invalid,
           status: busy === 'settings' ? notes.settings : dirty() && saveWait && !gone ? { text: SAVE_WAIT, tone: '' } : notes.settings,
           modelOptions: modelOptions(form.model), reflection: Boolean(saved?.reflection),
         } : null,
@@ -296,7 +313,7 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   }
 
   function load() {
-    if (!project || note || gone) return Promise.resolve();
+    if (!project || note || gone || busy) return Promise.resolve();
     abort?.abort();
     const ctl = new AbortController();
     abort = ctl;
@@ -312,8 +329,9 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
         loadError = dreamingError(r.status, r.data, 'The server did not answer. Is it still running?');
       } else {
         const d = parseDreaming(r.data, id);
-        if (d) {
+        if (d && (!saved?.revision || d.revision)) {
           const was = saved?.reflection?.state;
+          if (preview?.revision && preview.revision !== d.revision) preview = null;
           saved = d;
           loadError = '';
           syncSettings();
@@ -322,6 +340,7 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
           loadError = UNREADABLE;
         }
       }
+      stale = Boolean(loadError);
       changed();
       schedulePoll();
     });
@@ -329,10 +348,12 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
 
   // -> {} | { error }; kind is one of the POST suffixes
   async function act(kind, body = {}) {
-    if (!project || locked()) return {};
-    // the server refuses these while the project is busy (409); only Cancel may stop a job then
-    if (kind !== 'cancel' && serverBusy()) return {};
-    if (WAITS_FOR_JOB.includes(kind) && generating()) return {};
+    if (!project || !saved || gone) return { error: 'This project is no longer available.' };
+    if (busy) return { error: 'Another change is in progress. Wait for it to finish.' };
+    if (stale && kind !== 'cancel') return { error: 'Refresh Dreams before changing this project.' };
+    if ((kind !== 'cancel' && serverBusy()) || (WAITS_FOR_JOB.includes(kind) && generating())) {
+      return { error: 'Wait until the project is idle.' };
+    }
     const at = gen;
     const id = project.id;
     const reflect = REFLECT_KINDS.includes(kind);
@@ -348,7 +369,7 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     notes = { status: '', action: kind === 'settings' || reflect ? QUIET : busyNote, settings: kind === 'settings' ? busyNote : QUIET, reflect: reflect ? busyNote : QUIET, reflectError: '' };
     changed();
     const before = saved;
-    const res = await postJson(dreamingUrl(id, KIND_PATH[kind] ?? kind), body);
+    const res = await sendJson('POST', dreamingUrl(id, KIND_PATH[kind] ?? kind), body, before.revision ? 'dreams-' + before.revision : null);
     if (at !== gen) return {};
     busy = null;
     notes = { ...notes, action: QUIET, settings: QUIET, reflect: QUIET };
@@ -357,15 +378,18 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       if (kind === 'settings') formError = error;
       else if (reflect) notes = { ...notes, reflectError: error };
       else actError = error;
+      // A transport failure may hide a committed write. Refresh, never resubmit.
+      stale ||= [0, 409, 412].includes(res.status) || res.status >= 500;
       changed();
-      // a refused request may mean the state moved on (a sweep or a job started elsewhere): read it again
-      if (res.status === 409) load();
+      if (stale) load();
+      else schedulePoll();
       return { error };
     }
     const d = parseDreaming(res.data, id);
-    if (!d) {
+    if (!d || (before.revision && !d.revision)) {
+      stale = true;
       // 202 for propose need not carry the status: the job shows in the next read
-      if (kind === 'propose') {
+      if (kind === 'propose' && res.status === 202 && res.data == null) {
         notes = { ...notes, status: doneText(kind, null, body) };
         want('status');
         load();
@@ -377,6 +401,8 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       load();
       return { error: UNREADABLE };
     }
+    stale = false;
+    loadError = '';
     if (kind === 'preview') {
       preview = { ...d, preview: true };
     } else if (reflect) {
@@ -386,9 +412,9 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     } else {
       saved = { ...d, preview: false };
       preview = null;
-      syncSettings({ force: true });
+      syncSettings({ force: kind === 'settings' });
     }
-    notes = { ...notes, status: doneText(kind, d, body, before) };
+    notes = { ...notes, status: [doneText(kind, d, body, before), d.cleanupWarning].filter(Boolean).join(' ') };
     want('status');
     changed();
     schedulePoll();
@@ -404,10 +430,10 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       if (r && r.state !== 'running') return endedText(r);
       return `Generating a proposal with ${refText(body)}. Cancel stops it; nothing is saved until you apply a proposal.`;
     }
-    if (kind === 'apply') return 'Proposal applied. The accepted notes below are what new runs get as advisory history.';
+    if (kind === 'apply') return 'Proposal applied. New runs can use the accepted notes as advisory history.';
     if (kind === 'reject') return 'Proposal rejected. No note changed.';
-    if (kind === 'cancel') return d.reflection?.state === 'running' ? 'Cancel requested. The job ends shortly; nothing is saved.' : 'Generation cancelled. Nothing was saved.';
-    const auto = d.reflectionSupported ? ` Automatic proposals are ${d.reflectionEnabled ? 'on' : 'off'}.` : '';
+    if (kind === 'cancel') return d.reflection?.state === 'running' ? 'Cancellation requested. Waiting for the job to stop.' : endedText(d.reflection);
+    const auto = d.reflectionSupported ? ' ' + automaticState(d) : '';
     return `Settings saved. Automatic sweeps are ${d.enabled ? 'on' : 'off'}; applying retry recommendations is ${d.applyPolicy ? 'on' : 'off'}.${auto} A run already going keeps its limits.`;
   }
 
@@ -433,19 +459,19 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
 
   // ------------------------------------------------------------ settings form
   function syncSettings({ force = false } = {}) {
-    if (!saved || (!force && dirty())) return;
-    form = {
-      enabled: saved.enabled, applyPolicy: saved.applyPolicy, interval: String(saved.intervalMinutes),
-      reflectionEnabled: saved.reflectionEnabled, model: refKey(modelRef(saved.reflectionModel)) || '',
-      tokens: String(saved.reflectionMaxOutputTokens), timeout: String(saved.reflectionTimeoutSeconds),
-    };
-    invalid = null;
-    formError = '';
-    formSnap = norm(form);
+    if (!saved) return;
+    const merged = mergeDraft(force ? null : form, formBase, saved, conflict);
+    form = merged.form;
+    formBase = merged.before;
+    conflict = merged.conflict;
+    if (!dirty()) {
+      invalid = null;
+      formError = '';
+    }
   }
 
   async function saveSettings() {
-    if (locked() || !dirty() || serverBusy() || generating()) return;
+    if (locked() || conflict || !dirty() || serverBusy() || generating()) return;
     const built = buildSettings({ ...form, interval: form.interval.trim(), tokens: form.tokens.trim(), timeout: form.timeout.trim() }, saved, catalog ?? null);
     if (built.error) {
       formError = built.error;
@@ -453,11 +479,21 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       want(`dreams-${invalid}`);
       return changed();
     }
-    const r = await act('settings', built.body);
-    if (r.error && isOpen) {
-      want('dreams-settings-save');
-      changed();
-    }
+    const at = gen, reviewed = review(), draft = JSON.stringify(form);
+    const consent = automaticConfirm(saved, built.body, project.name);
+    const action = async () => {
+      if (at !== gen) return {};
+      if (changedSince(reviewed) || draft !== JSON.stringify(form) || conflict) return { error: 'The settings changed. Review them before allowing model calls.' };
+      const r = await act('settings', built.body);
+      if (r.error && at === gen) {
+        want('dreams-settings-save');
+        changed();
+        return r;
+      }
+      return { focus: target('status') };
+    };
+    if (consent) return confirm({ ...consent, action });
+    await action();
   }
 
   // ------------------------------------------------------------ actions
@@ -467,11 +503,12 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
       notes = { ...notes, action: { text: NOTHING_TO_ROLL_BACK, tone: 'error' } };
       return changed();
     }
-    const at = gen;
+    const at = gen, reviewed = review();
     confirm({
-      ...rollbackConfirm(project.name),
+      ...rollbackConfirm(project.name, saved),
       action: async () => {
         if (at !== gen) return {};
+        if (changedSince(reviewed) || !saved.canRollback) return { error: 'The rollback point changed. Review the current project before rolling back.' };
         const r = await act('rollback');
         if (r.error) return { error: r.error };
         return { focus: target('status') };
@@ -483,12 +520,15 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   function propose() {
     const c = choice();
     if (locked() || proposeBlock(saved, { catalog, choice: c })) return;
-    const at = gen;
+    const at = gen, reviewed = review(), model = form.model;
+    const limits = [saved.reflectionMaxOutputTokens, saved.reflectionTimeoutSeconds];
     confirm({
       ...proposeConfirm(project.name, c, { tokens: saved.reflectionMaxOutputTokens, timeout: saved.reflectionTimeoutSeconds }),
       action: async () => {
         if (at !== gen) return {};
-        // a poll may have found a job or a proposal while the dialog was open
+        if (changedSince(reviewed) || model !== form.model || saved.reflectionMaxOutputTokens !== limits[0] || saved.reflectionTimeoutSeconds !== limits[1]) {
+          return { error: 'The project, model or saved limits changed. Review them before sending excerpts.' };
+        }
         const block = proposeBlock(saved, { catalog, choice: c });
         if (block) return { error: block };
         const r = await act('propose', { provider: c.provider, model: c.model });
@@ -502,13 +542,13 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   function decide(kind, ask) {
     const p = pending();
     if (!p || locked() || serverBusy() || generating()) return;
-    if (kind === 'apply' && (!p.complete || !p.operations.length)) return;
-    const at = gen;
+    if (kind === 'apply' && (!p.complete || !p.operations.length || saved.staleProposal)) return;
+    const at = gen, reviewed = review();
     confirm({
-      ...ask(project.name, p.operations.length),
+      ...ask(project.name, p.operations.length, omissions(saved.reflection)),
       action: async () => {
         if (at !== gen) return {};
-        if (pending()?.id !== p.id) return { error: 'The proposal changed meanwhile. Review it again before deciding.' };
+        if (pending()?.id !== p.id || changedSince(reviewed) || (kind === 'apply' && saved.staleProposal)) return { error: 'The proposal changed meanwhile. Review it again before deciding.' };
         const r = await act(kind, { proposalId: p.id });
         if (r.error) return { error: r.error };
         return { focus: target('status') };
@@ -531,7 +571,9 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     busy = null;
     note = '';
     form = null;
-    formSnap = '';
+    formBase = null;
+    conflict = '';
+    stale = false;
     formError = '';
     invalid = null;
     notes = { status: '', action: QUIET, settings: QUIET, reflect: QUIET, reflectError: '' };
@@ -552,10 +594,11 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     changed();
     if (note) return true;
     loadModels();
+    const at = gen;
     load().then(() => {
       // the first action once there is something to act on, unless the human already moved on
-      if (isOpen && saved && focus.to === 'close' && !snap.content?.actions.previewDisabled) {
-        want('dreams-run-preview');
+      if (at === gen && isOpen && saved && focus.to === 'close' && !snap.content?.actions.previewDisabled) {
+        want(pending() ? 'dreams-proposal' : 'dreams-run-preview', true);
         changed();
       }
     });
@@ -576,6 +619,7 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     abort = null;
     stopPoll();
     busy = null;
+    loading = false;
     gone = true;
     announce(`Project ${project.name} was removed`);
     changed();
@@ -591,12 +635,13 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
   // the Close button, Escape or the scrim: unsaved settings ask first
   function requestClose() {
     if (!dirty()) return finish();
+    const at = gen;
     confirm({
       title: 'Discard settings changes?',
       detail: 'The Dreams settings you changed are not saved.',
       ok: 'Discard',
       action: () => {
-        finish();
+        if (at === gen) finish();
         return {};
       },
     });
@@ -614,14 +659,23 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     project: () => project?.id ?? null,
     showing: () => (preview ? 'preview' : saved ? 'saved' : null),
     setField(name, value) {
-      if (!form) return;
+      if (!form || busy || gone || !Object.hasOwn(form, name)) return;
       form = { ...form, [name]: value };
+      if (!dirty()) conflict = '';
       if (invalid === name) invalid = null;
       formError = '';
       changed();
     },
     saveSettings,
+    keepDraft() {
+      if (locked() || !conflict) return;
+      conflict = '';
+      formError = '';
+      want('dreams-settings-save');
+      changed();
+    },
     resetSettings() {
+      if (busy || gone) return;
       syncSettings({ force: true });
       want('dreams-enabled');
       changed();
@@ -636,15 +690,16 @@ export function createDreamingStore({ confirm, getProjects = () => null, announc
     },
     rollback, propose,
     cancel() {
-      if (busy || gone || !generating()) return;
+      if (busy || gone || !generating() || saved.cancelRequested) return;
       act('cancel');
     },
     apply: () => decide('apply', applyConfirm),
     reject: () => decide('reject', rejectConfirm),
     retry() {
-      loadError = '';
+      if (busy || gone) return;
       actError = '';
-      load();
+      if (!catalog) loadModels();
+      return load();
     },
   };
 }

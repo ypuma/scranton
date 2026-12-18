@@ -72,3 +72,72 @@ test('answer, exit, recovery, release note and empty words; decisions reach the 
   assert.equal($('release-note').textContent, 'Chat released. Docker is not reachable.');
   assert.equal($('release-note').el.getAttribute('role'), null, 'the note is not a second live region');
 });
+
+async function bind() {
+  const { act, mountRunPanels } = await loadIsland('control/index.jsx');
+  const store = createRunPanelsStore(), calls = [];
+  store.setActions({ sendFeedback() { calls.push('send'); }, cancelFeedback() { calls.push('cancel'); } });
+  const run = fn => act(async () => { await fn(); await sleep(20); });
+  await run(() => {
+    mountRunPanels({ hitl: host('hitl-island'), exit: host('exit-island'), recovery: host('recovery-island'), empty: host('empty-island') }, { store });
+    store.set({ hitl: { ...HITL, feedback: { ...HITL.feedback, open: true } } });
+  });
+  return { run, store, calls, field: $('hitl-text').input };
+}
+
+test('one feedback focus request moves focus exactly once across all mounted panels', { skip: islandsSkip }, async t => {
+  const { run, store, field } = await bind();
+  const focus = t.mock.method(field, 'focus');
+  await run(() => store.want('hitl-text'));
+  assert.equal(focus.mock.callCount(), 1);
+  await run(() => store.set({ releaseNote: 'other news' }));
+  assert.equal(focus.mock.callCount(), 1);
+});
+
+test('composing text never submits feedback or closes the field', { skip: islandsSkip }, async () => {
+  const { run, field, calls } = await bind();
+  for (const key of ['Enter', 'Escape']) {
+    const event = new window.KeyboardEvent('keydown', { key, bubbles: true, ctrlKey: true, cancelable: true });
+    Object.defineProperty(event, 'isComposing', { value: true });
+    await run(() => field.dispatchEvent(event));
+  }
+  assert.deepEqual(calls, []);
+  await run(() => field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, metaKey: true })));
+  assert.deepEqual(calls, ['send']);
+});
+
+test('reason, feedback error, status and silent exit are readable from the keyboard', { skip: islandsSkip }, async () => {
+  const { run, store, field } = await bind();
+  await run(() => store.set({
+    hitl: { ...store.snapshot().hitl, feedback: { ...HITL.feedback, open: true, invalid: true }, status: { text: 'Write feedback first.', tone: 'error' } },
+    exit: { key: 'k', title: 'Run ended with SIGKILL', aside: 'run', hint: '', tail: '' },
+  }));
+  assert.equal($('hitl-reason').el.tabIndex, 0);
+  assert.match(field.getAttribute('aria-describedby') ?? '', /hitl-status/);
+  assert.equal($('hitl-status').el.tabIndex, -1);
+  assert.match($('exit-tail').textContent, /No output captured/);
+  assert.equal($('exit-tail').el.tabIndex, 0);
+  assert.ok($('exit-tail').el.getAttribute('role'));
+});
+
+test('keep evidence once, and keep Retry available beside decisions even when the empty state is hidden', { skip: islandsSkip }, async () => {
+  const { act, mountRunPanels } = await loadIsland('control/index.jsx');
+  const store = createRunPanelsStore();
+  const calls = [];
+  store.setActions({ retryControl() { calls.push('retry'); } });
+  await act(async () => {
+    mountRunPanels({ hitl: host('hitl-island'), recovery: host('recovery-island'), empty: host('empty-island') }, { store });
+    store.set({ hitl: { ...HITL, reason: HITL.title + ': ' + HITL.reason },
+      empty: { enabled: true, kind: 'offline', title: 'Cannot reach Scranton', detail: 'Try again' } });
+  });
+  assert.equal($('hitl-reason').textContent, HITL.reason);
+  assert.equal(document.querySelectorAll('#control-retry').length, 1);
+  assert.ok(document.querySelector('#recovery-island #control-retry'));
+  await act(async () => $('control-retry').el.click());
+  assert.deepEqual(calls, ['retry']);
+  await act(async () => store.set({ hitl: { ...HITL, reason: HITL.title + ' changed' }, empty: { enabled: true, kind: '' } }));
+  assert.equal($('hitl-reason').textContent, HITL.title + ' changed');
+  await act(async () => store.set({ hitl: { ...HITL, title: 'No progress.', reason: 'No progress. Check failed.' } }));
+  assert.equal($('hitl-reason').textContent, 'Check failed.');
+  assert.equal($('control-retry').missing, true);
+});

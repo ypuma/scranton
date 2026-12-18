@@ -1,6 +1,6 @@
 import { listContextRuns } from '../thread.js';
 import { readRunLease } from '../run-lease.js';
-import { listPipelineHistoryRuns, readPipelineHistoryJson } from '../pipeline-history.js';
+import { listPipelineHistoryRuns, pipelineSample, readPipelineHistoryJson } from '../pipeline-history.js';
 import { LIMITS } from './limits.js';
 import { PIPELINE_TERMINAL, isRelativeFile } from './shared.js';
 import { redact as defaultRedact } from '../dreaming/reflection.js';
@@ -32,9 +32,11 @@ export function readTurns({ dataDir, projectId, chat, activeRunId, since = null,
       const read = (file) => readPipelineHistoryJson(dataDir, `${scope}/runs/${id}/${file}`, { budget });
       const status = read('status.json');
       if (!status && budget.exhausted) { unread += source.ids.length - index; truncated = true; break; }
-      if (!PIPELINE_TERMINAL.includes(status?.status)) continue;
-      const meta = read('run.json'), report = read('delivery/report.json'), plan = read('artifacts/plan.json'), reply = read('delivery/reply.json');
+      if (!PIPELINE_TERMINAL.includes(status?.status) || pipelineSample(status, id)) continue;
+      const meta = read('run.json');
       const launch = !meta && readPipelineHistoryJson(dataDir, `${scope}/requests/${id}.json.launch.json`, { budget });
+      if (meta?.demo === true || launch?.demo === true) continue;
+      const report = read('delivery/report.json'), plan = read('artifacts/plan.json'), reply = read('delivery/reply.json');
       if (budget.exhausted) { unread += source.ids.length - index; truncated = true; break; }
       rows.push({ id, engine: 'pipeline', startedAt: date(status.created_at), endedAt: date(status.updated_at), status: status.status,
         request: meta?.task ?? launch?.task ?? report?.task ?? status.task ?? 'Task unavailable',
@@ -53,6 +55,7 @@ export function readTurns({ dataDir, projectId, chat, activeRunId, since = null,
     id: r.id.toWellFormed(), engine: r.engine, index: unread + i + 1, startedAt: date(r.startedAt), endedAt: date(r.endedAt), status: r.status,
     request: clean(r.request, LIMITS.request), outcome: clean(r.outcome, LIMITS.outcome).replace(/[\r\n\u2028\u2029]+/g, ' '),
     plan: array(r.plan).slice(0, LIMITS.plan).map((s) => ({ title: clean(s.title, LIMITS.planLine), status: clean(s.status, 80) })),
+    ...(Number.isSafeInteger(r.integratedCount) && { integratedCount: r.integratedCount }),
     files: [...new Set(array(r.files).map((f) => relativeFile(redact(typeof f === 'string' ? f : ''))).filter(Boolean))].slice(0, LIMITS.files),
     reply: r.reply ? { kind: clean(r.reply.kind, 40), text: clean(r.reply.text, LIMITS.reply), truncated: Boolean(r.reply.truncated || r.reply.text.length > LIMITS.reply) } : null
   }));

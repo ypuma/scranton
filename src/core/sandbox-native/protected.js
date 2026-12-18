@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { credential } from '../worktree.js';
+
+export const credential = (name) => /^\.env(?:\.|$)/i.test(name) && name !== '.env.example' || /^(?:credentials(?:\.json)?|auth\.json|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i.test(name);
 
 const names = new Set(['.ssh', '.aws', '.azure', '.config', '.pi', '.git-credentials', '.netrc', '.npmrc']);
 const credentialName = name => names.has(name.toLowerCase()) || credential(name);

@@ -1,9 +1,11 @@
 // Projects and chats sidebar (.enma/multiproject-contract.md): GET /api/projects every few seconds, status per chat,
 // a badge on background chats that need a human, and the New project / rename / remove dialogs. Switching chats
 // only changes what this page shows; nothing on the server is stopped.
+import { layoutStore } from './layout-store.js';
 import { createFormDialogStore } from './form-dialog-store.js';
-import { CLIENT_HEADERS, isAbsolutePath, clip } from './control.js';
-import { postJson, store } from './control-panel.js';
+import { request } from './request.js';
+import { isAbsolutePath, clip } from './control.js';
+import { postJson } from './control-panel.js';
 import {
   PROJECTS_POLL_MS, parseProjects, sidebarModel, capacityText, findProject, findChat, scopedUrl,
   buildProject, buildRename, buildRemove, projectError, projectErrorField, titleFromGoal, CHAT_STATUS, TASKS_ID, TASKS_EMPTY, isTaskScope,
@@ -30,13 +32,9 @@ function dialogInvoke() {
 }
 
 // -> { status, doc } ; status 0 = no answer
-async function getDoc(url) {
-  try {
-    const r = await fetch(url, { cache: 'no-store', headers: CLIENT_HEADERS });
-    return { status: r.status, doc: r.ok ? await r.json().catch(() => null) : null };
-  } catch {
-    return { status: 0, doc: null };
-  }
+async function getDoc(url, signal) {
+  const r = await request(url, { signal });
+  return { status: r.status, doc: r.ok ? r.data : null };
 }
 
 // The reserved scope of task chats as the dialogs below read a project: it has no name of its own and no folder.
@@ -47,7 +45,7 @@ const TASK_SCOPE = Object.freeze({ id: TASKS_ID, name: '', workspace: '' });
 // Pipeline skills drawer, offered only by a Registry server. topbar: the top bar
 // (topbar-store.js), whose projects toggle this fills and answers. taskHost: the per-chat choice to run a task chat
 // on this computer (task-host.js), kept for a chat whose first run started that way.
-export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, openSkills = null, openGit = null, openGoal = null, topbar = createTopbarStore(), taskHost = null }) {
+export function createNav({ getScope, navigate, openRun, onProjects, announce, openDreams = null, openSkills = null, openGit = null, openGoal = null, viewbar = null, topbar = createTopbarStore(), taskHost = null }) {
   const e = { scrim: $('nav-scrim'), main: $('main-col') };
   // The sidebar as the island draws it (visualizer/src/nav/sidebar.jsx): shown, the projects and chats of the model,
   // the "..." rows that are open, the status line, and focus requests ('current': the chat on screen, else the first
@@ -65,15 +63,14 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   const media = matchMedia(NARROW);
   let doc = null;
   let model = null;
-  let key = '';
   let timer = 0;
   let inflight = null;
   let started = false;
-  let wideOpen = store.get(OPEN_KEY) !== 'closed';
+  let wideOpen = layoutStore.get(OPEN_KEY) !== 'closed';
   let overlayOpen = false;
   let collapsed = new Set();
   try {
-    collapsed = new Set(JSON.parse(store.get(COLLAPSED_KEY) ?? '[]').filter((x) => typeof x === 'string'));
+    collapsed = new Set(JSON.parse(layoutStore.get(COLLAPSED_KEY) ?? '[]').filter((x) => typeof x === 'string'));
   } catch { /* a broken setting starts with every project open */ }
   // which "..." rows are open: 'p:<project>' | 'c:<project>/<chat>'
   const openActions = new Set();
@@ -86,7 +83,9 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     onClosed(target) {
       const to = target ?? returnFocus;
       returnFocus = null;
-      if (to?.isConnected && !to.hidden) to.focus();
+      if (to?.isConnected !== false && !to?.hidden && !to?.closest?.('[hidden], [inert]') && typeof to?.focus === 'function') to.focus();
+      else if (visible()) want('current');
+      else topbar.want('nav-toggle');
     },
   });
 
@@ -117,7 +116,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     if (media.matches) overlayOpen = next;
     else {
       wideOpen = next;
-      store.set(OPEN_KEY, next ? 'open' : 'closed');
+      layoutStore.set(OPEN_KEY, next ? 'open' : 'closed');
     }
     syncOpen();
     if (!focus) return;
@@ -149,10 +148,16 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   }
 
   // -> the parsed document, null (no projects API: an older server) or undefined (no answer)
-  function refresh() {
-    if (inflight) return inflight;
+  function refresh(fresh = false) {
+    if (inflight && !fresh) return inflight.promise;
     clearTimeout(timer);
-    inflight = getDoc('/api/projects').then(({ status: code, doc: answer }) => {
+    // A list requested before a successful mutation cannot describe its
+    // result. Older callers follow the replacement, even if abort is ignored.
+    const previous = inflight;
+    const read = { controller: new AbortController() };
+    inflight = read;
+    read.promise = getDoc('/api/projects', read.controller.signal).then(({ status: code, doc: answer }) => {
+      if (read !== inflight) return read.replacement;
       inflight = null;
       const parsed = parseProjects(answer);
       if (started) schedule();
@@ -167,7 +172,11 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       onProjects?.(doc);
       return doc;
     });
-    return inflight;
+    if (previous) {
+      previous.replacement = read.promise;
+      previous.controller.abort();
+    }
+    return read.promise;
   }
 
   // A background chat that starts waiting for a human is announced once.
@@ -210,7 +219,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     toggleProject(id) {
       if (collapsed.has(id)) collapsed.delete(id);
       else collapsed.add(id);
-      store.set(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+      layoutStore.set(COLLAPSED_KEY, JSON.stringify([...collapsed]));
       render();
     },
     toggleActions(id) {
@@ -229,7 +238,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       if (name === 'dreams') return openDreams?.(target.project);
       if (name === 'git') return openGit?.(target.project);
       if (name === 'skills') return openSkills?.(target.project);
-      return remove(kind, target);
+      if (name === 'remove') return remove(kind, target);
     },
     // a chosen chat closes the overlay so the chat is visible
     chosen() {
@@ -311,12 +320,13 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     }, async (f) => {
       const built = buildProject({ name: f.name, workspace: f.folder, create: f.create });
       if (built.error) return { error: built.error, field: built.field === 'workspace' ? 'folder' : built.field };
-      const r = await postJson('/api/projects', built.body);
+      const r = await request('/api/projects', { body: built.body });
       if (r.ok) {
         const id = r.data?.project?.id;
         dialog.close();
-        await refresh();
+        await refresh(true);
         if (typeof id === 'string' && findProject(doc, id)) {
+          act.chosen();
           navigate({ project: id, chat: null });
           announce?.(`Project ${findProject(doc, id).name} created`);
         }
@@ -342,11 +352,11 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       const built = buildRename(kind, { id: kind === 'project' ? p.id : c.id, value: f.value });
       if (built.error) return { error: built.error };
       const url = kind === 'project' ? '/api/projects/rename' : `/api/projects/${enc(p.id)}/chats/rename`;
-      const r = await postJson(url, built.body);
+      const r = await request(url, { body: built.body });
       if (!r.ok) return { error: projectError(r.status, r.data) };
       dialog.close();
       announce?.(`Renamed to ${f.value.trim()}`);
-      await refresh();
+      await refresh(true);
       return {};
     }, 'value-select');
   }
@@ -370,22 +380,26 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
     }, async (f) => {
       const built = buildRemove(kind, { id: kind === 'project' ? p.id : c.id, deleteHistory: Boolean(f.history) });
       const url = kind === 'project' ? '/api/projects/remove' : `/api/projects/${enc(p.id)}/chats/remove`;
-      const r = await postJson(url, built.body);
+      const r = await request(url, { body: built.body, timeoutMs: 180000 });
       if (!r.ok) {
-        refresh();
+        refresh(true);
         return { error: projectError(r.status, r.data) };
       }
       dialog.close(model?.canCreate ? { hidden: false, focus: () => want(task ? 'task-new' : 'project-new') } : topbar.target('nav'));
       openActions.clear();
       announce?.(kind === 'project' ? `Project ${p.name} removed` : task ? `Task ${c.title} removed` : `Chat ${c.title} removed`);
-      await refresh();
+      await refresh(true);
+      if (r.data?.cleanupWarning) {
+        status(r.data.cleanupWarning, 'warning');
+        announce?.(r.data.cleanupWarning);
+      }
       return {};
     }, 'cancel');
   }
 
   // + New chat: the New run drawer, and the run starts in a chat made for it. The chat is created on the first
   // submit and reused if that run is refused (429), and removed again when the drawer closes after a refusal.
-  function newChat(projectId) {
+  function newChat(projectId, request = '') {
     const p = findProject(doc, projectId);
     if (!p || !model?.canCreate) return;
     let chatId = null;
@@ -407,6 +421,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       if (c && c.runs === 0 && c.status === 'idle') await postJson(`/api/projects/${enc(p.id)}/chats/remove`, { id: chatId });
     }
     openRun({
+      ...(request ? { request } : {}),
       target: {
         title: `New chat in ${p.name}`,
         workspace: p.workspace || null,
@@ -416,7 +431,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
         async cancel() {
           await pending;
           await dropRefused();
-          refresh();
+          refresh(true);
         },
       },
     });
@@ -435,7 +450,8 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       last = r;
       if (r.ok) {
         ran = true;
-        await refresh();
+        await refresh(true);
+        act.chosen();
         navigate({ project: p.id, chat: chatId });
         // the chat the run started in: the drawer keeps the no-sandbox acknowledgement for it
         return { ...r, chat: { project: p.id, chat: chatId } };
@@ -447,7 +463,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
   // + New task: the run drawer in its task form; the task chat is made on the first submit, then its run starts and
   // the chat is shown, as + New chat does it. A chat whose run the server refused is removed again when the drawer
   // closes.
-  function newTask() {
+  function newTask(request = '') {
     if (!doc?.tasks || !model?.canCreate) return;
     let chatId = null;
     let ran = false;
@@ -473,11 +489,13 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
       ran = true;
       // the chat keeps running on this computer while its first run did
       if (body.sandbox === 'host') taskHost?.set(`${TASKS_ID}/${chatId}`, true);
-      await refresh();
+      await refresh(true);
+      act.chosen();
       navigate(scope);
       return { ...r, chat: scope };
     }
     openRun({
+      ...(request ? { request } : {}),
       taskRun: { host: false },
       target: {
         title: 'New task',
@@ -490,7 +508,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
         async cancel() {
           await pending;
           await dropRefused();
-          refresh();
+          refresh(true);
         },
       },
     });
@@ -514,7 +532,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
           const r = await postJson(scopedUrl(scope, 'runs'), body);
           if (r.ok) {
             if (changed) taskHost?.set(key, host);
-            refresh();
+            refresh(true);
           }
           return r;
         },
@@ -524,7 +542,7 @@ export function createNav({ getScope, navigate, openRun, onProjects, announce, o
 
   // ------------------------------------------------------------ api
   return {
-    topbar,
+    topbar, viewbar,
     // the sidebar for its island: snapshot + subscribe, and the presses it hands back
     view: {
       snapshot: () => view,

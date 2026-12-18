@@ -73,10 +73,34 @@ test('Rename selects the name; Remove asks about the history of a project only a
   assert.equal($('rm-detail').textContent, 'Core leaves the project list.');
   assertSameNode(document.activeElement, $('rm-cancel').el, 'Cancel has focus');
   await d.run(() => $('rm-history').input.click());
-  await d.run(() => $('rm-submit').el.closest('form').requestSubmit());
+  await d.run(() => $('rm-submit').el.click());
   assert.deepEqual(removed, [{ history: true }]);
   await d.run(() => d.store.close());
 
   await d.run(() => d.store.open({ kind: 'remove', title: 'Remove chat Login?', detail: 'The chat leaves.', submitLabel: 'Remove chat', fields: {} }, async () => ({}), 'cancel'));
   assert.equal($('rm-history').missing, true, 'a chat has no history option');
+});
+
+test('a rejected save leaves the field and allows retry', async () => {
+  const store = createFormDialogStore();
+  store.open(PROJECT, async () => { throw Error('internal operation'); });
+  store.setField('name', 'Test');
+  await store.submit();
+  assert.equal(store.snapshot().open, true);
+  assert.equal(store.snapshot().busy, false);
+  assert.ok(store.snapshot().error);
+  assert.equal(store.snapshot().fields.name, 'Test');
+});
+
+test('removal requires the dedicated action, implicit submission never deletes history', island, async () => {
+  const d = await dialogs(), removed = [];
+  await d.run(() => d.store.open({ kind: 'remove', title: 'Remove project Core?', submitLabel: 'Remove project', fields: { history: false } },
+    async (f) => { removed.push(f); return {}; }, 'cancel'));
+  const check = $('rm-history').input;
+  await d.run(() => check.click());
+  await d.run(() => $('rm-submit').el.closest('form').requestSubmit());
+  assert.deepEqual(removed, []);
+  assert.match($('rm-submit').textContent, /history/i);
+  await d.run(() => $('rm-submit').el.click());
+  assert.deepEqual(removed, [{ history: true }]);
 });

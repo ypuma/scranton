@@ -440,6 +440,7 @@ export async function startVisualizerServer({ hiveDir, publicDir, port = DEFAULT
   const server = http.createServer(async (req, res) => {
     const pathname = req.url.split(/[?#]/, 1)[0];
     const startsWork = updateGuard.length && req.method === 'POST' && (pathname === '/api/runs' ||
+      pathname === '/api/projects/remove' || /^\/api\/projects\/[^/]+\/chats\/remove$/.test(pathname) ||
       /^\/api\/projects\/[^/]+\/chats\/[^/]+\/(?:runs|undo|pipeline\/runs(?:\/[^/]+\/(?:decision|resume|cancel))?)$/.test(pathname));
     if (!startsWork) return handleRequest(req, res);
     // An idle native probe reserves the sidecar until quit, closing the gap before stdin is read.

@@ -20,7 +20,8 @@ function fixture(t, { isolation = 'shared', content = (cycle) => String(cycle), 
       const { agentId: role, cycle } = options;
       calls.push(options);
       const turns = [];
-      if (role === 'dwight' && write) turns.push({ toolCalls: [{ id: 'write', name: 'write', arguments: { path: 'work.txt', content: content(cycle) } }] });
+      // This fixture regenerates the entire progress marker on every cycle.
+      if (role === 'dwight' && write) turns.push({ toolCalls: [{ id: 'write', name: 'write', arguments: { path: 'work.txt', content: content(cycle), replaceUnread: true } }] });
       const judgement = typeof verdict === 'function' ? verdict(cycle) : verdict;
       const text = role === 'dwight' ? '[TASK_COMPLETE]' : role === 'michael' ? judgement === 'missing' ? 'No judgement' : `[${judgement}]\nThe failure is narrower` : cycle >= 5 ? '[TEST_PASSED]' : `${failure(cycle)}\n[TEST_FAILED]`;
       turns.push({ text, usage: { input: 11, output: 7 } });

@@ -38,13 +38,15 @@ export function createConfirmStore({ onClosed = () => {} } = {}) {
       const mine = action;
       if (!mine || snap.busy) return;
       set({ ...snap, busy: true, error: '' });
-      const r = (await mine()) ?? {};
+      let r;
+      try { r = (await mine()) ?? {}; }
+      catch { r = { error: 'Could not confirm the result. Check the current state before trying again.' }; }
       // the dialog closed (or asks something else) meanwhile
       if (action !== mine) return;
       if (r.error) return set({ ...snap, busy: false, error: r.error });
       close(r.focus ?? null);
     },
-    cancel: () => close(),
+    cancel() { if (!snap.busy) close(); },
     // a question about the previous chat has nothing left to act on
     dropScoped() {
       if (pin) close();

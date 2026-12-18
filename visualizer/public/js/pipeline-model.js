@@ -1,6 +1,6 @@
 // Pure logic of the Pipeline engine (.enma/pipeline-contract.md sections 6, 9, 10): the documents of the pipeline
 // routes, status and phase mapping, the stepper, poll timing, unified diff lines and the request bodies. No DOM.
-import { stripBidi, formatTokens, formatCost } from './format.js';
+import { stripBidi, formatTokens, formatCost, modelFailure } from './format.js';
 import { clip } from './control.js';
 import { newestFirst } from './model-order.js';
 
@@ -172,6 +172,19 @@ export const WINDOWS_MODE_HINT = {
   low: 'Writes stay in the run workspace; network is not blocked.',
   strict: 'Checks and setup run without network; tools must be readable by Windows app containers.',
 };
+// The wire name windowsMode also selects the policy on macOS and Linux.
+export function networkPolicy(sandbox, mode, native) {
+  const posix = ['darwin', 'linux'].includes(native?.platform);
+  const strict = mode === 'strict';
+  const byCommand = 'Only setup commands marked “needs network” can connect.';
+  const offline = 'Checks and setup both run offline.';
+  const strictHint = native?.platform === 'win32' ? WINDOWS_MODE_HINT[mode]
+    : strict ? offline : posix ? 'Checks run offline. ' + byCommand : 'Network access depends on the system sandbox.';
+  if (sandbox === 'host') return { strictHint, checksOffline: false, setup: 'Setup runs with your network access.' };
+  if (sandbox === 'docker') return { strictHint, checksOffline: true, setup: byCommand };
+  return { strictHint, checksOffline: posix || strict, setup: strict ? offline : posix ? byCommand : strictHint };
+}
+
 const BACKEND_LABEL = { 'low-integrity': 'Low integrity', appcontainer: 'AppContainer', seatbelt: 'Seatbelt', bubblewrap: 'bubblewrap' };
 export const backendLabel = (b) => own(BACKEND_LABEL, b) ?? clip(str(b).trim(), 40);
 const CHECK_NETWORK = { none: 'no network for checks', allow: 'network not blocked' };
@@ -376,7 +389,7 @@ export function parseRunList(doc) {
     // what the run used (live-activity-contract section 4); a server from before it sends none
     const u = obj(o.usage);
     runs.push({
-      runId: o.runId, status: Object.hasOwn(RUN_STATUS, o.status) ? o.status : null, phase: str(o.phase) || null,
+      runId: o.runId, ...(o.simulated === true && { simulated: true }), status: Object.hasOwn(RUN_STATUS, o.status) ? o.status : null, phase: str(o.phase) || null,
       task: str(o.task), createdAt: str(o.createdAt) || null, updatedAt: str(o.updatedAt) || null, ...(reply ? { reply } : {}),
       ...(u ? { usage: { tokens: num(u.tokens) ?? 0, cost: num(u.cost), ...(u.estimated === true ? { estimated: true } : {}) } } : {}),
     });
@@ -420,11 +433,21 @@ function parsePending(p) {
   return {
     ...base, grounding: parseGrounding(o.grounding),
     files: list(o.files).map((f) => (obj(f) && typeof f.path === 'string'
-      ? { path: str(f.path), action: str(f.action), added: int(f.added), removed: int(f.removed) } : null)).filter(Boolean),
+      ? { path: revealBidi(f.path), action: str(f.action), added: int(f.added), removed: int(f.removed) } : null)).filter(Boolean),
   };
 }
 
 // RunStatus (section 6), every field checked; anything missing reads as "not there"
+function settledUsage(u) {
+  const reserved = int(u.reserved_tokens), input = Math.min(reserved, int(u.reserved_input_tokens));
+  return {
+    calls: Math.max(0, int(u.calls) - int(u.reserved_calls)),
+    inputTokens: Math.max(0, int(u.input_tokens) - input),
+    outputTokens: Math.max(0, int(u.output_tokens) - (reserved - input)),
+    cost: int(u.reserved_calls) ? null : num(u.estimated_cost),
+  };
+}
+
 export function parseStatus(s) {
   const o = obj(s);
   if (!o || !Object.hasOwn(RUN_STATUS, o.status)) return null;
@@ -434,8 +457,8 @@ export function parseStatus(s) {
   const dl = obj(o.delivery);
   const art = obj(o.artifacts) ?? {};
   return {
-    runId: str(o.run_id), status: o.status, phase: PHASE_IDS.includes(o.phase) ? o.phase : null, node: str(o.node) || null,
-    task: str(o.task), sourceDir: str(o.source_dir), deliveryMode: o.delivery_mode === 'patch' ? 'patch' : 'apply',
+    runId: str(o.run_id), ...(o.simulated === true && { simulated: true }), status: o.status, phase: PHASE_IDS.includes(o.phase) ? o.phase : null, node: str(o.node) || null,
+    task: str(o.task), sourceDir: revealBidi(o.source_dir), deliveryMode: o.delivery_mode === 'patch' ? 'patch' : 'apply',
     progress: {
       stepIndex: Number.isInteger(pr.step_index) ? pr.step_index : -1, stepCount: int(pr.step_count),
       stepTitle: str(pr.step_title), attempt: int(pr.attempt), reviewRound: int(pr.review_round),
@@ -447,13 +470,16 @@ export function parseStatus(s) {
     pending: parsePending(o.pending),
     failure: f ? { failureClass: str(f.failure_class), code: str(f.code), message: str(f.message), node: str(f.node) } : null,
     resumable: o.resumable === true,
-    usage: { calls: int(u.calls), inputTokens: int(u.input_tokens), outputTokens: int(u.output_tokens), cost: num(u.estimated_cost) },
+    usage: settledUsage(u),
     checks: list(o.checks).map((c) => (obj(c) && typeof c.id === 'string' ? {
       id: str(c.id), kind: str(c.kind), status: str(c.status), required: c.required !== false, durationS: num(c.duration_s),
       outputTail: c.status === 'passed' ? '' : raw(c.output_tail),
+      ...(c.log_truncated === true && { logTruncated: true }),
+      ...(c.batch_modified_tracked === true && { batchModifiedTracked: true }),
+      ...(c.baseline_unchanged === true && { baselineUnchanged: true }),
     } : null)).filter(Boolean),
     delivery: dl ? {
-      applied: typeof dl.applied === 'boolean' ? dl.applied : null, diffSha256: str(dl.diff_sha256) || null, files: int(dl.files),
+      applied: typeof dl.applied === 'boolean' ? dl.applied : null, diffSha256: str(dl.diff_sha256) || null, files: Number.isSafeInteger(dl.files) && dl.files >= 0 ? dl.files : null,
       conflicts: list(dl.conflicts).map((c) => (typeof c === 'string' ? str(c) : obj(c) ? [str(c.path), str(c.reason ?? c.message)].filter(Boolean).join(': ') : '')).filter(Boolean),
     } : null,
     artifacts: {
@@ -501,22 +527,40 @@ function parseLaunchError(v) {
 }
 
 // GET .../runs/:id?after=n. status null: a run that never started; launchError then says why (section 15 c).
+const PLAN_ERROR = {
+  too_large: 'The plan exceeds the 1 MiB preview limit. Check the original plan in the run folder.',
+  changed: 'The plan changed since this review was requested. Waiting for the current plan.',
+  unavailable: 'The plan is unavailable. Waiting for a verified copy.',
+};
+
 export function parseRunDoc(doc) {
   const d = obj(doc);
   const status = parseStatus(d?.status);
   const launchError = parseLaunchError(d?.launchError);
+  const cancelError = canCancel(status) ? parseLaunchError(d?.cancelError) : null;
+  const cancelling = canCancel(status) && !cancelError && d.cancelling === true;
+  if (cancelError || cancelling) status.pending = null;
   if (!status && !(launchError && d.status === null)) return null;
   if (status && !status.reply) status.reply = parseReply(d.reply);
+  // A poll can see a just-settled ledger before the next status write.
+  // Keep the transcript and run line aligned with the usage module.
+  const current = obj(d.usage);
+  if (status && current && [current.budgetTokens, current.input, current.output, current.calls].every(v => Number.isSafeInteger(v) && v >= 0)) {
+    status.usage = { calls: current.calls, inputTokens: current.input, outputTokens: current.output, cost: num(current.cost) };
+  }
   return {
-    status, launchError, live: status ? d.live === true : false,
+    status, launchError, ...(cancelError && { cancelError }), ...(cancelling && { cancelling }), live: status ? d.live === true : false,
     events: list(d.events).map(parseEvent).filter(Boolean),
-    lastSeq: Number.isInteger(d.lastSeq) ? d.lastSeq : null,
-    plan: parsePlan(d.plan), review: parseReview(d.review), stderrTail: raw(d.stderrTail),
+    lastSeq: Number.isSafeInteger(d.lastSeq) && d.lastSeq >= 0 ? d.lastSeq : null,
+    hasMore: typeof d.hasMore === 'boolean' ? d.hasMore : list(d.events).length >= EVENTS_PAGE,
+    plan: d.planError ? null : parsePlan(d.plan), review: parseReview(d.review), stderrTail: raw(d.stderrTail),
+    ...(d.planError && { planError: own(PLAN_ERROR, d.planError) ?? PLAN_ERROR.unavailable }),
+    ...(d.planMasked === true && { planMasked: true }),
     // live-activity-contract section 4: the ids of the implemented steps, and whether the engine stored them or
     // the server derived them; the usage and the live text as sent (activity-model.js reads them)
     stepsDone: Array.isArray(d.stepsDone) ? d.stepsDone.filter((x) => typeof x === 'string' && x).map(str) : null,
     stepsDoneExact: d.stepsDoneExact !== false,
-    usage: obj(d.usage), liveText: obj(d.liveText),
+    usage: current, liveText: obj(d.liveText),
   };
 }
 
@@ -536,10 +580,11 @@ export function parsePlan(p) {
     summary: str(o.summary),
     assumptions: list(o.assumptions).filter((x) => typeof x === 'string').map(str),
     risks: list(o.risks).map((r) => (obj(r) ? { description: str(r.description), severity: str(r.severity), mitigation: str(r.mitigation) } : null)).filter(Boolean),
-    criteria: list(o.acceptance_criteria).map((c) => (obj(c) ? { id: str(c.id), text: str(c.text), verifiedBy: str(c.verified_by) } : null)).filter(Boolean),
+    criteria: list(o.acceptance_criteria).map((c) => (obj(c) ? { id: str(c.id), text: str(c.text), verifiedBy: str(c.verified_by),
+      ...(Array.isArray(c.checks) ? { checks: c.checks.map(str).filter(Boolean) } : {}) } : null)).filter(Boolean),
     steps: list(o.steps).map((s) => (obj(s) ? {
       id: str(s.id), title: str(s.title), description: str(s.description),
-      files: list(s.files).map((f) => (obj(f) ? { path: str(f.path), action: str(f.action) } : null)).filter(Boolean),
+      files: list(s.files).map((f) => (obj(f) ? { path: revealBidi(f.path), action: str(f.action) } : null)).filter(Boolean),
       criteria: list(s.criteria).filter((x) => typeof x === 'string').map(str),
     } : null)).filter(Boolean),
   };
@@ -552,7 +597,7 @@ export function parseReview(r) {
     verdict: o.verdict, summary: str(o.summary),
     criteria: list(o.criteria).map((c) => (obj(c) ? { id: str(c.id), status: str(c.status), evidence: str(c.evidence) } : null)).filter(Boolean),
     findings: list(o.findings).map((f) => (obj(f) ? {
-      severity: str(f.severity), category: str(f.category), path: str(f.path), description: str(f.description), suggestion: str(f.suggestion),
+      severity: str(f.severity), category: str(f.category), path: revealBidi(f.path), description: str(f.description), suggestion: str(f.suggestion),
     } : null)).filter(Boolean),
   };
 }
@@ -593,6 +638,12 @@ export const VIOLATION_TEXT = {
 };
 const PROBE_TEXT = { demonstrated: 'the new tests fail without the change', not_demonstrated: 'the tests pass even without the change', inconclusive: 'could not be run' };
 export const RISK_FLAG_TEXT = {
+  baseline_red: 'Some checks already failed before this run.',
+  dependency_manifest_change: 'Changes the project’s dependencies.',
+  ci_or_build_config: 'Changes how the project is built or tested.',
+  many_files: 'Touches many files.',
+  criteria_without_checks: 'A criterion has no required checks',
+  checks_modified_tracked: 'Checks changed tracked files. Their results may be unreliable.',
   criteria_not_demonstrated: "A criterion's checks passed before the change too",
   // section 21.7: set only for accepted output, so only in observe mode
   grounding_violations: 'Output that was not backed by evidence was accepted (observe only)',
@@ -601,10 +652,38 @@ export const riskFlagText = (flag) => own(RISK_FLAG_TEXT, flag) ?? str(flag).rep
 const violationText = (kind) => own(VIOLATION_TEXT, kind) ?? str(kind);
 const stateText = (state) => own(CRITERION_STATES, state) ?? (str(state).replace(/_/g, ' ') || 'unknown');
 
+const EARLIER = { failed: 'failed before', timed_out: 'timed out before', error: 'could not run before' };
+const ARM = { passed: 'passed', failed: 'failed', timed_out: 'timed out', error: 'error', not_run: 'not run' };
+const PROBE_REASONS = {
+  control_failed: 'Did not pass with the change', incomplete: 'Comparison did not finish',
+  inconsistent: 'Results changed between runs', budget: 'Time budget reached', stopped: 'Comparison stopped',
+  workspace_changed: 'Workspace changed during comparison', workspace_too_large: 'Workspace too large to copy',
+  copy_failed: 'Could not copy the workspace', restore_failed: 'Could not restore the original files',
+  git_failed: 'Git could not prepare the comparison',
+};
+const probeReason = reason => own(PROBE_REASONS, reason) ?? 'Inconclusive';
+
+function parsePair(pair, reason) {
+  if (!obj(pair) || !str(pair.id)) return null;
+  const arm = result => own(ARM, result) ?? 'unknown';
+  const withChange = [arm(pair.control)];
+  const withoutChange = [arm(pair.restored)];
+  if (Object.hasOwn(pair, 'repeat_control')) withChange.push(arm(pair.repeat_control));
+  if (Object.hasOwn(pair, 'repeat_restored')) withoutChange.push(arm(pair.repeat_restored));
+  const confirmed = !reason && !pair.reason && pair.status === 'demonstrated'
+    && pair.control === 'passed' && pair.restored === 'failed' && pair.repeat_restored === 'failed' && pair.repeat_control === 'passed';
+  const unchanged = !reason && !pair.reason && pair.status === 'not_demonstrated'
+    && pair.control === 'passed' && pair.restored === 'passed' && withChange.length === 1 && withoutChange.length === 1;
+  return { id: str(pair.id), withChange, withoutChange, confirmed, unchanged,
+    outcome: confirmed ? 'Confirmed twice' : unchanged ? 'Passed both ways' : reason || probeReason(pair.reason) };
+}
+
 // status.grounding / pending.grounding. null: an engine without grounding
 export function parseGrounding(v) {
   const o = obj(v);
   if (!o) return null;
+  const probe = obj(o.probe);
+  const reason = probe?.reason ? probeReason(probe.reason) : '';
   const score = (x) => (num(x) !== null && x >= 0 ? x : null);
   return {
     mode: o.mode === 'observe' ? 'observe' : 'enforce',
@@ -614,9 +693,37 @@ export function parseGrounding(v) {
     criteria: list(o.criteria).map((c) => (obj(c) && typeof c.id === 'string' && c.id ? {
       id: str(c.id), verifiedBy: str(c.verified_by), state: str(c.state) || 'undecided', by: DECIDED_BY.includes(c.by) ? c.by : 'none',
       checks: list(c.checks).filter((x) => typeof x === 'string' && x).map(str),
+      ...(c.batch_modified_tracked === true && { batchModifiedTracked: true }),
+      ...(c.by === 'baseline' && Object.hasOwn(c, 'previous') && { previous: list(c.previous)
+        .filter(row => str(row?.id) && own(EARLIER, row.status) && list(c.checks).includes(row.id))
+        .map(row => ({ id: str(row.id), status: row.status })) }),
     } : null)).filter(Boolean),
-    probe: PROBE_STATES.includes(obj(o.probe)?.status) ? o.probe.status : null,
+    probe: PROBE_STATES.includes(probe?.status) ? probe.status : null,
+    ...(reason && { probeReason: reason }),
+    ...(probe && Object.hasOwn(probe, 'pairs') && { pairs: list(probe.pairs).slice(0, 12).map(p => parsePair(p, reason)).filter(Boolean) }),
   };
+}
+
+function criterionVerdict(c, g) {
+  const ordinary = { state: own(CRITERION_STATES, c.state) ? c.state : 'other', label: stateText(c.state),
+    detail: c.state === 'demonstrated' ? own(DEMONSTRATED_BY, c.by) ?? '' : '', loud: c.state === 'not_met' };
+  const unclear = { state: 'unclear', label: 'unclear', loud: true };
+  if (c.state === 'undecided' && c.verifiedBy === 'checks' && !c.checks.length) return { ...ordinary, label: 'no required checks', loud: true };
+  if (c.batchModifiedTracked) return { ...(c.state === 'not_met' ? ordinary : unclear), detail: 'checks changed tracked files' };
+  if (c.state !== 'demonstrated') return ordinary;
+  if (c.by === 'baseline' && c.previous) {
+    const earlier = c.previous.map(row => row.id + ' ' + EARLIER[row.status]);
+    return { ...ordinary, detail: ['passes now', ...earlier].join(' · ') };
+  }
+  if (c.by === 'probe' && (g.pairs || g.probeReason)) {
+    const relevant = list(g.pairs).filter(pair => c.checks.includes(pair.id));
+    const confirmed = relevant.filter(pair => pair.confirmed);
+    const valid = g.probe === 'demonstrated' && confirmed.length && relevant.every(pair => pair.confirmed || pair.unchanged)
+      && new Set(relevant.map(pair => pair.id)).size === relevant.length;
+    return valid ? { ...ordinary, detail: confirmed.map(pair => pair.id).join(', ') + ' failed twice without the change' }
+      : { ...unclear, detail: g.probeReason || 'comparison inconclusive' };
+  }
+  return ordinary;
 }
 
 // What the delivery gate and the result say about the evidence. plan: for the criterion texts; review: the
@@ -627,11 +734,9 @@ export function evidenceView(g, plan = null, review = null) {
   const texts = new Map(list(plan?.criteria).map((c) => [c.id, c.text]));
   const said = new Map(list(review?.criteria).map((c) => [c.id, c.evidence]));
   const criteria = g.criteria.map((c) => ({
-    id: c.id, text: texts.get(c.id) || c.id, state: own(CRITERION_STATES, c.state) ? c.state : 'other', label: stateText(c.state),
-    detail: c.state === 'demonstrated' ? own(DEMONSTRATED_BY, c.by) ?? '' : '',
-    checks: c.verifiedBy === 'checks' ? (c.checks.length ? `checks: ${c.checks.join(', ')}` : 'all required checks') : '',
+    id: c.id, text: texts.get(c.id) || c.id, ...criterionVerdict(c, g),
+    checks: c.verifiedBy === 'checks' ? (c.checks.length ? `checks: ${c.checks.join(', ')}` : c.state === 'undecided' ? '' : 'all required checks') : '',
     note: c.by === 'review' ? said.get(c.id) ?? '' : '',
-    loud: c.state === 'not_met',
   }));
   const parts = [
     g.answer !== null ? `answer ${g.answer.toFixed(2)}` : '',
@@ -651,7 +756,8 @@ export function evidenceView(g, plan = null, review = null) {
     violations: g.violations.map((v) => ({ kind: v.kind, label: violationText(v.kind), count: v.count })),
     // enforce repairs every violating output before it is accepted; observe accepts it
     violationsLead: !g.violations.length ? '' : g.mode === 'observe' ? 'Accepted without evidence:' : 'Rejected and repaired:',
-    probe: own(PROBE_TEXT, g.probe) ? `Counterfactual probe: ${PROBE_TEXT[g.probe]}` : '',
+    pairs: list(g.pairs),
+    probe: g.probeReason || (!g.pairs && own(PROBE_TEXT, g.probe) ? `Counterfactual probe: ${PROBE_TEXT[g.probe]}` : ''),
     observe,
     // "N outputs were accepted without evidence" already says nothing was rejected
     observeNote: observe && !(rating && flagged),
@@ -755,10 +861,11 @@ export function runLine(s) {
   if (s.progress.reviewRound > 0) parts.push(`review round ${s.progress.reviewRound}`);
   // section 23: one fragment for the procedure events, which get no activity entry of their own
   if (s.procedure.enabled && s.procedure.situation) parts.push(`guidance: ${clip(s.procedure.situation, 60)}`);
-  if (s.usage.calls > 0) {
+  if (s.simulated) parts.unshift('Demo');
+  else if (s.usage.calls > 0) {
     parts.push(`${s.usage.calls} model call${s.usage.calls === 1 ? '' : 's'} · ${formatTokens(s.usage.inputTokens)} in · ${formatTokens(s.usage.outputTokens)} out`);
   }
-  if (s.usage.cost !== null) parts.push(`~${formatCost(s.usage.cost)}`);
+  if (!s.simulated && s.usage.cost !== null) parts.push(`~${formatCost(s.usage.cost)}`);
   // the engine's own isolation sentence is the truth; the line keeps its first clause, an older engine sends none
   let sandbox = null;
   if (s.sandbox.mode) {
@@ -871,63 +978,7 @@ export function createPoller({ load, timers = globalThis }) {
 
 // ------------------------------------------------------------ unified diff
 
-const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
-const META_RE = /^(index |old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to |Binary files )/;
-
-// -> [{ kind, text }]; kind: file | meta | hunk | add | del | ctx | note. Hunk headers say how many lines follow,
-// so a removed line "--- x" inside a hunk is a removal, not a file header.
-export function classifyDiff(text) {
-  const lines = raw(text).replace(/\r\n/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  const out = [];
-  let oldLeft = 0;
-  let newLeft = 0;
-  for (const line of lines) {
-    if (oldLeft > 0 || newLeft > 0) {
-      if (line.startsWith('+')) { newLeft -= 1; out.push({ kind: 'add', text: line }); continue; }
-      if (line.startsWith('-')) { oldLeft -= 1; out.push({ kind: 'del', text: line }); continue; }
-      if (line.startsWith(' ') || line === '') { oldLeft -= 1; newLeft -= 1; out.push({ kind: 'ctx', text: line }); continue; }
-      if (line.startsWith('\\')) { out.push({ kind: 'note', text: line }); continue; }
-      oldLeft = 0;
-      newLeft = 0;
-    }
-    const h = HUNK_RE.exec(line);
-    if (h) {
-      oldLeft = h[1] === undefined ? 1 : Number(h[1]);
-      newLeft = h[2] === undefined ? 1 : Number(h[2]);
-      out.push({ kind: 'hunk', text: line });
-    } else if (line.startsWith('diff --git ')) out.push({ kind: 'file', text: line });
-    else if (line.startsWith('--- ') || line.startsWith('+++ ') || META_RE.test(line)) out.push({ kind: 'meta', text: line });
-    else if (line.startsWith('\\')) out.push({ kind: 'note', text: line });
-    else out.push({ kind: 'ctx', text: line });
-  }
-  return out;
-}
-
-function diffPath(line) {
-  const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-  return m ? m[2] : line.slice('diff --git '.length);
-}
-
-// The changed files of a classified diff. -> [{ path, action: A | M | D, added, removed }]
-export function diffFiles(lines) {
-  const files = [];
-  let cur = null;
-  for (const l of lines) {
-    if (l.kind === 'file') {
-      cur = { path: diffPath(l.text), action: 'M', added: 0, removed: 0 };
-      files.push(cur);
-    } else if (!cur) continue;
-    else if (l.kind === 'meta' && l.text.startsWith('new file mode')) cur.action = 'A';
-    else if (l.kind === 'meta' && l.text.startsWith('deleted file mode')) cur.action = 'D';
-    else if (l.kind === 'add') cur.added += 1;
-    else if (l.kind === 'del') cur.removed += 1;
-  }
-  return files;
-}
-
-const ACTION = { A: 'added', M: 'modified', D: 'deleted', create: 'added', modify: 'modified', delete: 'deleted', added: 'added', modified: 'modified', deleted: 'deleted' };
-export const actionLabel = (a) => ACTION[a] ?? (a || 'changed');
+export { actionLabel, classifyDiff, diffFiles } from './diff.js';
 
 // ------------------------------------------------------------ events
 
@@ -938,7 +989,7 @@ const EVENT_TEXT = {
   node_finished: (d) => (num(d.duration_s) !== null ? `finished in ${d.duration_s.toFixed(1)} s` : 'finished'),
   // a fan-out names several targets
   route: (d) => `${str(d.from)} -> ${Array.isArray(d.to) ? d.to.map(str).join(' + ') : str(d.to)}${d.reason ? ` (${str(d.reason)})` : ''}`,
-  llm_call: (d) => `${str(d.role)} ${str(d.model)} ${d.ok === false ? 'failed' : 'ok'} · ${formatTokens(d.input_tokens)} in · ${formatTokens(d.output_tokens)} out`,
+  llm_call: (d) => `${str(d.role)} ${str(d.model)} ${modelFailure(d) || 'ok'} · ${formatTokens(d.input_tokens)} in · ${formatTokens(d.output_tokens)} out`,
   context: (d) => `${int(d.fulfilled)} of ${int(d.requests)} context requests fulfilled`,
   edits_applied: (d) => `edits applied${Array.isArray(d.files) ? `: ${d.files.filter((x) => typeof x === 'string').map(str).join(', ')}` : ''}`,
   edits_rejected: (d) => `edits rejected${d.reason ? `: ${str(d.reason)}` : ''}`,

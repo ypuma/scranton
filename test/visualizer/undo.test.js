@@ -142,6 +142,10 @@ test('availability: only the newest point that is not fully undone, for the run 
   assert.equal(undoState(run, [r2]), 'none', 'the point of another run is not this run\'s');
   assert.equal(undoState(run, [{ ...r1, undoneAt: UNDONE_AT, remaining: 0 }]), 'undone');
   assert.equal(undoState(run, [r2, r1]), 'older', 'a later run comes first');
+  for (const [a, b] of [[true, true], [true, false], [false, true]]) {
+    const { points } = parseRestorePoints({ points: [{ ...r2, sample: a }, { ...r1, sample: b }] });
+    assert.equal(undoState(run, points), 'offer', 'a private demo has no shared target with any other run');
+  }
   assert.equal(undoState({ ...run, runId: 'r2' }, [r2, r1]), 'offer');
   assert.equal(undoState(run, [{ ...r2, undoneAt: UNDONE_AT, remaining: 0 }, r1]), 'offer', 'the later run is undone');
   assert.equal(undoState(run, [{ ...r2, remaining: 1 }, r1]), 'older', 'a partly undone later run still comes first');

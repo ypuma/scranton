@@ -5,6 +5,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createVisibility } from '../../visualizer/public/js/activity-store.js';
+import { createChatLive } from '../../visualizer/public/js/chat-live.js';
 import { teamChatAdapter } from '../../visualizer/public/js/chat-adapter-team.js';
 import { reduceAll } from '../../visualizer/public/js/state.js';
 import { detailError } from '../../visualizer/public/js/scope.js';
@@ -30,7 +32,7 @@ const tick = () => new Promise((r) => setTimeout(r, 5));
 async function viewHarness({ loadRun, runs = [] } = {}) {
   const h = { said: [], current: RUN, events: [], detail: [], runs, entries: [] };
   const m = await chatViewMount({ getEntries: () => h.entries, currentRunId: () => h.current, loadRun, announce: (text, kind) => h.said.push([kind, text]) });
-  Object.assign(h, { $: m.$, list: m.list, scroller: m.scroller, view: m.view, show: m.show, resize: m.resize, readBack: m.readBack, settle: m.settle });
+  Object.assign(h, { lib: m.lib, $: m.$, list: m.list, scroller: m.scroller, view: m.view, show: m.show, resize: m.resize, readBack: m.readBack, settle: m.settle });
   h.draw = (opts) => {
     h.entries = teamChatAdapter({ events: [...h.detail, ...h.events], state: reduceAll(h.events.filter((e) => e.runId === h.current)), runs: h.runs });
     h.view.render(opts);
@@ -49,6 +51,28 @@ async function viewHarness({ loadRun, runs = [] } = {}) {
 
 // ------------------------------------------------------------ the transcript
 
+test('only completed routine work folds, leaving the request and outcome visible', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, msg('michael', 'Reading.'), msg('dwight', 'Writing.'), msg('angela', 'Checking.'));
+  assert.ok(!h.list.querySelector('.work-log'), 'live activity stays visible');
+  h.add(['run_reply', { from: 'michael', kind: 'answer', text: 'Ready.' }],
+    ['run_finished', { status: 'success', summary: 'Answered by Michael' }]);
+  const log = h.list.querySelector('.work-log');
+  assert.equal(log?.tagName, 'DETAILS');
+  assert.equal(log.querySelectorAll('.chat-entry').length, 3);
+  assert.equal(log.querySelector('summary').textContent, 'Agent activity · 3 steps');
+  assert.deepEqual(h.list.children[0].children.map(x => x.dataset.kind || x.tagName), ['request', 'DETAILS', 'reply']);
+});
+
+test('a planner message repeating a successful answer stays available under the agent disclosure', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, msg('michael', 'Ready.', { final: true }),
+    ['run_reply', { from: 'michael', kind: 'answer', text: 'Ready.' }],
+    ['run_finished', { status: 'success', summary: 'Answered by Michael' }]);
+  assert.equal(h.list.querySelector('.work-log')?.querySelector('summary')?.textContent, 'Agent activity · Planner');
+  assert.equal(h.item('reply').querySelector('.chat-body').textContent, 'Ready.');
+});
+
 test('each entry is drawn as its kind: a labelled article, one quiet line for activity, the reply with its outcome', { skip: islandsSkip }, async (t) => {
   t.mock.method(Date, 'now', () => Date.UTC(2026, 10, 12, 12));
   const tz = process.env.TZ;
@@ -64,6 +88,7 @@ test('each entry is drawn as its kind: a labelled article, one quiet line for ac
     ['run_reply', { from: 'michael', kind: 'answer', text: 'It uses `parseArgs`.' }],
     ['run_finished', { status: 'success', summary: 'Answered by Michael' }],
   );
+  assert.ok(!h.list.querySelector('.work-log'), 'human input keeps the entire conversation visible');
   const runs = h.list.children;
   assert.deepEqual(runs.map((r) => [r.tagName, r.className, r.dataset.runId]), [['SECTION', 'chat-run', RUN]]);
   assert.deepEqual(h.items().map((x) => [x.tagName, x.dataset.kind]), [
@@ -85,7 +110,7 @@ test('each entry is drawn as its kind: a labelled article, one quiet line for ac
   assert.equal(h.item('human').querySelector('.chat-context').textContent, 'to the Planner');
 
   const reply = h.item('reply');
-  assert.deepEqual(reply.querySelector('.chat-head').children.map((n) => [n.className, n.textContent]).slice(0, 2), [['chat-kind', 'Answer'], ['chat-who', 'Planner']]);
+  assert.deepEqual(reply.querySelector('.chat-head').children.map((n) => [n.className, n.textContent]).slice(0, 3), [['scranton-mark', ''], ['chat-kind', 'Answer'], ['chat-who', 'Planner']]);
   assert.equal(reply.querySelector('.chat-body').querySelector('code').textContent, 'parseArgs');
   assert.match(reply.querySelector('.chat-outcome').textContent, /^Success · \d+s$/);
   assert.equal(reply.dataset.tone, 'ok');
@@ -126,17 +151,17 @@ test('what a run hands over can be copied: the reply, an agent\'s final message 
   assert.equal(done.className, 'chat-entry copy-host');
   const own = done.querySelector('.chat-head').children.at(-1);
   assert.deepEqual([own.className, own.getAttribute('aria-label')], ['copy-btn', 'Copy this message']);
-  await own.click();
+  await h.lib.act(async () => own.click());
   assert.deepEqual(copied, [final], 'the message without its keyword line, Markdown and all');
   // the code block: a line per element with its indent, and its own button
   const pre = done.querySelector('pre');
   assert.deepEqual([pre.className, pre.dataset.lang, pre.querySelector('code').textContent], ['code-block copy-host', 'sh', 'npm test\n  --watch=false']);
   assert.deepEqual(pre.querySelectorAll('.code-line').map((l) => l.el.style.getPropertyValue('--indent') || undefined), [undefined, '2']);
-  await pre.querySelector('.copy-btn').click();
+  await h.lib.act(async () => pre.querySelector('.copy-btn').click());
   assert.equal(copied.at(-1), 'npm test\n  --watch=false');
   const last = reply.querySelector('.chat-head').children.at(-1);
   assert.equal(last.getAttribute('aria-label'), 'Copy the report');
-  await last.click();
+  await h.lib.act(async () => last.click());
   await h.settle();
   assert.equal(copied.at(-1), report);
   assert.equal(last.dataset.state, 'copied');
@@ -165,7 +190,7 @@ test('continuation finals keep whole-message copy reachable without repeating sp
     assert.equal(copy.hidden, false);
     copy.focus();
     assert.equal(active(), copy);
-    await copy.click();
+    await h.lib.act(async () => copy.click());
     assert.equal(copied.at(-1), 'Finished the implementation.');
     assert.equal(Boolean(head.querySelector('.badge')), Boolean(keyword));
   }
@@ -250,7 +275,7 @@ async function earlierHarness(answer) {
   });
   h.calls = calls;
   // what the page does when the events arrive: they are part of the next getEntries()
-  h.answer = async (result) => {
+  h.answer = (result) => h.lib.act(async () => {
     if (result?.ok) {
       h.detail = EARLIER;
       h.entries = teamChatAdapter({ events: [...h.detail, ...h.events], state: reduceAll(h.events), runs: h.runs });
@@ -258,7 +283,7 @@ async function earlierHarness(answer) {
     if (result instanceof Error) settle.reject(result);
     else settle.resolve(result);
     await tick();
-  };
+  });
   h.add(START, msg('michael', 'Looking.'));
   h.toggle = () => h.list.children[0].querySelector('.chat-run-expand');
   h.note = () => h.list.children[0].querySelector('.chat-run-note');
@@ -415,6 +440,74 @@ test('the dock growing under the transcript keeps a follower on the newest entry
   assert.equal(h.scroller.scrollTop, 120, 'the reader is where they were');
   h.resize(VIEW_PX);
   assert.equal(h.scroller.scrollTop, 120);
+});
+
+test('a late scroll event after the dock grows keeps following unless the reader moved up', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, ...lines(30));
+  h.resize(30, false);
+  h.scroller.fire('scroll');
+  h.resize(30);
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  assert.equal(h.$('chat-view-jump').hidden, true);
+
+  h.resize(VIEW_PX);
+  h.resize(30, false);
+  h.scroller.scrollTop -= 22; // WebKit clamped the offset during intermediate layout
+  h.scroller.fire('scroll');
+  h.resize(30);
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  assert.equal(h.$('chat-view-jump').hidden, true);
+
+  h.resize(VIEW_PX);
+  h.resize(30, false);
+  h.scroller.fire('wheel');
+  h.readBack(120);
+  h.resize(30);
+  assert.equal(h.scroller.scrollTop, 120);
+  assert.equal(h.$('chat-view-jump').hidden, false);
+});
+
+test('expanding a long entry is reading it even at the end of the run', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, ...lines(30), msg('dwight', LONG));
+  const top = h.scroller.scrollTop;
+  const height = Object.getOwnPropertyDescriptor(h.scroller, 'scrollHeight').get;
+  Object.defineProperty(h.scroller, 'scrollHeight', {
+    get: () => height() + (document.querySelector('[data-open]') ? 140 : 0),
+  });
+  h.list.querySelector('button[data-toggle]').fire('click');
+  assert.equal(h.scroller.scrollTop, top);
+  assert.equal(h.$('chat-view-jump').hidden, false);
+  h.add(...lines(1, 30));
+  assert.equal(h.scroller.scrollTop, top);
+});
+
+test('a reply leaves the activity the reader is inspecting in place until they follow again', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, ...lines(6), msg('dwight', LONG), ...lines(20, 6));
+  h.readBack(120);
+  const more = h.list.querySelector('button[data-toggle]');
+  more.focus();
+  h.add(['run_reply', { from: 'michael', kind: 'answer', text: 'Ready.' }],
+    ['run_finished', { status: 'success', summary: 'Answered by Michael' }]);
+  assert.ok(!h.list.querySelector('.work-log'));
+  assert.ok(active() === more);
+  assert.equal(h.scroller.scrollTop, 120);
+  h.$('chat-view-jump').fire('click');
+  assert.ok(h.list.querySelector('.work-log'));
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  h.readBack(120);
+  assert.ok(h.list.querySelector('.work-log'));
+});
+
+test('the transcript takes focus when the working agent with the focus finishes', { skip: islandsSkip }, async () => {
+  const h = await chatViewMount({ getEntries: () => [] }, { live: createChatLive({ openThinking: () => {} }) });
+  h.live.render({ live: true, agents: [{ id: 'a', busy: true, name: 'Planner', role: 'Plans', line: 'Planning' }] });
+  assert.ok(!document.querySelector('.chat-live-more').hidden);
+  document.querySelector('.chat-live-more').focus();
+  h.live.reset();
+  assert.ok(document.activeElement === h.scroller);
 });
 
 // ------------------------------------------------------------ focus and announcements
@@ -577,4 +670,87 @@ test('every time in the transcript ends in the same column: a copy button stands
   const css = read('styles.css');
   assert.match(css, /\.chatview-list :is\(\.chat-head, \.chat-entry\[data-kind="activity"\]\) \{ position: relative; padding-right: 2rem; \}/);
   assert.match(css, /\.chat-head > \.copy-btn \{ position: absolute; right: 0; top: 50%; translate: 0 -50%; \}/);
+});
+
+test('Jump to latest counts only unread messages still in the transcript', { skip: islandsSkip }, async () => {
+  const h = await viewHarness();
+  h.add(START, ...lines(30));
+  h.readBack(120);
+  h.add(['milestone_finished', { milestoneId: 'm1', status: 'aborted' }], ['milestone_finished', { milestoneId: 'm2', status: 'aborted' }]);
+  assert.equal(h.$('chat-view-jump').textContent, '2 new · Jump to latest');
+  h.add(['run_finished', { status: 'aborted', summary: 'Stopped m1 and m2.' }]);
+  assert.equal(h.$('chat-view-jump').textContent, '1 new · Jump to latest');
+});
+
+test('finishing an offscreen earlier load cannot detach someone who returned to the latest message', { skip: islandsSkip }, async () => {
+  const h = await earlierHarness();
+  h.add(...lines(40));
+  h.readBack(0);
+  h.toggle().click();
+  h.readBack(h.scroller.bottom());
+  h.scroller.getBoundingClientRect = () => ({ top: 0, bottom: 100, height: 100 });
+  document.querySelector('.chat-run-expand').getBoundingClientRect = () => ({ top: -90, bottom: -60, height: 30 });
+  await h.answer({ ok: true });
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  assert.equal(h.$('chat-view-jump').hidden, true);
+});
+
+test('hidden Chat keeps announcements current without rendering entries until reveal', { skip: islandsSkip }, async () => {
+  const visible = createVisibility();
+  const said = [];
+  let entries = [];
+  const h = await chatViewMount({ currentRunId: () => RUN, getEntries: () => entries, announce: text => said.push(text) }, { visible });
+  for (let i = 0; i < 100; i++) {
+    entries = [...entries, { runId: RUN, id: String(i), kind: 'agent', text: 'Entry ' + i }];
+    h.view.render();
+  }
+  entries = [...entries, { runId: RUN, id: 'end', kind: 'reply', text: 'Ready.' }];
+  h.view.render();
+  assert.equal(said.length, 1);
+  assert.equal(h.list.querySelectorAll('.chat-entry').length, 0);
+  h.lib.act(() => visible.set(true));
+  assert.equal(h.list.querySelectorAll('.chat-entry').length, 101);
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  assert.equal(said.length, 1);
+});
+
+test('a large backlog shows the latest messages first, then fills upward without losing focus or order', { skip: islandsSkip }, async t => {
+  const h = await viewHarness();
+  const frames = new Map();
+  let next = 0;
+  const old = { requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame };
+  t.after(() => Object.assign(globalThis, old));
+  globalThis.requestAnimationFrame = cb => { frames.set(++next, cb); return next; };
+  globalThis.cancelAnimationFrame = id => frames.delete(id);
+  h.add(START, ...lines(600), msg('dwight', LONG));
+  const more = h.list.querySelector('button[data-toggle]');
+  more.focus();
+  assert.ok(h.items().length <= 128);
+  assert.equal(h.items().at(-1).dataset.entry, h.entries.at(-1).id);
+  const frameBefore = [...frames.keys()];
+  h.add(...lines(1, 600));
+  assert.deepEqual([...frames.keys()], frameBefore, 'a stream of updates cannot keep delaying the scheduled frame');
+  for (let frame = 0; frame < 100 && frames.size; frame++) {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    h.lib.act(() => callbacks.forEach(cb => cb(performance.now())));
+  }
+  assert.deepEqual(h.items().map(x => x.dataset.entry), h.entries.map(x => x.id));
+  assert.equal(h.scroller.scrollTop, h.scroller.bottom());
+  assert.ok(active() === more);
+  assert.equal(h.$('chat-view-jump').hidden, true);
+});
+
+test('an earlier run containing only work has no digest and still opens on request', { skip: islandsSkip }, async () => {
+  const prior = { runId: 'earlier', id: 'tool', kind: 'activity', text: 'Read package.json' };
+  const response = { runId: RUN, id: 'start', kind: 'request', text: 'What did it find?' };
+  const entries = [prior, response];
+  const h = await chatViewMount({
+    currentRunId: () => RUN, getEntries: () => entries, loadRun: async () => ({ ok: true }),
+  });
+  h.view.render();
+  assert.equal(h.list.querySelectorAll('.chat-entry').length, 1);
+  h.list.querySelector('.chat-run-expand').click();
+  await h.settle();
+  assert.deepEqual(h.list.querySelectorAll('.chat-entry').map(x => x.dataset.entry), ['tool', 'start']);
 });

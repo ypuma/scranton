@@ -233,7 +233,7 @@ def test_test_only_change_has_no_probe(grounded, monkeypatch):
     criteria = probe_case(state, deps)
     (deps.workspace / "helper.py").write_text("VALUE = 1\n")
     state["workspace"]["head_commit"] = deps.repo().commit_all("only tests")
-    monkeypatch.setattr(grounding.shutil, "copytree", lambda *a, **kw: pytest.fail("test-only copy"))
+    monkeypatch.setattr("scranton_pipeline.tools.workspace.Snapshot.copy_into", lambda *a, **kw: pytest.fail("test-only copy"))
     assert grounding.probe(state, deps, criteria)["status"] == "not_needed"
 
 

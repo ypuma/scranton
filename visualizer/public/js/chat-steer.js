@@ -5,6 +5,7 @@
 import {
   CHAT_MAX, OUTBOX_STALE_MS, chatRecipients, buildChatRequest, transcript, pruneOutbox, outboxStale, deliveryNews, composerBlock,
 } from './chat.js';
+import { ownerKey } from './control.js';
 import { postJson } from './control-panel.js';
 import { scopedUrl } from './scope.js';
 import { shortcut } from './platform.js';
@@ -23,7 +24,7 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
   let alive = false;
   let staleTimer = 0;
   // bumped by reset(): an answer to a message sent from the previous chat is dropped
-  let gen = 0;
+  let gen = 0, owner = '';
   // what an instance is called in a sentence: "the Developer (m1)", a custom agent by its name
   const called = (id) => theName(id, getState());
 
@@ -33,6 +34,11 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
     const s = getState();
     const snap = getControl() ?? { control: null, mode: 'connecting', gates: { on: false, alive: false }, gone: false };
     const { control, mode, gates, gone } = snap;
+    const nextOwner = ownerKey(control?.run);
+    // Instance names repeat. Keep delivery evidence while the journal drains,
+    // but never carry drafts or late responses into the next owner's run.
+    if (nextOwner && owner && owner !== nextOwner) reset();
+    if (nextOwner) owner = nextOwner;
     enabled = Boolean(control?.enabled) && mode !== 'demo';
     alive = enabled && Boolean(gates.alive);
     const sameRun = Boolean(s?.runId) && control?.run?.runId === s.runId;
@@ -72,7 +78,7 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
 
     function compute() {
       return {
-        ids, shown: shown({ enabled, alive }), enabled, off: Boolean(blocked),
+        ids, scope: gen, shown: shown({ enabled, alive }), enabled, off: Boolean(blocked),
         block: blocked || `${shortcut('Enter')} sends`,
         recipients: recipients.map((r) => ({ id: r.id, label: `${r.name ?? r.id} (${r.status})` })),
         to, toDisabled: !recipients.length || sending,
@@ -119,17 +125,17 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
         status(built.error, 'error');
         return;
       }
-      const at = gen;
+      const at = gen, draft = text;
       sending = true;
       status(`Sending to ${called(built.body.to)}...`, 'busy');
       onChange();
-      const r = await postJson(url('chat'), built.body);
+      const r = await postJson(url('chat'), built.body, snapCtl.control.run.revision);
       if (at !== gen) return;
       sending = false;
       if (!r.ok) {
         want('text');
         status(r.error, 'error');
-        if (r.status === 409) refresh?.();
+        if (r.status === 409 || r.status === 412) refresh?.();
         onChange();
         return;
       }
@@ -141,13 +147,15 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
         outbox.push({ id, runId: built.body.runId, from: 'human', to: built.body.to, text: built.body.text, truncated: false,
           milestoneId: null, delivery, reason: null, ts: new Date().toISOString(), sentAt: Date.now() });
       }
-      text = '';
-      want('text');
+      if (text === draft) {
+        text = '';
+        want('text');
+      }
       status(delivery === 'queued'
         ? `Queued for ${called(built.body.to)}. It shows as delivered once the orchestrator hands it over.`
         : `Message to ${called(built.body.to)} ${delivery}`, delivery === 'rejected' ? 'error' : '');
       onChange();
-      onSent();
+      if (!text) onSent();
     }
 
     // another chat: its draft, recipient and status line must not carry over (instance ids repeat)
@@ -198,6 +206,7 @@ export function createSteering({ getState, getControl, refresh, url = (suffix) =
 
   function reset() {
     gen += 1;
+    owner = '';
     clearTimeout(staleTimer);
     mine.clear();
     deliveries = new Map();

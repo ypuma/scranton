@@ -3,51 +3,39 @@
 // the state of the answer. Rendered from approval-panel.js; model text is only ever a text child.
 import { useEffect } from 'react';
 import { Button } from '@astryxdesign/core/Button';
-import { Card } from '@astryxdesign/core/Card';
+import { ReviewText, ProposedChange } from './review.jsx';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { StatusLine } from '../status-line.jsx';
 import { useStore } from '../use-store.js';
 
-const SLOT = { margin: 'var(--s3) var(--gutter) 0' };
-const ARGS = {
-  margin: 0, maxHeight: '10.5em', overflow: 'auto', padding: 'var(--spacing-3) var(--spacing-4)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
-  fontFamily: 'var(--font-family-code)', background: 'var(--color-background-muted)', borderRadius: 'var(--radius-element)',
-};
-// the one inverted mark of a critical state: grayscale, no hue
-const MARK = { padding: '0 var(--spacing-2)', borderRadius: 'var(--radius-element)', background: 'var(--color-text-primary)', color: 'var(--color-background-body)', whiteSpace: 'nowrap' };
-
 function Approval({ c, store }) {
   const x = c.access;
-  // a protected path (credentials, Scranton's own state) is set off by the strongest border
-  const card = { ...(x?.protected ? { borderColor: 'var(--color-text-primary)' } : null) };
   return (
-    <li data-approval={c.key} data-late={String(c.late)} data-tool={x ? 'access' : undefined} data-protected={x?.protected || undefined}>
-    <Card padding={4} style={card}>
-      <VStack gap={2}>
-        <HStack gap={2} vAlign="center" wrap="wrap">
-          <Text size="xsm" weight="semibold" style={MARK}>{c.badge}</Text>
-          <Text weight="semibold" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>{c.who}</Text>
-          <Text type="supporting" style={{ marginLeft: 'auto' }} weight={c.late ? 'semibold' : undefined}>{c.left}</Text>
+    <li tabIndex={-1} aria-label={c.who + ' · ' + c.title} data-approval={c.key} data-late={String(c.late)}
+      data-tool={x ? 'access' : undefined} data-protected={x?.protected || undefined}>
+      <VStack gap={3} className="approval-body">
+        <HStack gap={2} vAlign="center" wrap="wrap" className="approval-head">
+          <strong className="approval-mark">{c.badge}</strong>
+          <Text weight="semibold">{c.who}</Text>
+          <small>{c.left}</small>
         </HStack>
-        <Text as="p" display="block" style={{ margin: 0 }}>{c.title}</Text>
-        <Text type="supporting">{c.label}</Text>
-        <Text as="div" display="block" tabIndex={0} aria-label={c.label} style={ARGS}>{c.args}</Text>
-        {x?.asked && <Text as="p" type="supporting" display="block" style={{ margin: 0 }}>{x.asked}</Text>}
-        {x && (
-          <>
-            <Text type="supporting">Reason</Text>
-            <Text as="p" display="block" style={{ margin: 0, maxWidth: '72ch', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{x.reason}</Text>
-            {x.warnings.length > 0 && (
-              <VStack as="ul" gap={1} aria-label="Warnings" style={{ listStyle: 'none', margin: 0, paddingLeft: 'var(--spacing-3)', borderLeft: '2px solid var(--color-text-primary)' }}>
-                {x.warnings.map((w) => <li key={w}><Text weight="semibold" style={{ overflowWrap: 'anywhere' }}>{w}</Text></li>)}
-              </VStack>
-            )}
-          </>
+        <HStack vAlign="center" wrap="wrap" gap={2} className="approval-title">
+          <h3>{c.title}</h3>
+          {c.position && <small title={c.step}>{c.position}</small>}
+        </HStack>
+        <ReviewText label={c.label} value={c.review?.target ?? c.args} />
+        {x?.asked && <Text as="p" type="supporting" display="block">{x.asked}</Text>}
+        {x && <ReviewText label="Reason" value={c.review?.reason ?? x.reason} />}
+        {x?.warnings.length > 0 && (
+          <VStack as="ul" gap={1} aria-label="Warnings" className="approval-warnings">
+            {x.warnings.map(w => <li key={w}><Text weight="semibold">{w}</Text></li>)}
+          </VStack>
         )}
+        <ProposedChange review={c.review} />
         {!c.done && (
-          <HStack gap={2} wrap="wrap" role="group" aria-label={c.actionsLabel}>
+          <HStack gap={2} wrap="wrap" role="group" className="approval-actions" aria-label={c.actionsLabel}>
             {x ? (
               <>
                 {/* the grant asked for leads; reading only is always offered next to it */}
@@ -58,9 +46,8 @@ function Approval({ c, store }) {
             <Button label="Deny" data-verdict="deny" isDisabled={c.disabled} onClick={() => store.decide(c.key, 'deny')} />
           </HStack>
         )}
-        <StatusLine text={c.status.text} tone={c.status.tone} />
+        {c.status.text && <StatusLine text={c.status.text} tone={c.status.tone} />}
       </VStack>
-    </Card>
     </li>
   );
 }
@@ -69,13 +56,26 @@ export function Approvals({ store }) {
   const s = useStore(store);
   useEffect(() => {
     if (!s.focus.to) return;
-    requestAnimationFrame(() => document.querySelector(`[data-approval="${CSS.escape(s.focus.to)}"] button:not([disabled])`)?.focus());
+    const frame = requestAnimationFrame(() => document.querySelector(`[data-approval="${CSS.escape(s.focus.to)}"]`)?.focus());
+    return () => cancelAnimationFrame(frame);
   }, [s.focus.seq]);
-  if (!s.cards.length) return null;
+  if (!s.cards.length && !s.notices?.length) return null;
+  const waiting = s.cards.filter(c => !c.done).length;
   return (
-    <section className="approvals" id="approvals" aria-labelledby="approvals-title" style={SLOT}>
-      <h2 className="sr-only" id="approvals-title" tabIndex={-1}>Tool calls waiting for your approval</h2>
-      <VStack as="ul" gap={3} id="approvals-list" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+    <section className="approvals" id="approvals" aria-labelledby="approvals-title">
+      <h2 className="approvals-title" id="approvals-title" tabIndex={-1}>
+        {waiting ? `${waiting} tool ${waiting === 1 ? 'call' : 'calls'} waiting for approval` : 'Tool decisions'}
+      </h2>
+      {s.notices?.map(n => (
+        <HStack key={n.key} className="approval-notice" as="aside" gap={2} hAlign="between" vAlign="center" wrap="wrap" aria-label="Tool decision">
+          <VStack gap={1}>
+            <Text weight="semibold">{n.label}</Text>
+            <StatusLine text={n.text} tone="error" live={false} />
+          </VStack>
+          <Button size="sm" label="Dismiss" aria-label={'Dismiss decision for ' + n.label} onClick={() => store.dismiss(n.key)} />
+        </HStack>
+      ))}
+      <VStack as="ul" gap={3} id="approvals-list">
         {s.cards.map((c) => <Approval key={c.key} c={c} store={store} />)}
       </VStack>
     </section>

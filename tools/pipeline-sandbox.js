@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { setImmediate as yieldIO } from 'node:timers/promises';
-import { createOwnedDirectory, createSandbox, credentialHardening, credentialLocations, recoverWindowsProfile } from '../src/core/sandbox-native/index.js';
+import { privateEnvironmentName } from '../src/core/tools/environment.js';
+import { createOwnedDirectory, createSandbox, credentialHardening, credentialLocations, pipelineSeatbeltProfile, recoverWindowsProfile } from '../src/core/sandbox-native/index.js';
 
 const protocol = 1;
 const marker = '.scranton-sandbox-owned';
@@ -74,6 +75,13 @@ function identity(dir) {
   directory(dir);
   const { dev, ino, birthtimeNs } = fileStat(dir);
   requireThat(ino !== 0n, 'ownership', 'Filesystem does not expose a stable directory identity');
+  if (process.platform === 'darwin') {
+    // APFS may move a directory's birthtime back on a valid utimes call.
+    // Bind the root inode to its separately protected allocation marker.
+    const stamp = fileStat(path.join(dir, marker));
+    requireThat(stamp?.isFile() && stamp.nlink === 1n && stamp.ino !== 0n, 'ownership', 'Missing allocation marker');
+    return [dev, ino, stamp.dev, stamp.ino, stamp.birthtimeNs].join(':');
+  }
   return `${dev}:${ino}:${birthtimeNs}`;
 }
 const allocationFile = dir => path.join(path.dirname(dir), `.scranton-sandbox-allocation-${path.basename(dir)}.json`);
@@ -102,7 +110,7 @@ function readRequest(requestFile, request) {
   requireThat(Number.isSafeInteger(deadline) && deadline > 0 && deadline <= 0x7fffffff, 'protocol', 'Invalid deadline_ms');
   requireThat(Array.isArray(argv) && argv.length > 0 && argv.every(arg => typeof arg === 'string' && !arg.includes('\0')), 'protocol', 'Expected a nonempty argv array of strings');
   const keys = object(request.env) ? Object.keys(request.env) : [];
-  requireThat(object(request.env) && keys.every(key => /^[^=\x00-\x1f]+$/.test(key) && typeof request.env[key] === 'string' && !request.env[key].includes('\0') && (!/^NODE_/i.test(key) || /^NODE_ENV$/i.test(key)) && !/^(SCRANTON_|PI_CODING_AGENT_DIR$)|API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION|(?:^|_)AUTH(?:_|$)/i.test(key)) && new Set(keys.map(key => key.toUpperCase())).size === keys.length, 'protocol', 'Invalid payload environment');
+  requireThat(object(request.env) && keys.every(key => /^[^=\x00-\x1f]+$/.test(key) && typeof request.env[key] === 'string' && !request.env[key].includes('\0') && (!/^NODE_/i.test(key) || /^NODE_ENV$/i.test(key)) && !/^(SCRANTON_|PI_CODING_AGENT_DIR$)/i.test(key) && !privateEnvironmentName(key)) && new Set(keys.map(key => key.toUpperCase())).size === keys.length, 'protocol', 'Invalid payload environment');
   const root = absolute(request.root), cwd = absolute(request.cwd), parent = absolute(request.temp_parent);
   const receipt = absolute(request.receipt), record = absolute(request.record);
   requireThat(within(root, cwd) && !within(root, parent), 'ownership', 'Cwd must be in the allocated root; private temp parent must be disjoint');
@@ -297,8 +305,30 @@ async function probe(mode, scratch) {
   return result;
 }
 
+function profiles(options) {
+  const mode = options.get('--windows-mode');
+  requireThat(process.platform === 'darwin' && validMode(mode), 'policy', 'Expected a macOS sandbox mode');
+  const worktree = absolute(options.get('--root'));
+  allocated(worktree);
+  const control = directory(absolute(options.get('--control')));
+  const state = directory(absolute(options.get('--state')));
+  const credentials = credentialLocations({ env });
+  requireThat(!overlaps(worktree, control) && within(state, control) && state !== path.parse(state).root &&
+    credentials.every(p => !overlaps(p, worktree) && !overlaps(p, control)), 'ownership', 'Invalid workspace or control path');
+  // Give the packaged interpreter read access only to its own distribution.
+  const contents = path.dirname(path.dirname(process.execPath));
+  const bundled = process.execPath.endsWith('.app/Contents/MacOS/scranton-node');
+  const python = bundled ? path.join(contents, 'Resources/app/engine-runtime/python') : null;
+  if (python) directory(python);
+  const policy = network => pipelineSeatbeltProfile({
+    worktree, control, state, network, credentials, python, node: bundled ? process.execPath : null
+  });
+  return { check: policy(false), setup: mode === 'low' ? policy(true) : null };
+}
+
 function flags(verb, args) {
-  const required = ({ probe: ['--windows-mode', '--scratch'], allocate: ['--path'], exec: ['--request'], recover: ['--record'] })[verb];
+  const required = ({ seatbelt: ['--windows-mode', '--root', '--control', '--state'],
+    probe: ['--windows-mode', '--scratch'], allocate: ['--path'], exec: ['--request'], recover: ['--record'] })[verb];
   requireThat(Array.isArray(required) && args.length === (required.length + 1) * 2, 'protocol', 'Invalid verb or flags');
   const options = new Map();
   for (let i = 0; i < args.length; i += 2) {
@@ -314,6 +344,7 @@ try {
   const [verb, ...args] = process.argv.slice(2);
   const options = flags(verb, args);
   switch (verb) {
+    case 'seatbelt': out(profiles(options)); break;
     case 'probe': {
       const mode = options.get('--windows-mode');
       requireThat(validMode(mode), 'protocol', 'Invalid Windows mode');

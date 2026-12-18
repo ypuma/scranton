@@ -33,28 +33,61 @@ const credentialErrors = {
   SCRANTON_PROVIDER_CONFLICT: [false, 'Provider already exists; check its settings']
 };
 
+// RFC 9110 §10.2.3. Never expose the raw header. A response Date accounts
+// for skew between the provider and a laptop coming out of sleep.
+function httpDate(value) {
+  if (!value || value.length > 40 || !/^(?:\w{3}, \d{2} \w{3} \d{4}|\w{6,9}, \d{2}-\w{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$|^\w{3} \w{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(value)) return;
+  const time = Date.parse(value.endsWith('GMT') ? value : value + ' GMT');
+  if (Number.isFinite(time)) return time;
+}
+
+function retryHint(headers) {
+  const value = headers?.get?.('retry-after')?.trim();
+  if (!value) return;
+  if (/^\d+$/.test(value)) return Math.min(Number.MAX_SAFE_INTEGER, Number(value) * 1000);
+  const target = httpDate(value);
+  if (target !== undefined) return Math.max(0, target - (httpDate(headers.get('date')) ?? Date.now()));
+}
+
+const hardLimits = new Set(['credit_balance_exhausted', 'organization_spend_limit_exceeded', 'project_spend_limit_exceeded',
+  'api_key_spend_limit_exceeded', 'organization_usage_limit_exceeded', 'insufficient_quota', 'enforced_spend_limit_reached']);
+
+async function boundedDiagnostic(body) {
+  if (!body?.getReader) return '';
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = 65536, text = '';
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  // A server can send the status line and never finish its diagnostic.
+  const timer = setTimeout(cancel, 1000);
+  try {
+    while (remaining > 0) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.byteLength;
+    }
+    return text + decoder.decode();
+  } catch { return ''; }
+  finally { clearTimeout(timer); cancel(); reader.releaseLock(); }
+}
+
 export async function httpError(response) {
+  const retryAfterMs = retryHint(response.headers);
   let text = '';
-  if (response.status === 400 && response.body) {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let remaining = 65536;
-    try {
-      while (remaining > 0) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        text += decoder.decode(value.subarray(0, remaining), { stream: true });
-        remaining -= value.byteLength;
-      }
-      text += decoder.decode();
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-  } else await response.body?.cancel();
+  if (response.status === 400 || response.status === 429) text = await boundedDiagnostic(response.body);
+  else if (response.body) void response.body.cancel().catch(() => {});
   const overflow = response.status === 413 || response.status === 400 &&
     /context[_ -](?:length|window)[_ -]exceeded|prompt is too long|input token count exceeds (?:the )?maximum|maximum context length|context window (?:is )?exceeded|(?:tokens|input|prompt)[^\n]{0,80}exceeds?[^\n]{0,40}(?:context (?:window|length)|token limit)|exceed[^\n]{0,40}(?:context window|context length)/i.test(text);
-  let unavailable = false;
-  try { unavailable = JSON.parse(text).error?.code === 'model_not_found'; } catch {}
+  let provider;
+  try { provider = JSON.parse(text).error; } catch {}
+  const specific = typeof provider?.code === 'string' && provider.code && provider.code !== '429' ? provider.code : null;
+  const hard = response.status === 429 &&
+    hardLimits.has(specific ?? provider?.details?.error_code ?? provider?.type);
+  const code = hard ? 'PROVIDER_LIMIT_REACHED' : overflow ? 'CONTEXT_WINDOW_EXCEEDED'
+    : response.status === 400 && provider?.code === 'model_not_found' ? 'MODEL_NOT_AVAILABLE' : undefined;
   return Object.assign(new Error('Provider rejected request'), { status: response.status,
-    ...(overflow ? { code: 'CONTEXT_WINDOW_EXCEEDED' } : unavailable ? { code: 'MODEL_NOT_AVAILABLE' } : {}) });
+    ...(code && { code }), ...(retryAfterMs !== undefined && { retryAfterMs }) });
 }
 
 export function classifyError(error) {
@@ -76,6 +109,8 @@ export function classifyError(error) {
     const [transient, message] = credentialErrors[code];
     return { transient, status, code, message };
   }
+  if (status === 429 && code === 'PROVIDER_LIMIT_REACHED')
+    return { transient: false, status, code, message: 'Provider credit, quota or spend limit reached. Check the account limits before retrying.' };
   if (code === 'MODEL_NOT_AVAILABLE') return { transient: false, status, code, message: 'Model unavailable; select a model offered for your signed-in account or configure an API key with model access' };
   if (code === 'CONTEXT_WINDOW_EXCEEDED') return { transient: false, status, code, message: 'Provider context window exceeded' };
   const transient = status !== null ? status === 408 || status === 429 || status >= 500 && status <= 599
@@ -83,5 +118,7 @@ export function classifyError(error) {
   const message = status !== null ? `Provider request failed (HTTP ${status})`
     : code === 'ABORTED' ? 'Request aborted' : transient ? 'Provider connection failed or timed out'
       : code === 'AUTH_REQUIRED' ? 'Provider credentials are missing or invalid' : 'Provider request or stream is invalid';
-  return { transient, status, code, message };
+  const hint = error?.retryAfterMs;
+  return { transient, status, code, message,
+    ...(transient && status && Number.isSafeInteger(hint) && hint >= 0 && { retryAfterMs: hint }) };
 }

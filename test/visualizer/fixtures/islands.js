@@ -24,6 +24,16 @@ async function dom() {
     const { GlobalRegistrator } = await import(pathToFileURL(path.join(modules, '@happy-dom/global-registrator/lib/index.js')).href);
     GlobalRegistrator.register({ url: 'http://127.0.0.1:1725/', width: 1440, height: 900 });
     happyDocument = globalThis.document;
+    // happy-dom creates a finished promise for every animation, even if nobody
+    // reads it. Observe that specific rejection when a component cancels it.
+    const animation = window.Animation?.prototype;
+    if (animation?.cancel) {
+      const cancel = animation.cancel;
+      animation.cancel = function () {
+        this.finished.catch(error => { if (error.name !== 'AbortError') throw error; });
+        return cancel.call(this);
+      };
+    }
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
     // React's scheduler posts through a MessageChannel; a Node port that listens keeps the test file running
     const Native = globalThis.MessageChannel;

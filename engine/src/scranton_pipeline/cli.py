@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from scranton_pipeline.config import Limits, load_config
-from scranton_pipeline.errors import EngineError, FailureClass
+from scranton_pipeline.errors import EXIT_CODES, EngineError, FailureClass
 from scranton_pipeline.observability import configure_logging
-from scranton_pipeline.runner import EXIT, cancel, resume, start, status_run
 
 
 class Parser(argparse.ArgumentParser):
@@ -59,6 +58,8 @@ def parser() -> argparse.ArgumentParser:
     res.add_argument("--comment", default="")
     res.add_argument("--trust-host", action="store_true")
     res.add_argument("--parent-guard", action="store_true")
+    res.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)
+    res.add_argument("--finish-only", action="store_true", help=argparse.SUPPRESS)
     for name in ("status", "cancel", "score"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--run-dir", type=Path, required=True)
@@ -88,6 +89,8 @@ def parser() -> argparse.ArgumentParser:
     for action in ("status", "learn", "journal", "rollback", "approve", "reject", "disable", "lock", "unlock", "configure"):
         cmd = learning.add_parser(action)
         cmd.add_argument("--library", type=Path, required=True)
+        if action not in {"learn", "journal", "status"}:
+            cmd.add_argument("--expected-revision", type=int)
         if action == "learn":
             cmd.add_argument("--run-dir", type=Path, action="append", default=[])
             cmd.add_argument("--config", type=Path)
@@ -112,12 +115,12 @@ def parser() -> argparse.ArgumentParser:
 
 
 def skills_command(args: argparse.Namespace) -> dict[str, Any]:
-    from scranton_pipeline.skills import assess, store
-    from scranton_pipeline.skills.learn import run_learning
+    from scranton_pipeline.skills import assess, history, store
     from scranton_pipeline.skills.model import Library
     library_dir: Path = args.library
     action = args.skills_action
     if action == "learn":
+        from scranton_pipeline.skills.learn import run_learning
         return run_learning(library_dir, run_dirs=args.run_dir, cfg=load_config(args.config) if args.config else None,
                             learner=args.learner, script=args.learner_script, real_calls=args.real_calls, pack=args.gate,
                             gate_models=args.gate_models, trust_host=args.trust_host, max_seconds=args.max_seconds,
@@ -126,21 +129,34 @@ def skills_command(args: argparse.Namespace) -> dict[str, Any]:
         if args.limit is not None and args.limit < 1:
             raise EngineError(FailureClass.INVALID_INPUT, "usage", "--limit must be positive")
         return {"schema": 1, "journal": store.journal(library_dir, args.limit)}
-    if action == "rollback":
-        store.rollback(library_dir, args.to)
+    library: Library
+    expected = getattr(args, "expected_revision", None)
+    if expected is not None and expected < 0:
+        raise EngineError(FailureClass.INVALID_INPUT, "usage", "--expected-revision must be non-negative")
+    if action == "status":
+        library = store.load(library_dir)
+    elif action == "rollback":
+        library = store.rollback(library_dir, args.to, expected_revision=expected)
     elif action == "configure":
-        store.configure(library_dir, args.mode)
-    elif action != "status":
-        getattr(store, action)(library_dir, args.id)
-    library: Library = store.load(library_dir)
-    records = store.records(library_dir) if library_dir.exists() else []
-    from scranton_pipeline.observability import _rows
+        library = store.configure(library_dir, args.mode, expected_revision=expected)
+    else:
+        library = getattr(store, action)(library_dir, args.id, expected_revision=expected)
+    try:
+        records = store.records(library_dir) if library_dir.exists() else []
+        report: dict[str, Any] = {"experience": len(records),
+                                  "gaps": assess.gaps(library, records, rejected=store.rejections(library_dir))}
+    except Exception:  # A refresh failure cannot undo an operator decision
+        if action == "status":
+            raise
+        report = {"experience": None, "gaps": None,
+                  "warning": "Decision saved. The skill evidence could not be refreshed."}
+    if action != "status" and history.pending_revision(library_dir, library.revision):
+        report["warning"] = (report.get("warning", "") + " Decision saved. Skill history sync is pending.").strip()
     return {"schema": 1, "revision": library.revision, "mode": library.settings.mode,
             "counts": {k: sum(s.status == k for s in library.skills) for k in ("proposed", "trial", "active", "retired")},
-            "experience": len(records),
+            **report,
             "skills": [s.model_dump(mode="json", include={"id", "status", "situation", "measured_in", "signal", "title", "body", "goal", "locked", "supersedes", "reason", "evidence"})
-                       for s in library.skills],
-            "gaps": assess.gaps(library, records, rejected=_rows(library_dir / "rejected.jsonl"))}
+                       for s in library.skills]}
 
 
 def graph_text() -> str:
@@ -157,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser().parse_args(argv)
         command = args.command
+        # The desktop uses version to check the full runtime. Keep that probe
+        # honest without starting LangGraph for library and detection requests.
+        if command in {"version", "run", "resume", "status", "cancel", "demo"}:
+            from scranton_pipeline.runner import cancel, resume, start, status_run
         result: Any
         if command in {"eval", "evolve"}:
             from scranton_pipeline.evals.evaluate import (
@@ -184,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             result = skills_command(args)
             print(json.dumps(result))
             # A cycle stopped by its parent guard is unfinished, like a suspended run.
-            return EXIT["suspended"] if result.get("skipped") == "stopped" else 0
+            return EXIT_CODES["suspended"] if result.get("skipped") == "stopped" else 0
         if command == "sandbox":
             from scranton_pipeline.tools.sandbox import build_image, check_image, sweep_expired
             if args.sandbox_action == "build":
@@ -241,14 +261,16 @@ def main(argv: list[str] | None = None) -> int:
                            trust_host=args.trust_host, guarded=args.parent_guard, history_file=args.history_file)
         elif command == "resume":
             result = resume(args.run_dir, gate=args.gate, decision=args.decision, digest=args.digest,
-                            comment=args.comment, trust_host=args.trust_host, guarded=args.parent_guard)
+                            comment=args.comment, trust_host=args.trust_host, guarded=args.parent_guard,
+                            finish_only=args.finish_only, local_only=args.local_only)
         elif command == "cancel":
             result = cancel(args.run_dir, guarded=args.parent_guard)
         else:
             result = status_run(args.run_dir)
         if hasattr(result, "model_dump"):
-            print(json.dumps(result.model_dump(mode="json", by_alias=True)))
-            return EXIT[result.status]
+            from scranton_pipeline.public_records import public_status
+            print(json.dumps(public_status(result)))
+            return EXIT_CODES[result.status]
         print(json.dumps(result))
         return 0
     except (EngineError, OSError, ValueError) as exc:

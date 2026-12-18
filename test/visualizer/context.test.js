@@ -290,7 +290,7 @@ function stubBudget(settings, model, used) {
   return { tokens, used, ...rule, source: own ? 'model' : 'project', capped };
 }
 
-function harness({ nav = NAV(), answers = {}, held = [], late = [], reject = [], plannerModel } = {}) {
+function harness({ revision, nav = NAV(), answers = {}, held = [], late = [], reject = [], plannerModel } = {}) {
   const page$ = installDom();
   page$('context-line').isConnected = true;
   const requests = [];
@@ -314,7 +314,7 @@ function harness({ nav = NAV(), answers = {}, held = [], late = [], reject = [],
       server.models = models;
     }
   };
-  const reply = (code, body) => ({ ok: code < 300, status: code, json: async () => structuredClone(body) });
+  const reply = (code, body) => ({ ok: code >= 200 && code < 300, status: code, headers: new Headers(revision ? { 'X-Scranton-Notes-Revision': revision } : {}), json: async () => structuredClone(body) });
   globalThis.fetch = (url, opts = {}) => {
     const m = /^\/api\/projects\/([a-z0-9-]+)(?:\/chats\/([^/?]+))?\/context(?:\/([a-z]+))?(?:\?(.*))?$/.exec(url);
     const key = m[2] ? `${m[2]}:${m[3] ?? 'get'}` : `project:${m[3] ?? 'get'}`;
@@ -962,7 +962,7 @@ test('wording: a reset also hides this chat from the other chats; notes reach th
   const view = drawer();
   const hint = /id="context-notes-hint">\s*([^<]*?)\s*</.exec(view)[1];
   // a v2 pack cuts notes that do not fit in half of the budget (context-budget-contract I3)
-  assert.equal(hint, 'The Team planner gets them in full while they fit in half of its budget, below the request it comes with; other roles and Pipeline chats get a shortened copy. Empty clears them.');
+  assert.equal(hint, 'The Team planner receives the full notes when they fit in half its budget. Other roles and Pipeline chats get a shorter copy. Save empty notes to clear them.');
   assert.match(view, /<TextArea id="context-notes"[^>]*htmlMaxLength=\{16000\}/);
   assert.equal(notesCount(''), '0 / 16,000 · ≈0 tokens');
 });
@@ -1031,59 +1031,34 @@ test('a second click while a change is on its way sends one request only', async
   assert.equal(h.$('context-reset').disabled, false, 'and nothing is left waiting');
 });
 
-test('closing while a notes save is on its way: no older read overwrites the saved notes, and a failure is not lost', async () => {
-  const h = harness({ held: ['project:notes'] });
-  await h.scope('a');
-  await h.open();
-  h.$('context-notes').value = 'Use spaces.';
-  await h.$('context-notes').fire('input');
-  h.$('context-project').fire('submit');
-  await h.tick();
-  await h.close.fire('click');
-  assert.equal(h.confirms.at(-1).title, 'Discard notes changes?');
-  h.confirms.at(-1).action();
-  assert.equal(h.$('context-dialog').open, false);
-  // opened again before the save answered: a read now could carry the notes from before the save
-  h.late.push('project:get');
-  await h.open();
-  await h.release('project:notes');
-  await h.release('project:get');
-  assert.equal(h.$('context-notes').value, 'Use spaces.', 'the notes the server saved');
-  assert.equal(h.$('context-notes').disabled, false);
-
-  const f = harness({ held: ['project:notes'], answers: { 'project:notes': [500, { error: 'disk full' }] } });
-  await f.scope('a');
-  await f.open();
-  f.$('context-notes').value = 'Use spaces.';
-  await f.$('context-notes').fire('input');
-  f.$('context-project').fire('submit');
-  await f.tick();
-  await f.close.fire('click');
-  f.confirms.at(-1).action();
-  await f.release('project:notes');
-  await f.open();
-  assert.equal(f.$('context-notes-error').textContent, 'disk full', 'the failure is still shown after the drawer opened again');
-  assert.equal(f.$('context-notes-error').hidden, false);
-  assert.equal(f.$('context-notes').value, 'Use tabs.', 'the editor shows what is saved');
-  assert.equal(f.$('context-notes').disabled, false);
-
-  // opened again before the failure answered: the read it skipped is made up for
-  const g = harness({ held: ['project:notes'], answers: { 'project:notes': [500, { error: 'disk full' }] } });
-  await g.scope('a');
-  await g.open();
-  g.$('context-notes').value = 'Use spaces.';
-  await g.$('context-notes').fire('input');
-  g.$('context-project').fire('submit');
-  await g.tick();
-  await g.close.fire('click');
-  g.confirms.at(-1).action();
-  await g.open();
-  assert.equal(g.$('context-notes').disabled, true, 'nothing to edit until the save answered');
-  await g.release('project:notes');
-  await g.tick();
-  assert.equal(g.$('context-notes-error').textContent, 'disk full');
-  assert.equal(g.$('context-notes').value, 'Use tabs.');
-  assert.equal(g.$('context-notes').disabled, false);
+test('Close waits for a submitted save and keeps failed drafts editable', async () => {
+  for (const failed of [false, true]) {
+    const answers = failed ? { 'project:notes': [500, { error: 'disk full' }] } : {};
+    const h = harness({ held: ['project:notes'], answers });
+    await h.scope('a');
+    await h.open();
+    h.$('context-notes').value = 'Use spaces.';
+    await h.$('context-notes').fire('input');
+    const save = h.$('context-project').fire('submit');
+    await h.tick();
+    await h.close.fire('click');
+    assert.equal(h.confirms.length, 0, 'Discard cannot cancel an in-flight POST');
+    assert.equal(h.$('context-dialog').open, true);
+    assert.equal(h.$('context-notes').disabled, true);
+    h.panel.store.undoNotes();
+    assert.equal(h.$('context-notes').value, 'Use spaces.');
+    await h.release('project:notes');
+    await save;
+    assert.equal(h.$('context-dialog').open, failed);
+    if (failed) {
+      assert.equal(h.$('context-notes-error').textContent, 'disk full');
+      assert.equal(h.$('context-notes-error').hidden, false);
+      assert.equal(h.$('context-notes-save').disabled, false);
+      assert.equal(h.server.notes, 'Use tabs.');
+    } else await h.open();
+    assert.equal(h.$('context-notes').value, 'Use spaces.');
+    assert.equal(h.$('context-notes').disabled, false);
+  }
 });
 
 test('a failed notes or sharing change while a re-read of the chat is on its way: the chat document is read again', async () => {
@@ -1488,4 +1463,204 @@ test('AGENTS.md markup: a quiet line and a disclosure in the Project section, bo
   assert.match(project, /\{c\.instructions && <Text type="supporting" display="block" id="context-instructions">\{c\.instructions\}<\/Text>\}/);
   assert.match(project, /\{c\.instructionsPaths && \(\s*<Collapsible id="context-instructions-nested" defaultIsOpen=\{false\}/);
   assert.match(project, /id="context-instructions-paths" tabIndex=\{0\} aria-label="AGENTS\.md files in subfolders"/);
+});
+
+test('project drafts survive navigation and stale confirmations cannot close a new chat', async () => {
+  const h = harness();
+  const s = h.panel.store;
+  await h.scope();
+  await h.open();
+  s.setNotes('Unfinished notes');
+  s.setBudget('value', '20');
+  s.requestClose();
+  const discard = h.confirms.at(-1).action;
+  s.setScope({ project: 'away', chat: 'a' });
+  assert.equal(s.snapshot().open, false);
+  await h.tick();
+  await h.open();
+  assert.equal(s.snapshot().content.notes.value, 'Use tabs.');
+  assert.equal(s.snapshot().content.budget.value, '10');
+  await h.scope('b');
+  await h.open();
+  discard();
+  assert.equal(s.snapshot().open, true);
+  assert.equal(s.snapshot().content.notes.value, 'Unfinished notes');
+  assert.equal(s.snapshot().content.budget.value, '20');
+  s.requestClose();
+  h.confirms.at(-1).action();
+  await h.scope();
+  await h.open();
+  assert.equal(s.snapshot().content.notes.value, 'Use tabs.');
+  assert.equal(s.snapshot().content.budget.value, '10');
+});
+
+test('both drafts show the saved versions when they change, and require a decision before another save', async () => {
+  const revision = 'a'.repeat(64);
+  const h = harness({ revision }), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  s.setNotes('Keep mine');
+  s.setBudget('value', '18');
+  h.server.notes = 'Saved in another window';
+  h.server.budget = { mode: 'tokens', value: 5000 };
+  await s.refresh();
+  const { notes, budget } = s.snapshot().content;
+  assert.equal(notes.value, 'Keep mine');
+  assert.equal(notes.conflict.saved, h.server.notes);
+  assert.equal(notes.saveDisabled, true);
+  assert.equal(budget.value, '18');
+  assert.match(budget.conflict.saved, /5,000/);
+  assert.equal(budget.saveDisabled, true);
+  await s.saveNotes();
+  await s.saveBudget();
+  await s.resetBudget();
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 0);
+  s.undoNotes();
+  assert.equal(s.snapshot().content.notes.value, h.server.notes);
+  s.keepBudget();
+  await s.saveBudget();
+  const posts = h.requests.filter((r) => r.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body.expected, { budget: { mode: 'tokens', value: 5000 }, models: { [MODEL]: null } });
+  assert.deepEqual(h.server.budget, { mode: 'percent', value: 18 });
+});
+
+test('a stale notes save re-reads both documents and preserves the draft instead of retrying automatically', async () => {
+  const answers = {}, revision = '9'.repeat(64), h = harness({ answers, revision }), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  h.server.notes = 'From elsewhere';
+  answers['project:notes'] = [409, { error: 'Context changed' }];
+  s.setNotes('mine');
+  await s.saveNotes();
+  await h.tick();
+  assert.equal(h.requests.find((r) => r.key === 'project:notes').body.expected, revision);
+  assert.equal(s.snapshot().content.notes.conflict.saved, h.server.notes);
+  s.keepNotes();
+  assert.equal(s.snapshot().content.notes.conflict, null);
+  delete answers['project:notes'];
+  await s.saveNotes();
+  assert.equal(h.server.notes, 'mine');
+  assert.equal(s.snapshot().foot, '');
+});
+
+test('a model-only draft never silently transfers to a different recipient', async () => {
+  const h = harness(), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  s.setBudget('only', true);
+  s.setBudget('value', '19');
+  h.server.chats.b.model = { id: 'another/recipient', window: 200000, known: true };
+  await h.scope('b');
+  await h.open();
+  assert.match(s.snapshot().content.budget.conflict.message, /claude-sonnet/);
+  await s.saveBudget();
+  assert.deepEqual(h.server.models, {});
+  await h.scope('a');
+  await h.open();
+  assert.equal(s.snapshot().content.budget.conflict, null);
+  assert.equal(s.snapshot().content.budget.value, '19');
+  await s.saveBudget();
+  assert.deepEqual(h.server.models, { [MODEL]: { mode: 'percent', value: 19 } });
+});
+
+test('returning before a save settles keeps the project editor locked, then reconciles the draft', async () => {
+  const h = harness({ held: ['project:notes'] }), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  s.setNotes('not lost');
+  const save = s.saveNotes();
+  await h.scope('b');
+  await h.open();
+  assert.equal(s.snapshot().content.notes.disabled, true);
+  await h.release('project:notes');
+  await save;
+  assert.equal(s.snapshot().content.notes.disabled, false);
+  assert.equal(s.snapshot().content.notes.value, 'not lost');
+  assert.equal(s.snapshot().foot, '');
+});
+
+test('a budget rebase preserves unrelated overrides until the author explicitly removes one', async () => {
+  for (const [sourceOnly, moved, remove] of [[false, true, false], [false, false, false], [true, true, false], [false, true, true]]) {
+    const h = harness(), s = h.panel.store;
+    const target = moved ? 'provider/new' : MODEL;
+    const rule = { mode: 'percent', value: 31 };
+    if (remove) h.server.models = { [MODEL]: rule };
+    await h.scope();
+    await h.open();
+    s.setBudget('only', sourceOnly);
+    s.setBudget('value', '20');
+    h.server.models = { ...h.server.models, [target]: rule };
+    if (moved) {
+      h.server.chats.b.model = { id: target, window: 200000, known: true };
+      await h.scope('b');
+      await h.open();
+    } else await s.refresh();
+    assert.ok(s.snapshot().content.budget.conflict);
+    s.keepBudget();
+    await s.saveBudget();
+    const update = h.requests.find((r) => r.key === 'project:settings');
+    const changed = { mode: 'percent', value: 20 };
+    assert.deepEqual(update.body, sourceOnly ? { models: { [target]: changed } } : { budget: changed });
+    if (remove) assert.deepEqual(h.server.models[MODEL], rule);
+    if (!sourceOnly) assert.deepEqual(h.server.models[target], rule);
+  }
+});
+
+test('a failed post-reset planner refresh blocks all budget actions until the picked recipient returns', async () => {
+  const answers = {}, pick = { provider: 'openai', model: 'gpt-5' };
+  const h = harness({ nav: PIPE_NAV(), plannerModel: () => pick, answers }), s = h.panel.store;
+  h.server.chats.a = pipeDoc();
+  await h.scope();
+  await h.open();
+  s.toggleReset();
+  answers['a:get'] = [500, { error: 'refresh failed' }];
+  await s.confirmReset();
+  await h.tick();
+  assert.equal(s.snapshot().content.budget.disabled, true);
+  s.setBudget('value', '20');
+  await s.saveBudget();
+  await s.resetBudget();
+  assert.ok(!h.requests.some((r) => r.key === 'project:settings'));
+  delete answers['a:get'];
+  await s.refresh();
+  assert.equal(s.snapshot().content.budget.disabled, false);
+  assert.match(s.snapshot().content.budget.onlyLabel, /openai\/gpt-5/);
+});
+
+test('a failed sharing change remains visible across project switches until retried', async () => {
+  const answers = { 'project:settings': [503, { error: 'sharing unavailable' }] };
+  const h = harness({ held: ['project:settings'], answers }), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  const post = s.setCross(false);
+  s.setScope({ project: 'away', chat: 'a' });
+  await h.release('project:settings');
+  await post;
+  await h.open();
+  assert.equal(s.snapshot().content.cross.status.text, '');
+  await h.scope('b');
+  await h.open();
+  assert.equal(s.snapshot().content.cross.checked, true);
+  assert.match(s.snapshot().content.cross.status.text, /sharing unavailable/);
+  h.held.length = 0;
+  delete answers['project:settings'];
+  await s.setCross(false);
+  assert.equal(s.snapshot().content.cross.checked, false);
+  assert.doesNotMatch(s.snapshot().content.cross.status.text, /unavailable/);
+});
+
+test('a lost response after saving notes reconciles the saved value and removes the error', async () => {
+  const h = harness({ held: ['project:notes'], answers: { 'project:notes': [0, null] } }), s = h.panel.store;
+  await h.scope();
+  await h.open();
+  s.setNotes('already written');
+  const post = s.saveNotes();
+  h.server.notes = 'already written';
+  await h.release('project:notes');
+  await post;
+  await h.tick();
+  assert.equal(s.snapshot().content.notes.error, '');
+  assert.equal(s.snapshot().content.notes.saveDisabled, true);
+  assert.equal(s.snapshot().foot, '');
 });

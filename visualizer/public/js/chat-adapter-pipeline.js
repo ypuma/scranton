@@ -39,8 +39,10 @@ const role = (id) => (Object.hasOwn(ROLE, id) ? ROLE[id] : { id: cleanLine(id, 6
 const gateOf = (v) => (v === 'delivery' ? 'delivery' : 'plan');
 const digestOf = (v) => (typeof v === 'string' ? v : '');
 
-function prompt(gate, revision) {
-  if (gate === 'delivery') return 'The changes are ready. Apply them to the project folder, or keep them as a patch?';
+function prompt(gate, revision, simulated) {
+  if (gate === 'delivery') return simulated
+    ? 'Apply the changes to the sample folder, or keep them as a patch?'
+    : 'The changes are ready. Apply them to the project folder, or keep them as a patch?';
   return revision > 0 ? `The revised plan (revision ${revision}) waits for your approval.` : 'The plan waits for your approval.';
 }
 
@@ -48,11 +50,11 @@ function prompt(gate, revision) {
 function outcome(status, s, citations) {
   const took = Date.parse(s?.updatedAt ?? '') - Date.parse(s?.createdAt ?? '');
   const p = s?.progress;
-  const u = s?.usage;
+  const u = s?.simulated ? null : s?.usage;
   const cited = names(citations);
   const more = cited.length - CITATIONS_SHOWN;
   return [
-    RUN_STATUS[status]?.label ?? '',
+    s?.simulated ? 'Demo' : '', RUN_STATUS[status]?.label ?? '',
     p?.stepCount && p.stepsDone !== null && p.stepsDone !== undefined ? `${Math.min(p.stepsDone, p.stepCount)}/${p.stepCount} steps` : '',
     u?.calls ? `${formatTokens(u.inputTokens + u.outputTokens)} tokens` : '',
     typeof u?.cost === 'number' ? formatCost(u.cost) : '',
@@ -75,7 +77,7 @@ function endText(status, s) {
   const lines = [`Pipeline ${RUN_STATUS[status].label.toLowerCase()}.`];
   if (s?.failure?.message) lines.push(`Reason: ${s.failure.message}`);
   if (s?.checks?.length) lines.push(`Checks: ${s.checks.map((c) => `${c.id} ${c.status.replace(/_/g, ' ')}`).join(', ')}.`);
-  if (s?.delivery?.applied === true) lines.push('Delivery: applied to the project folder.');
+  if (s?.delivery?.applied === true) lines.push(s.simulated ? 'Applied to the sample folder.' : 'Delivery: applied to the project folder.');
   else if (s?.delivery?.applied === false) lines.push(s.deliveryMode === 'patch' ? 'Delivery: patch only.' : 'Delivery: not applied.');
   return lines.join('\n');
 }
@@ -89,6 +91,16 @@ const request = (runId, task, at) => {
   const body = cleanText(task, REQUEST_TEXT_MAX);
   return body.text.trim() ? [{ id: `${runId}:req`, runId, kind: 'request', ts: at ?? '', who: YOU, ...body }] : [];
 };
+
+const questionId = (runId, gate, digest) => runId + ':gate:' + gate + ':' + digest;
+
+// The short digest is for display only. In mixed chats or after a replan a
+// question can open only the exact pending gate of the current run.
+export function currentQuestion(entry, run) {
+  const pending = run?.status?.pending;
+  return Boolean(pending && run.status.status === 'awaiting_approval' && entry.runId === run.runId
+    && entry.kind === 'question' && entry.tone === 'warn' && entry.id === questionId(run.runId, pending.gate, pending.digest));
+}
 
 // One run from its run document, in the order things happened.
 function detail(run, row) {
@@ -198,13 +210,13 @@ function detail(run, row) {
       case 'gate_waiting': {
         const gate = gateOf(d.gate);
         const digest = digestOf(d.digest);
-        const id = `${runId}:gate:${gate}:${digest.slice(0, 12) || e.seq}`;
+        const id = questionId(runId, gate, digest || e.seq);
         if (gate === 'delivery' && delivering < 0) delivering = out.length;
         if (asked) asked.entry.tone = null;
         // a run resumed at a gate asks the same thing again: one question, not two
         asked = questions.get(id) ?? null;
         if (!asked) {
-          asked = { digest, entry: { id, runId, kind: 'question', ts: ts(e), who: GATE, context: digest ? `digest ${digest.slice(0, 12)}` : '', text: prompt(gate, revision), tone: 'warn' } };
+          asked = { digest, entry: { id, runId, kind: 'question', ts: ts(e), who: GATE, context: digest ? `digest ${digest.slice(0, 12)}` : '', text: prompt(gate, revision, s?.simulated), tone: 'warn' } };
           questions.set(id, asked);
           out.push(asked.entry);
         }
@@ -220,7 +232,8 @@ function detail(run, row) {
         asked = null;
         // a policy can decide the plan gate; that is no human turn
         if (d.by && d.by !== 'human') line(e, 'gate', cleanLine(`${gate === 'plan' ? 'Plan' : 'Delivery'} ${approve ? 'approved' : 'rejected'} by ${d.by}`, 120), approve ? 'ok' : 'warn');
-        else out.push({ id: `${runId}:dec:${gate}:${e.seq}`, runId, kind: 'human', ts: ts(e), who: YOU, text: DECIDED[gate][approve ? 'approve' : 'reject'], tone: approve ? 'ok' : 'warn' });
+        else out.push({ id: `${runId}:dec:${gate}:${e.seq}`, runId, kind: 'human', ts: ts(e), who: YOU, text: gate === 'delivery' && approve && s?.simulated
+          ? 'You chose Apply to the sample folder' : DECIDED[gate][approve ? 'approve' : 'reject'], tone: approve ? 'ok' : 'warn' });
         break;
       }
 
@@ -244,15 +257,15 @@ function detail(run, row) {
   // the status is newer than any event the page holds: it says whether a gate still waits, and for what
   const pending = s?.status === 'awaiting_approval' ? s.pending : null;
   const status = s?.status ?? finished ?? row?.status ?? null;
-  if (asked && (s || finished) && asked.digest !== pending?.digest) asked.entry.tone = null;
-  if (pending && asked?.digest !== pending.digest) {
-    const id = `${runId}:gate:${pending.gate}:${pending.digest.slice(0, 12)}`;
+  const id = pending && questionId(runId, pending.gate, pending.digest);
+  if (asked && (s || finished) && asked.entry.id !== id) asked.entry.tone = null;
+  if (pending && asked?.entry.id !== id) {
     if (pending.gate === 'delivery' && delivering < 0) delivering = out.length;
     if (questions.has(id)) questions.get(id).entry.tone = 'warn';
     else {
       out.push({
         id, runId, kind: 'question', ts: s.updatedAt ?? '', who: GATE, context: `digest ${pending.digest.slice(0, 12)}`,
-        text: prompt(pending.gate, pending.revision ?? revision), tone: 'warn',
+        text: prompt(pending.gate, pending.revision ?? revision, s?.simulated), tone: 'warn',
       });
     }
   }

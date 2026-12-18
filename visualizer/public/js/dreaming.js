@@ -100,6 +100,7 @@ function parseSignals(v) {
 export function parseDreaming(doc, projectId) {
   const d = obj(doc);
   if (!d || d.v !== 1 || d.projectId !== projectId) return null;
+  if (d.revision !== undefined && (typeof d.revision !== 'string' || !HASH_RE.test(d.revision))) return null;
   const c = obj(d.counts) ?? {};
   const byName = new Map(arr(d.phases, 8).map(obj).filter((p) => p && PHASES.includes(p.name)).map((p) => [p.name, p]));
   const replay = obj(d.replay) ?? {};
@@ -113,6 +114,12 @@ export function parseDreaming(doc, projectId) {
     lastSweepAt: iso(d.lastSweepAt),
     nextSweepAt: iso(d.nextSweepAt),
     canRollback: d.canRollback === true,
+    revision: d.revision ?? null,
+    undo: parseUndo(d.undo),
+    cleanupWarning: str(d.cleanupWarning),
+    staleProposal: d.staleProposal === true,
+    reflectionFull: d.reflectionFull === true,
+    cancelRequested: d.cancelRequested === true,
     counts: { episodes: count(c.episodes), candidates: count(c.candidates), promoted: count(c.promoted), worlds: count(c.worlds) },
     phases: PHASES.map((name) => {
       const p = byName.get(name);
@@ -331,6 +338,7 @@ export function recommendationText(r, applyPolicy) {
   const what = `${ENGINE_LABEL[r.engine]}, ${cohortLabel(r.cohort)}: retry limit ${r.baselineCap} could be ${r.cap}.`;
   if (!applyPolicy) return `${what} Not applied: applying recommendations is off.`;
   if (!r.cohort) return `${what} Not applied: no check recipe cohort was reported, so no run can match it.`;
+  if (r.engine === 'team') return `${what} This result is historical only. Team follows its progress, token budget and configured safety cap.`;
   // the server applies it only to an exact engine + configured limit + cohort match whose sources still verify
   return `${what} Applying recommendations is on, so a new ${ENGINE_LABEL[r.engine]} run may start with ${r.cap}, but only if its configured limit is ${r.baselineCap}, its check recipe matches this cohort and the recorded sources still verify; otherwise it keeps its own limit. It never raises a limit.`;
 }
@@ -396,6 +404,7 @@ export function proposeBlock(d, { catalog, choice, generating = false } = {}) {
   if (generating || r?.state === 'running') return 'A proposal is being generated.';
   if (r?.proposal) return 'Apply or reject the pending proposal first.';
   if (d.state === 'busy') return 'Waits until the project is idle.';
+  if (d.reflectionFull) return 'This project has reached its limit of 64 saved reflection attempts.';
   if (catalog === undefined) return 'Loading the model list...';
   if (!catalog) return 'The model list is not available, so no model can be chosen. It needs the control API.';
   if (!choice) return 'Choose a model under Settings first. There is no default model.';
@@ -405,7 +414,7 @@ export function proposeBlock(d, { catalog, choice, generating = false } = {}) {
 
 // The server keeps a fingerprint of each input it sent and does not report it, so this page cannot tell whether
 // another attempt would be refused; it can only say what happens if so.
-export const ATTEMPTED_NOTE = 'If the recent runs have not changed since the last attempt, the server refuses a new one before contacting the provider, so nothing is charged. After a failed or cancelled attempt, one retry of the same runs is allowed.';
+export const ATTEMPTED_NOTE = 'If the recent runs have not changed since the last attempt, the server refuses a new one before contacting the provider, so nothing is charged. After a failure or cancellation, you can retry once. Automatic reflection only sends new input.';
 export const ATTEMPTED_ERROR = 'Refused before sending: these recent runs were already sent (a failed attempt allows only one retry). A new proposal needs new run activity in this project. Nothing was sent or charged.';
 
 export function disclosure({ tokens = TOKENS_DEFAULT, timeout = TIMEOUT_DEFAULT } = {}) {
@@ -418,9 +427,9 @@ export const proposeConfirm = (name, choice, limits) => ({
   ok: 'Generate',
 });
 
-export const applyConfirm = (name, count) => ({
+export const applyConfirm = (name, count, omitted = false) => ({
   title: 'Apply this proposal?',
-  detail: `Applies ${count} ${count === 1 ? 'change' : 'changes'} to the accepted notes of ${name}. New Team and Pipeline runs get accepted notes in their starting context as advisory history, not as instructions or evidence. A quote shows where a note came from; it does not prove the note is true.`,
+  detail: `${omitted ? 'Some suggestions were omitted. Only the changes shown will be applied. ' : ''}Applies ${count} ${count === 1 ? 'change' : 'changes'} to the accepted notes of ${name}. New Team and Pipeline runs get accepted notes in their starting context as advisory history, not as instructions or evidence. A quote shows where a note came from; it does not prove the note is true.`,
   ok: 'Apply',
 });
 
@@ -430,7 +439,36 @@ export const rejectConfirm = (name) => ({
   ok: 'Reject',
 });
 
-export const rollbackConfirm = (name) => ({
+function parseUndo(value) {
+  if (!obj(value)) return null;
+  const settings = obj(value.settings) ?? {}, patch = {};
+  for (const key of ['enabled', 'applyPolicy', 'reflectionEnabled']) if (typeof settings[key] === 'boolean') patch[key] = settings[key];
+  for (const key of ['intervalMinutes', 'reflectionMaxOutputTokens', 'reflectionTimeoutSeconds']) if (Number.isSafeInteger(settings[key])) patch[key] = settings[key];
+  if (settings.reflectionModel === null || modelRef(settings.reflectionModel)) patch.reflectionModel = str(settings.reflectionModel, 240) || null;
+  return { settings: patch, episodes: count(value.episodes), historyChanged: value.historyChanged === true,
+    restored: lines(value.restored, 16), removed: lines(value.removed, 16), discardsProposal: value.discardsProposal === true };
+}
+
+export function rollbackConfirm(name, saved) {
+  const undo = saved?.undo;
+  if (!undo) return legacyRollback(name);
+  const next = { ...saved, ...undo.settings };
+  const labels = { enabled: 'Automatic sweeps', reflectionEnabled: 'Automatic proposals', applyPolicy: 'Pipeline retry limits', intervalMinutes: 'Sweep interval in minutes',
+    reflectionModel: 'Model', reflectionMaxOutputTokens: 'Output tokens', reflectionTimeoutSeconds: 'Time limit in seconds' };
+  const parts = [`Undo the latest saved change in ${name}.`];
+  for (const [k, v] of Object.entries(undo.settings)) parts.push(labels[k] + ' will be ' + (v === true ? 'on' : v === false ? 'off' : v ?? 'unset') + '.');
+  if (undo.historyChanged) parts.push(`Restores the snapshot with ${undo.episodes} recorded chains.`);
+  if (undo.restored.length) parts.push('Restores ' + undo.restored.join(', ') + '.');
+  if (undo.removed.length) parts.push('Removes ' + undo.removed.join(', ') + '.');
+  if (undo.discardsProposal) parts.push('This also discards the pending proposal.');
+  if (next.enabled && next.reflectionEnabled && next.reflectionModel) {
+    parts.push('Automatic proposals will be on for ' + next.reflectionModel + '. The provider may charge for these calls.');
+  }
+  parts.push('The diary keeps a record. Existing runs keep their limits and notes.');
+  return { title: 'Roll back the last change?', detail: parts.join(' '), ok: 'Roll back' };
+}
+
+const legacyRollback = (name) => ({
   title: 'Roll back the last change?',
   detail: `Restores the promoted memory, retry recommendations, settings and accepted notes of ${name} as they were before the latest saved sweep, settings change or applied proposal, and discards a pending proposal. Only that one change is undone. The diary keeps a record of it. Runs already going keep their limits and notes.`,
   ok: 'Roll back',
@@ -442,6 +480,7 @@ export function dreamingError(status, data, fallback = '') {
   if (status === 0) return fallback || 'The server did not answer. Is it still running?';
   if (/single/i.test(msg)) return SINGLE_NOTE;
   if (status === 409 && /already attempted/i.test(msg)) return ATTEMPTED_ERROR;
+  if (status === 412) return 'Dreams changed elsewhere. Review the current project before trying again.';
   if (status === 404) return msg && msg !== 'Not found' ? msg : 'This server does not offer Dreams for this project, or the project is gone.';
   if (status === 409) return /busy/i.test(msg) || !msg ? 'Refused: the server reports this project as busy and gave no reason. Try again once it is idle.' : msg;
   return responseError(status, data);

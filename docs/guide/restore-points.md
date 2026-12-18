@@ -8,7 +8,7 @@ Restore affected pre-run files after Team worktree integration, within the backu
 
 Before writing changes back, Team worktree integration saves the original bytes of affected files under `<hive>/restore-points/<runId>/`, including uncommitted originals. This applies with the Scranton sandbox, trusted host, or Docker. Startup prints two lines: whether `.git` was found in the workspace or an ancestor, and the restore-point caveat. This check does not execute Git, read Git configuration, or count uncommitted or untracked files. The final summary prints the exact undo command only while files remain to restore and reports the number of unrestorable files.
 
-The latest **10** points are retained. Originals larger than **16 MiB** are not backed up and cannot be restored even with Force. Only affected, integrated files are backed up, not the whole directory. A fully rolled-back first integration leaves no point. Restore points may contain sensitive original file contents; keep them out of public repositories.
+Scranton retains the latest **10** project restore points. Private Team demos have a separate allowance of ten points, so trying a demo keeps your project backups available. Originals larger than **16 MiB** are not backed up and cannot be restored even with Force. Only affected, integrated files are backed up, not the whole directory. A fully rolled-back first integration leaves no point. Restore points may contain sensitive original file contents; keep them out of public repositories.
 
 **Not covered:** Shared/direct workspace execution, standalone `agent`, and Python Pipeline chats. Shared writes directly to the workspace. A standalone agent in a private worktree leaves its changes there without integration and prints that path when it finishes. Undo does not reset the Git index or history. [External writes](sandbox-and-approvals.md#outside-worktree-access) are also outside undo.
 
@@ -32,7 +32,11 @@ node bin/scranton.js undo --data .scranton-data --project PROJECT-ID --chat CHAT
 node bin/scranton.js undo --data .scranton-data --project PROJECT-ID --chat CHAT-ID --run RUN-ID
 ```
 
-Undo proceeds in reverse order within a Hive. Without `--run`, it selects the newest run with files still to restore. Undo refuses an older point while newer points are open, even with `--force`; the error names the newer run IDs. If newer points remain open because you kept subsequent edits, decide whether to force their undo (overwriting those edits) or leave both points alone.
+Use `--run` to choose a restore point. Without it, Scranton selects the newest point with files still to restore. Undo works backwards through project changes, even with `--force`. The error lists any newer open points you must resolve first.
+
+In a registered chat you can undo a private demo independently. The app verifies the sample folder before allowing this. Use `--data`, `--project` and `--chat` on the CLI for the same check. Standalone `--hive` keeps the original ordering across all points. Earlier demos that wrote into your actual project still count as project changes.
+
+For project changes, open points can protect later edits. If newer points remain open because you kept subsequent edits, decide whether to force their undo (overwriting those edits) or leave both points alone.
 
 Undo restores affected originals to their pre-run state and removes files created by the run. It reports only paths it actually changed. `--list` distinguishes open, partly undone, fully undone, and no-restorable-files points and calls out missing backups. `files` is the total; `undone` counts files already restored or removed; `unrestorable` counts files without usable backups. `remaining` counts restorable files without `undoneAt` or `undoUnrestorable`. Kept `changed` files and temporarily `blocked` files keep a point open. A point is settled when `undoneAt` is set or `remaining:0`, even if the process stopped before writing the final timestamp. Explicit undo fills in that timestamp and still reports unrestorable files on retries. Directories created by the run that cannot be removed cause warnings, not an open point.
 

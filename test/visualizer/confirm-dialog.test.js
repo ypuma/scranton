@@ -64,3 +64,23 @@ test('island: the question, Cancel focused first, OK busy while it runs, the err
   assert.equal(store.snapshot().open, false);
   assert.equal(document.querySelector('#confirm dialog')?.open ?? false, false);
 });
+
+test('a running confirmation cannot be cancelled and a thrown action leaves a retryable question', async () => {
+  const store = createConfirmStore();
+  let reject, runs = 0;
+  store.ask({ title: 'Continue?', action: () => {
+    if (++runs === 1) return new Promise((_, no) => { reject = no; });
+    return {};
+  } });
+  const done = store.accept().catch(() => {});
+  store.cancel();
+  const active = store.snapshot().open;
+  reject(Error('internal operation'));
+  await done;
+  assert.equal(active, true);
+  assert.equal(store.snapshot().busy, false);
+  assert.ok(store.snapshot().error);
+  await store.accept();
+  assert.equal(store.snapshot().open, false);
+  assert.equal(runs, 2);
+});

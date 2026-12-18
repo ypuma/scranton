@@ -260,7 +260,7 @@ def test_probe_private_copy_demonstrates_and_copy_error_is_inconclusive(grounded
     assert criterion[0]["by"] == "probe"
     assert "a + b" in (deps.workspace / "calculator.py").read_text()
     assert repo.head() == head
-    monkeypatch.setattr(grounding.shutil, "copytree", lambda *a, **kw: (_ for _ in ()).throw(OSError("unavailable")))
+    monkeypatch.setattr("scranton_pipeline.tools.workspace.Snapshot.copy_into", lambda *a, **kw: (_ for _ in ()).throw(OSError("unavailable")))
     assert grounding.probe(state, deps, [{"state": "met_not_demonstrated", "checks": ["unit"]}])["status"] == "inconclusive"
 
 
@@ -372,7 +372,7 @@ def test_root_read_is_not_a_violation_but_not_a_file(grounded, path):
 @pytest.mark.parametrize("path", ["../x", "/etc/passwd", "C:/x", "bad\0path", ".env", "/", "\\"])
 @pytest.mark.parametrize("mode", ["enforce", "observe"])
 def test_unsafe_context_is_identified_and_other_requests_survive(grounded, monkeypatch, path, mode):
-    from scranton_pipeline.tools import context
+    from pathlib import Path
     state, deps = grounded
     deps.cfg = deps.cfg.model_copy(update={"grounding": deps.cfg.grounding.model_copy(update={"mode": mode})})
     requests = [ContextRequest(kind="read", path=path), ContextRequest(kind="read", path="calculator.py")]
@@ -383,17 +383,19 @@ def test_unsafe_context_is_identified_and_other_requests_survive(grounded, monke
     assert f'read path={json.dumps(path)}' in detail
     assert "relative path inside the project" in detail and "empty path" in detail and len(detail) <= 200
     assert evaluation.reject(deps) == (mode == "enforce")
-    read = context.read_text
+    # Observe the actual open, including any digest pass. No other path may be opened.
+    read = Path.open
     opened = []
-    def guarded_read(target, cap):
+    def guarded_read(target, *args, **kwargs):
         assert target.is_relative_to(deps.workspace)
         opened.append(target)
-        return read(target, cap)
-    monkeypatch.setattr(context, "read_text", guarded_read)
+        return read(target, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", guarded_read)
     result = fulfil(requests, workspace=deps.workspace, policy=deps.policy(), files=state["workspace"]["files"], limits=deps.cfg.limits, redactor=deps.redactor)
     assert [i.ok for i in result] == [False, True]
     assert result[0].note == detail and not result[0].content
     assert opened == [deps.workspace / "calculator.py"]
+    monkeypatch.setattr(Path, "open", read)
     assert _rows(deps.run_dir / "grounding.jsonl")[-1]["violations"] == evaluation.violations
 
 
@@ -477,3 +479,134 @@ def test_context_link_escape_evaluated_and_not_fulfilled(grounded, monkeypatch, 
     monkeypatch.setattr(context, "read_text", lambda *a: pytest.fail("outside read attempted"))
     item = fulfil([request], workspace=deps.workspace, policy=deps.policy(), files=["link/data.txt"], limits=deps.cfg.limits, redactor=deps.redactor)[0]
     assert not item.ok and item.content == "" and "outside-marker" not in item.note
+
+def test_one_batch_of_new_evidence_flushes_once_and_a_duplicate_flushes_nothing(tmp_path, monkeypatch):
+    sync, calls = os.fsync, []
+
+    def track(fd):
+        calls.append(fd)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    rows = [{"id": f"E-{i:010x}", "path": f"src/mod-{i}.py"} for i in range(40)]
+    register(tmp_path, rows + rows)
+    register(tmp_path, rows)
+    assert _rows(tmp_path / "evidence.jsonl") == rows
+    assert len(calls) == 1
+
+
+def test_a_torn_evidence_batch_can_be_repeated_without_losing_or_duplicating_ids(tmp_path):
+    path = tmp_path / "evidence.jsonl"
+    rows = [{"id": f"E-{i:010x}", "path": "Ångström"} for i in range(3)]
+    payload = b"".join((json.dumps(x, separators=(",", ":")) + "\n").encode() for x in rows)
+    for cut in range(len(payload) + 1):
+        path.write_bytes(payload[:cut])
+        register(tmp_path, rows)
+        assert _rows(path) == rows
+    assert path.read_bytes() == payload
+
+def test_grounding_index_revalidates_across_writers_and_preserves_legacy_sequence(tmp_path):
+    from scranton_pipeline.grounding import GroundingJournal
+    from scranton_pipeline.tools.fs import write_bytes_atomic
+
+    journal = GroundingJournal(tmp_path)
+    log = tmp_path / "grounding.jsonl"
+    log.write_bytes(b'{"seq":888}\n{old damage\n{"type":"settings"}\n')
+    assert journal.append_trace({"type": "first"}) == 3
+    assert append_trace(tmp_path, {"type": "outside"}) == 4
+    assert journal.append_trace({"type": "mine"}) == 5
+    write_bytes_atomic(log, b'{"type":"new"}\n')
+    assert journal.append_trace({"type": "mine"}) == 2
+
+    a, b = {"id": "a", "path": "one"}, {"id": "b"}
+    evidence = tmp_path / "evidence.jsonl"
+    journal.register([a])
+    register(tmp_path, [b])
+    journal.register([a, b])
+    assert _rows(evidence) == [a, b]
+    write_bytes_atomic(evidence, b'{"id":"c"}\n')
+    journal.register([a, b, {"id": "a", "path": "duplicate"}])
+    assert _rows(evidence) == [{"id": "c"}, a, b]
+
+
+def test_an_interrupted_batch_invalidates_the_partial_grounding_index(tmp_path, monkeypatch):
+    from scranton_pipeline import grounding as module
+    from scranton_pipeline.observability import _append
+
+    journal = module.GroundingJournal(tmp_path)
+    evidence = tmp_path / "evidence.jsonl"
+    rows = [{"id": str(i)} for i in range(10)]
+
+    def partial(path, batch):
+        _append(path, batch[0])
+        with path.open("ab") as stream:
+            stream.write(b'{"id":')
+        raise OSError("partial batch")
+
+    journal.register(rows[:2])
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_append_rows", partial)
+        with pytest.raises(OSError):
+            journal.register(rows)
+    journal.register(rows)
+    assert _rows(evidence) == rows
+
+
+def test_a_run_shares_only_a_validated_index_across_its_lanes(grounded, monkeypatch):
+    from dataclasses import replace
+
+    from scranton_pipeline import grounding as module
+    _, deps = grounded
+    reads = []
+    original = module.iter_rows
+
+    def track(path):
+        reads.append(path.name)
+        yield from original(path)
+
+    monkeypatch.setattr(module, "iter_rows", track)
+    lane = replace(deps, lane_suffix="test")
+    for n in range(24):
+        log = (lane if n % 2 else deps).grounding_log
+        log.register([{"id": str(n)}])
+        assert log.append_trace({"type": "output"}) == n + 1
+    assert reads == ["evidence.jsonl", "grounding.jsonl"]
+
+@pytest.mark.parametrize("target,after", [
+    ("criteria_decided", False), ("criteria_decided", True),
+    ("probe_finished", False), ("probe_finished", True),
+    ("receipt", False), ("receipt", True),
+])
+def test_grounding_replay_delivers_the_pair_once_without_repeating_the_probe(grounded, monkeypatch, target, after):
+    state, deps = grounded
+    state["baseline"] = [{"id": "unit", "status": "failed"}]
+    state["checks"] = [{"id": "unit", "status": "passed", "commit": "head"}]
+    called = []
+
+    def probe(*args):
+        called.append(True)
+        return {"status": "demonstrated", "checks": ["unit"]}
+
+    def crash(name, fn, *args, **kwargs):
+        if name == target and not after:
+            raise OSError("interruption")
+        fn(*args, **kwargs)
+        if name == target:
+            raise OSError("interruption")
+
+    monkeypatch.setattr(grounding, "probe", probe)
+    emit, save = deps.events.emit, grounding.write_bytes_atomic
+    with monkeypatch.context() as patch:
+        patch.setattr(deps.events, "emit", lambda name, **data: crash(name, emit, name, **data))
+        patch.setattr(grounding, "write_bytes_atomic", lambda path, data: crash("receipt", save, path, data))
+        with pytest.raises(OSError):
+            grounding.ground(state, deps)
+    grounding.ground(state, deps)
+    grounding.ground(state, deps)
+    assert len(called) == 1
+    trace = _rows(deps.run_dir / "grounding.jsonl")
+    assert len(trace) == 1
+    events = _rows(deps.events.path)
+    assert [r["type"] for r in events] == ["criteria_decided", "probe_finished"]
+    assert events[1]["data"]["checks"] == ["unit"]
+    assert [r["seq"] for r in events] == [1, 2]

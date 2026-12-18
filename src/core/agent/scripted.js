@@ -281,7 +281,12 @@ export async function createAgentScript(value, options) {
     else {
       const rev = `revision for cycle ${cycle} (${kind || 'task'})`;
       const files = milestone === 'm1' ? [['todo.js', TODO_JS(rev)]] : milestone === 'm2' ? [['cli.js', CLI_JS(rev)]] : milestone === 'm3' ? [['test/todo.test.js', TEST_JS(rev)], ['README.md', README_MD(rev)]] : [[`${milestone || 'work'}.md`, `# ${milestone || 'work'}\n\n${rev}\n`]];
-      for (const [path, content] of files) tool('write', { path, content });
+      // A fresh repair session has no previous observations. Exercise the
+      // same read-before-replace path as the real Developer.
+      for (const [path, content] of files) {
+        if (cycle > 1) tool('read', { path });
+        tool('write', { path, content });
+      }
       tool('bash', { command: 'node --test' });
       answer = `Implemented ${milestone || 'the task'} (cycle ${cycle}).\nFiles: ${files.map(([file]) => file).join(', ')}\n${kind === 'feedback' ? 'Applied the human feedback: ' + section('Human feedback').split('\n')[0] : kind === 'bug_report' ? `Fixed the failures from ${roleInSentence('angela')}'s report.` : ''}\nTest command: node --test\n[TASK_COMPLETE]`;
     }
@@ -304,7 +309,16 @@ export async function createAgentScript(value, options) {
     if (conversation && (settings.longText === true || settings.longText === '1')) answer = 'x'.repeat(17000) + '\n' + answer;
     turns.push({ text: answer });
     for (const turn of turns) decorate(turn);
-    provider = createScriptedProvider(turns);
+    // On replay, earlier calls are checkpoint hits. Index by durable turn
+    // instead of restarting the script from its first side effect.
+    const calls = [];
+    provider = { calls, stream(model, context, requestOptions) {
+      const index = requestOptions?.scriptedTurn ?? calls.length;
+      const one = createScriptedProvider(turns.slice(index, index + 1));
+      const stream = one.stream(model, context, requestOptions);
+      calls.push(...one.calls);
+      return stream;
+    } };
   }
   const llm = { calls: provider.calls, stream(model, context, requestOptions) {
     const stream = provider.stream(model, context, requestOptions);

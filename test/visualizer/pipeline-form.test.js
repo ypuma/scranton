@@ -602,6 +602,22 @@ test('Scranton sandbox: first and default, with Block network off, its low hint 
   assert.ok(group.includes('description={p.strictHint}'), 'the hint follows the Windows mode, LOW_HINT by default (checked above)');
 });
 
+for (const [platform, backend, name] of [['darwin', 'seatbelt', 'Seatbelt'], ['linux', 'bubblewrap', 'bubblewrap']]) {
+  test(platform + ' explains offline checks and opt-in per-command setup without Windows hints', async t => {
+    const low = NATIVE_MODE({ backend, checkNetwork: 'none' });
+    const strict = { ...low, setupNetworkAllowed: false };
+    const h = harness({ info: withNative(NATIVE({ low, strict }, { platform })), detect: { ...DETECT, setup: [] } });
+    done(t, h);
+    await h.open();
+    assert.equal(h.$('pf-scranton-state').textContent, 'ready, ' + name);
+    assert.equal(h.$('pf-strict-hint').textContent, 'Checks run offline. Only setup commands marked “needs network” can connect.');
+    await strictOn(h);
+    assert.equal(h.$('pf-strict-hint').textContent, 'Checks and setup both run offline.');
+    await h.submit();
+    assert.deepEqual(h.sent[0].sandbox, { mode: 'scranton', windowsMode: 'strict' });
+  });
+}
+
 // guards the strict listener (strictPick), windowsMode() in build() and WINDOWS_MODE_HINT in sync()
 test('Scranton sandbox: Block network (strict) switches the hint and the body, and is kept for the next drawer session', async (t) => {
   const h = harness({ info: withNative(NATIVE()), detect: { ...DETECT, setup: [] } });

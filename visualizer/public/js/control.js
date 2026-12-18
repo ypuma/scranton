@@ -226,6 +226,14 @@ export function clip(text, max) {
 }
 
 // Any answer that is not an enabled v1 control document reads as disabled (plain `scranton visualize`).
+function revision(record) {
+  return typeof record.revision === 'string' && /^[a-f0-9]{64}$/.test(record.revision) ? { revision: record.revision } : {};
+}
+
+export function ownerKey(o) {
+  return o ? JSON.stringify([o.runId, o.revision, o.mode, o.owner, o.startedAt, o.host, o.pid, o.starting]) : '';
+}
+
 export function parseControl(doc) {
   if (!doc || typeof doc !== 'object' || doc.enabled !== true) return DISABLED;
   const agents = parseAgentList(doc.defaults?.agents);
@@ -236,12 +244,16 @@ export function parseControl(doc) {
     workspace: str(doc.run.workspace),
     startedAt: str(doc.run.startedAt) || null,
     runId: str(doc.run.runId) || null,
+    ...(doc.run.starting === true && { starting: true }),
+    ...revision(doc.run),
   } : null;
   const le = doc.lastExit;
   const lastExit = le && typeof le === 'object' && Number.isInteger(le.exitCode) ? {
     mode: le.mode === 'demo' ? 'demo' : 'run',
     request: str(le.request),
     exitCode: le.exitCode,
+    ...(typeof le.signal === 'string' && /^SIG[A-Z0-9]{1,14}$/.test(le.signal) && { signal: le.signal }),
+    ...(le.stopRequested === true && { stopRequested: true }),
     finishedAt: str(le.finishedAt) || null,
     outputTail: str(le.outputTail),
     runId: str(le.runId) || null,
@@ -249,7 +261,8 @@ export function parseControl(doc) {
     finishedSeq: Number.isSafeInteger(le.finishedSeq) && le.finishedSeq > 0 ? le.finishedSeq : null,
   } : null;
   const ph = doc.pendingHuman;
-  const pendingHuman = run && ph && typeof ph === 'object' && Number.isInteger(ph.requestSeq) ? {
+  const pendingHuman = run && ph && typeof ph === 'object' && Number.isSafeInteger(ph.requestSeq) &&
+    ph.requestSeq > 0 && str(ph.runId) && (!run.runId || ph.runId === run.runId) ? {
     runId: str(ph.runId),
     requestSeq: ph.requestSeq,
     milestoneId: str(ph.milestoneId) || null,
@@ -300,6 +313,9 @@ function parseOrphan(o) {
   const v = o && typeof o === 'object' ? o : {};
   return {
     runId: str(v.runId) || null,
+    ...revision(v),
+    ...(['undo', 'pipeline'].includes(v.mode) && { mode: v.mode }),
+    ...(str(v.host) && { host: str(v.host).slice(0, 255) }),
     startedAt: str(v.startedAt) || null,
     owner: v.owner == null ? null : OWNER_STATUSES.includes(v.owner) ? v.owner : 'unknown',
     heartbeatAt: str(v.heartbeatAt) || null,
@@ -310,6 +326,10 @@ function parseOrphan(o) {
 
 // Release is for a run whose process is gone or cannot be checked; a run seen alive is stopped instead,
 // and an old server (no owner) has nothing to release with.
+export function stopOffered(orphan) {
+  return Boolean(orphan?.runId) && orphan.owner !== 'gone' && !['pipeline', 'undo'].includes(orphan.mode);
+}
+
 export function releaseOffered(orphan) {
   return Boolean(orphan?.runId) && (orphan.owner === 'gone' || orphan.owner === 'unknown');
 }
@@ -328,7 +348,16 @@ export function recoveryText(orphan) {
       stopConfirm: '', releaseConfirm: '',
     };
   }
-  const stop = `Scranton asks run ${id} to stop. It stops only if its process is still running and reads the request; Scranton never kills a process it did not start.`;
+  if (orphan.mode === 'pipeline' || orphan.mode === 'undo') {
+    const name = orphan.mode === 'undo' ? 'Undo' : 'Pipeline';
+    const action = orphan.mode === 'undo' ? 'Wait for the restore to finish.' : 'Use Cancel in Pipeline to stop the run.';
+    const live = orphan.owner === 'alive';
+    const detail = live ? `${name} is using this chat. ${action}`
+      : `An interrupted ${name} operation holds this chat. Confirm that work has stopped before releasing it.`;
+    const releaseConfirm = `Release the chat only if ${name} has stopped. Releasing it while work continues can leave two processes writing to the same files. This does not undo changes or resume the operation.`;
+    return { title: live ? `${name} in progress` : `Check ${name}`, detail, stopConfirm: '', releaseConfirm };
+  }
+  const stop = `Scranton asks run ${id} to stop. Its process has to read the request. Scranton never kills a process it did not start.`;
   if (orphan.owner == null) {
     return {
       title: 'Recovery required',
@@ -352,7 +381,7 @@ export function recoveryText(orphan) {
   return {
     title: 'Chat held by an unfinished run',
     detail: `Run ${id} never finished, and Scranton cannot tell whether its process is still running. This usually means the app was closed or the computer restarted during the run. If it may still be running, request a stop. If you are sure it has stopped, release the chat.`,
-    stopConfirm: `${stop} If nothing happens, release the chat instead.`,
+    stopConfirm: `${stop} If you verify on the original computer that the process has stopped, you can release the chat instead.`,
     releaseConfirm: `Scranton cannot tell whether run ${id} is still running. Release the chat only when you are sure it has stopped, for example after the app was closed or the computer restarted. Releasing a run that is still running lets two runs share this chat. The run will be recorded as aborted.`,
   };
 }
@@ -477,7 +506,7 @@ export function buildRunRequest(form, control = DISABLED) {
     }
   }
 
-  if (!demo) {
+  if (!demo && (form.permissions ?? 'ask') === 'ask') {
     const a = buildApprovals({ shell: form.approveShell, files: form.approveFiles, timeout: form.approvalTimeout });
     if (a.error) return a;
     if (a.approvals) body.approvals = a.approvals;
@@ -631,7 +660,7 @@ export function runInterrupted(control, state, now = Date.now()) {
 // The child exited non-zero without a run_finished of its own: its output tail explains why.
 export function exitToShow(control, state, dismissedKey = null, now = Date.now()) {
   const le = control?.lastExit;
-  if (!control?.enabled || control.run || !le || le.exitCode === 0 || !le.outputTail.trim()) return null;
+  if (!control?.enabled || control.run || !le || le.exitCode === 0) return null;
   if (exitKey(le) === dismissedKey) return null;
   if (exitSettleLeft(le, now) > 0 || awaitingFinish(le, state)) return null;
   const owner = exitOwner(le, state);
@@ -680,14 +709,15 @@ export function runModeOf(control, state) {
 export function notificationFor(event, { live, instant, now = Date.now() }) {
   if (!live || instant || !event || typeof event !== 'object') return null;
   const ts = Date.parse(event.ts ?? '');
-  if (Number.isFinite(ts) && now - ts > NOTIFY_MAX_AGE_MS) return null;
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > NOTIFY_MAX_AGE_MS) return null;
+  if (!str(event.runId) || !Number.isSafeInteger(event.seq) || event.seq < 0) return null;
   const tag = `${event.runId}:${event.seq}`;
   if (event.type === 'hitl_request') {
-    const reason = str(event.reason).split('\n')[0].trim();
-    return { title: 'Human needed', body: reason || 'The orchestrator is waiting for a decision.', tag };
+    return { title: 'Human needed', body: 'Open Scranton to review the request.', tag };
   }
   if (event.type === 'run_finished') {
-    return { title: `Run finished - ${str(event.status) || 'done'}`, body: str(event.summary).split('\n')[0].trim() || 'The run is over.', tag };
+    const known = ['success', 'failed', 'failure', 'aborted', 'cancelled'].includes(event.status);
+    return { title: known ? `Run finished - ${event.status}` : 'Run finished', body: 'Open Scranton to see the result.', tag };
   }
   return null;
 }
@@ -755,9 +785,9 @@ export function controlGates({ control, mode, submitting = false, sending = fals
     alive,
     recovery,
     canStart: on && !alive && !recovery && !submitting,
-    canStop: alive && !stopping,
+    canStop: alive && !control.run.starting && !stopping,
     // a process known to be gone reads no stop request
-    canStopOrphan: recovery && Boolean(control.orphan?.runId) && control.orphan.owner !== 'gone' && !stopping && !releasing,
+    canStopOrphan: recovery && stopOffered(control.orphan) && !stopping && !releasing,
     canAnswer: alive && Boolean(control.pendingHuman) && !sending,
   };
 }

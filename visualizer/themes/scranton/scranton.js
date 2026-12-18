@@ -32,22 +32,22 @@ export const scrantonTheme = {
     "--font-size-4xl": "2.1875rem",
     "--font-size-5xl": "2.625rem",
     "--text-heading-1-size": "var(--font-size-2xl)",
-    "--text-heading-1-weight": "var(--font-weight-semibold)",
+    "--text-heading-1-weight": "500",
     "--text-heading-1-leading": "1.3333",
     "--text-heading-2-size": "var(--font-size-xl)",
-    "--text-heading-2-weight": "var(--font-weight-semibold)",
+    "--text-heading-2-weight": "500",
     "--text-heading-2-leading": "1.4",
     "--text-heading-3-size": "var(--font-size-lg)",
-    "--text-heading-3-weight": "var(--font-weight-bold)",
+    "--text-heading-3-weight": "500",
     "--text-heading-3-leading": "1.4118",
     "--text-heading-4-size": "var(--font-size-base)",
-    "--text-heading-4-weight": "var(--font-weight-bold)",
+    "--text-heading-4-weight": "500",
     "--text-heading-4-leading": "1.4286",
     "--text-heading-5-size": "var(--font-size-sm)",
-    "--text-heading-5-weight": "var(--font-weight-semibold)",
+    "--text-heading-5-weight": "500",
     "--text-heading-5-leading": "1.6667",
     "--text-heading-6-size": "var(--font-size-xs)",
-    "--text-heading-6-weight": "var(--font-weight-semibold)",
+    "--text-heading-6-weight": "500",
     "--text-heading-6-leading": "1.6",
     "--text-body-size": "var(--font-size-base)",
     "--text-body-weight": "var(--font-weight-normal)",
@@ -65,13 +65,13 @@ export const scrantonTheme = {
     "--text-supporting-weight": "var(--font-weight-normal)",
     "--text-supporting-leading": "1.6667",
     "--text-display-1-size": "var(--font-size-5xl)",
-    "--text-display-1-weight": "var(--font-weight-normal)",
+    "--text-display-1-weight": "500",
     "--text-display-1-leading": "1.2381",
     "--text-display-2-size": "var(--font-size-4xl)",
-    "--text-display-2-weight": "var(--font-weight-normal)",
+    "--text-display-2-weight": "500",
     "--text-display-2-leading": "1.2571",
     "--text-display-3-size": "var(--font-size-3xl)",
-    "--text-display-3-weight": "var(--font-weight-normal)",
+    "--text-display-3-weight": "500",
     "--text-display-3-leading": "1.3793",
     "--duration-fast-min": "95ms",
     "--duration-fast": "125ms",
@@ -92,8 +92,8 @@ export const scrantonTheme = {
     "--_astryx-pre-tempo-duration-slow": "700ms",
     "--_astryx-pre-tempo-duration-slow-max": "935ms",
     "--_astryx-motion-tempo": "1",
-    "--font-family-body": "Geist, system-ui, sans-serif",
-    "--font-family-heading": "Geist, system-ui, sans-serif",
+    "--font-family-body": "ui-monospace, SF Mono, Menlo, Consolas, monospace",
+    "--font-family-heading": "ui-monospace, SF Mono, Menlo, Consolas, monospace",
     "--font-family-code": "ui-monospace, \"SF Mono\", Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace",
     "--color-syntax-keyword": "light-dark(#6b187c, #efa8ff)",
     "--color-syntax-string": "light-dark(#0b5615, #a4d6a3)",
@@ -108,57 +108,57 @@ export const scrantonTheme = {
     "--color-syntax-attribute": "light-dark(#584400, #eec448)",
     "--color-syntax-property": "light-dark(#005348, #90d7c8)",
     "--color-syntax-punctuation": "light-dark(#525252, #b9b9b9)",
-    "--color-syntax-background": "light-dark(#ffffff, #0e0c20)",
+    "--color-syntax-background": "light-dark(#ffffff, #0f0f0f)",
     "--color-syntax-added": "color-mix(in srgb, var(--color-success-muted) 25%, transparent)",
     "--color-syntax-removed": "color-mix(in srgb, var(--color-error-muted) 25%, transparent)",
     "--color-syntax-diff-header": "transparent",
     "--color-syntax-added-marker": "var(--color-syntax-punctuation)",
     "--color-syntax-removed-marker": "var(--color-syntax-punctuation)",
-    "--color-background-surface": "#1b1d32",
-    "--color-background-body": "#141525",
-    "--color-background-card": "#23253c",
-    "--color-background-popover": "#24263f",
-    "--color-background-muted": "#292b46",
-    "--color-accent": "#ffbd99",
-    "--color-accent-muted": "light-dark(#ffd3bb, #772c00)",
+    "--color-background-surface": "#242425",
+    "--color-background-body": "#1b1b1c",
+    "--color-background-card": "#282829",
+    "--color-background-popover": "#303031",
+    "--color-background-muted": "#323233",
+    "--color-accent": "#eeede9",
+    "--color-accent-muted": "light-dark(#d3d1cf, #474744)",
     "--color-neutral": "light-dark(#0000000F, #ffffff1A)",
     "--color-overlay": "light-dark(#00000080, #000000CC)",
     "--color-overlay-hover": "light-dark(#0000000d, #ffffff0d)",
     "--color-overlay-pressed": "light-dark(#0000001a, #ffffff1a)",
-    "--color-text-primary": "#f5f1fc",
-    "--color-text-secondary": "#bebbd3",
-    "--color-text-disabled": "light-dark(#8d8dae, #4d4c6b)",
-    "--color-text-accent": "light-dark(#ba5707, #ffbd99)",
+    "--color-text-primary": "#f1f0ee",
+    "--color-text-secondary": "#b6b5b4",
+    "--color-text-disabled": "light-dark(#909091, #4c4c4e)",
+    "--color-text-accent": "light-dark(#787774, #eeede9)",
     "--color-on-dark": "light-dark(#ffffff, #ffffff)",
-    "--color-on-light": "light-dark(#100f1c, #10101a)",
-    "--color-on-accent": "#322032",
-    "--color-on-success": "light-dark(#100f1c, #10101a)",
-    "--color-on-error": "light-dark(#100f1c, #10101a)",
-    "--color-on-warning": "light-dark(#100f1c, #10101a)",
+    "--color-on-light": "light-dark(#111111, #111111)",
+    "--color-on-accent": "#202021",
+    "--color-on-success": "light-dark(#111111, #111111)",
+    "--color-on-error": "light-dark(#111111, #111111)",
+    "--color-on-warning": "light-dark(#111111, #111111)",
     "--color-info": "light-dark(#6ea8fe, #6ea8fe)",
     "--color-info-muted": "light-dark(#c4d4ec, #8cb8f63d)",
-    "--color-on-info": "light-dark(#100f1c, #10101a)",
+    "--color-on-info": "light-dark(#111111, #111111)",
     "--color-text-info": "light-dark(#2e73d7, #b0c6e6)",
-    "--color-text-success": "light-dark(#007f51, #6acf9b)",
+    "--color-text-success": "light-dark(#008d5a, #6acf9b)",
     "--color-text-warning": "light-dark(#9a6e00, #f0b849)",
     "--color-text-error": "light-dark(#c93f3d, #faafa7)",
     "--color-on-info-muted": "light-dark(#003780, #b0c6e6)",
     "--color-on-success-muted": "light-dark(#00482b, #8adaae)",
     "--color-on-warning-muted": "light-dark(#4f3600, #f0b849)",
     "--color-on-error-muted": "light-dark(#76000a, #faafa7)",
-    "--color-icon-accent": "light-dark(#ba5707, #ffbd99)",
-    "--color-icon-primary": "#e5dff2",
-    "--color-icon-secondary": "#b3aec9",
-    "--color-icon-disabled": "light-dark(#8d8dae, #4d4c6b)",
+    "--color-icon-accent": "light-dark(#787774, #eeede9)",
+    "--color-icon-primary": "#e3e2e0",
+    "--color-icon-secondary": "#b3b2b1",
+    "--color-icon-disabled": "light-dark(#909091, #4c4c4e)",
     "--color-success": "light-dark(#4cc38a, #4cc38a)",
     "--color-warning": "light-dark(#f0b849, #f0b849)",
     "--color-error": "light-dark(#ff7b72, #ff7b72)",
     "--color-success-muted": "light-dark(#a6e5c0, #6acf9b3d)",
     "--color-error-muted": "light-dark(#eaccc8, #ff958b3d)",
     "--color-warning-muted": "light-dark(#fbc869, #e3aa333d)",
-    "--color-border": "#383a55",
-    "--color-border-emphasized": "#5e607c",
-    "--color-skeleton": "light-dark(#d3d3e2, #4d4d66)",
+    "--color-border": "#373738",
+    "--color-border-emphasized": "#515153",
+    "--color-skeleton": "light-dark(#d4d4d5, #505050)",
     "--color-shadow": "light-dark(#0000001A, #0000004D)",
     "--color-tint-hover": "light-dark(#000000, #ffffff)",
     "--color-background-red": "light-dark(#ffc4be, #5b2b28)",
@@ -202,22 +202,22 @@ export const scrantonTheme = {
     "--color-icon-gray": "light-dark(#474747, #9e9e9e)",
     "--color-text-gray": "light-dark(#1b1b1b, #d4d4d4)",
     "--radius-none": "0px",
-    "--radius-inner": "0.375rem",
-    "--radius-element": "0.625rem",
-    "--radius-container": "0.75rem",
-    "--radius-page": "1.75rem",
-    "--radius-chat": "28px",
+    "--radius-inner": "6px",
+    "--radius-element": "10px",
+    "--radius-container": "12px",
+    "--radius-page": "28px",
+    "--radius-chat": "var(--radius-container)",
     "--radius-full": "9999px",
     "--shadow-low": "0 2px 4px light-dark(oklch(0 0 0 / 5%), oklch(0 0 0 / 25%)), 0 4px 8px light-dark(oklch(0 0 0 / 10%), oklch(0 0 0 / 40%)), inset 0 0 0 1px light-dark(transparent, oklch(1 0 0 / 8%))",
     "--shadow-med": "0 2px 4px light-dark(oklch(0 0 0 / 5%), oklch(0 0 0 / 35%)), 0 4px 12px light-dark(oklch(0 0 0 / 10%), oklch(0 0 0 / 50%)), inset 0 0 0 1px light-dark(transparent, oklch(1 0 0 / 12%))",
     "--shadow-high": "0 4px 6px light-dark(oklch(0 0 0 / 10%), oklch(0 0 0 / 50%)), 0 12px 24px light-dark(oklch(0 0 0 / 15%), oklch(0 0 0 / 70%)), inset 0 0 0 1px light-dark(transparent, oklch(1 0 0 / 15%))",
     "--shadow-inset-hover": "inset 0px 0px 0px 2px #0074e24D",
-    "--shadow-inset-selected": "inset 0 0 0 2px #ad94ed",
+    "--shadow-inset-selected": "inset 0 0 0 2px var(--focus-outline-color)",
     "--shadow-inset-success": "inset 0px 0px 0px 2px #2f7d334D",
     "--shadow-inset-warning": "inset 0px 0px 0px 2px #f8d36a4D",
     "--shadow-inset-error": "inset 0px 0px 0px 2px #de47454D",
-    "--color-background-inverted": "light-dark(#19182a, #f0f0f5)",
-    "--color-icon-success": "light-dark(#007f51, #6acf9b)",
+    "--color-background-inverted": "light-dark(#1a1a1c, #f1f1f1)",
+    "--color-icon-success": "light-dark(#008d5a, #6acf9b)",
     "--color-border-success": "light-dark(#88daae, #36b57c)",
     "--color-icon-warning": "light-dark(#9a6e00, #f0b849)",
     "--color-border-warning": "light-dark(#f0b849, #c89217)",
@@ -225,7 +225,7 @@ export const scrantonTheme = {
     "--color-border-error": "light-dark(#e5b9b4, #f16d64)",
     "--color-icon-info": "light-dark(#2e73d7, #b0c6e6)",
     "--color-border-info": "light-dark(#aec6e8, #5f9bf2)",
-    "--focus-outline-color": "#c8b9ff"
+    "--focus-outline-color": "#d8d7d4"
   },
   localTokens: {
     "--astryx-theme-neutral-color-status-fill-accent": "light-dark(#0074e2, #6d9cfe)"
@@ -332,22 +332,22 @@ export const scrantonTheme = {
     },
     "item": {
       "selected": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #c6c6c7)"
       }
     },
     "tree-list-item": {
       "selected": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #c6c6c7)"
       }
     },
     "file-input": {
       "mode:dropzone": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #c6c6c7)"
       }
     },
     "citation": {
       "variant:number": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #c6c6c7)"
       }
     },
     "button": {
@@ -409,7 +409,7 @@ export const scrantonTheme = {
     },
     "segmented-control-item": {
       "base": {
-        "--color-text-secondary": "light-dark(#bebbd3, #bebbd3)"
+        "--color-text-secondary": "light-dark(#b6b5b4, #b9b9b9)"
       },
       "size:sm": {
         "height": "calc(var(--size-element-sm) - 8px)"
@@ -447,31 +447,31 @@ export const scrantonTheme = {
         "padding": "var(--spacing-3)"
       },
       "variant:blue": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:cyan": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:green": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:orange": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:pink": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:purple": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#5a5a5c, #b6b5b4)"
       },
       "variant:red": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:teal": {
-        "--color-text-secondary": "light-dark(#4c4c6b, #bebbd3)"
+        "--color-text-secondary": "light-dark(#4c4c4e, #b6b5b4)"
       },
       "variant:yellow": {
-        "--color-text-secondary": "light-dark(#595a7a, #bebbd3)"
+        "--color-text-secondary": "light-dark(#5a5a5c, #b6b5b4)"
       }
     },
     "section": {
@@ -492,7 +492,7 @@ export const scrantonTheme = {
     "side-nav-item": {
       "selected": {
         "@dark": {
-          "backgroundColor": "#383152"
+          "backgroundColor": "#39393a"
         }
       }
     }
@@ -537,6 +537,27 @@ export const scrantonTheme = {
             }
           }
         }
+      },
+      {
+        "when": {
+          "pointer": "coarse",
+          "width": {
+            "below": "lg"
+          }
+        },
+        "value": {
+          "tokens": {
+            "--text-heading-1-weight": "500",
+            "--text-heading-2-weight": "500",
+            "--text-heading-3-weight": "500",
+            "--text-heading-4-weight": "500",
+            "--text-heading-5-weight": "500",
+            "--text-heading-6-weight": "500",
+            "--text-display-1-weight": "500",
+            "--text-display-2-weight": "500",
+            "--text-display-3-weight": "500"
+          }
+        }
       }
     ]
   },
@@ -547,12 +568,12 @@ export const scrantonTheme = {
         "ratio": 1.2
       },
       "body": {
-        "family": "Geist",
-        "fallbacks": "system-ui, sans-serif"
+        "family": "ui-monospace",
+        "fallbacks": "SF Mono, Menlo, Consolas, monospace"
       },
       "heading": {
-        "family": "Geist",
-        "fallbacks": "system-ui, sans-serif",
+        "family": "ui-monospace",
+        "fallbacks": "SF Mono, Menlo, Consolas, monospace",
         "weights": {
           "3": "bold",
           "4": "bold"

@@ -16,6 +16,7 @@ from scranton_pipeline.grounding import context_id
 from scranton_pipeline.models import ContextRequest, ConversationPlannerTurn, PlannerTurn
 from scranton_pipeline.observability import EventLog, _rows
 from scranton_pipeline.runner import resume
+from scranton_pipeline.tools.allocations import SANDBOX_MARKER, Allocation
 from scranton_pipeline.tools.fs import read_text, sha256_file
 from scranton_pipeline.tools.secrets import Redactor
 
@@ -60,8 +61,18 @@ def test_legacy_run_projection(tmp_path, scenario):
     assert status.status == "succeeded"
     files = sorted(p.relative_to(run_dir).as_posix() for p in run_dir.rglob("*") if p.is_file() and not any(x in p.relative_to(run_dir).parts for x in ("git", "git-hooks", ".git", "demo-source.git", "__pycache__", "sandbox-state")) and not p.name.endswith((".pyc", "-wal", "-shm")))
     assert json.loads((run_dir / "artifacts/instructions.json").read_text()) == {"block": "", "summary": None}
-    assert [p for p in files if p != "artifacts/instructions.json"] == golden["files"]
+    allocation = Allocation(run_dir, run_dir / "workspace", "main")
+    assert allocation.verify()["slot"] == "main"
+    additions = ["artifacts/instructions.json", "allocations/main.json", f"workspace/{SANDBOX_MARKER}"]
+    assert files == sorted([*golden["files"], *additions])
     legacy = status.model_dump(by_alias=True)
+    # Verify the full patch first. The legacy fixture used 7-digit Git object
+    # names, so reconstruct only those header fields for the Windows snapshot.
+    diff = Path(legacy["artifacts"]["diff"]).read_bytes()
+    assert legacy["delivery"]["diff_sha256"] == hashlib.sha256(diff).hexdigest()
+    old = re.sub(rb"(?m)^index ([0-9a-f]{7})[0-9a-f]{33}\.\.([0-9a-f]{7})[0-9a-f]{33}", rb"index \1..\2", diff)
+    assert old != diff
+    legacy["delivery"]["diff_sha256"] = hashlib.sha256(old).hexdigest()
     assert legacy.pop("instructions") is None
     assert portable(legacy_status(legacy, run_dir)) == portable(golden["status"])
     assert sorted(legacy) == golden["status_keys"]

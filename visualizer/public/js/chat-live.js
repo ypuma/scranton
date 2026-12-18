@@ -13,6 +13,20 @@ export function createChatLive({ openThinking = null } = {}) {
   const listeners = new Set();
   let snap = { agents: [], canThink: Boolean(openThinking) };
   const notify = () => { for (const fn of listeners) fn(); };
+  function update(agents) {
+    // The full board also carries elapsed times and usage counters that change every tick.
+    // Keep an independent copy of the fields the transcript actually displays.
+    const rows = agents.map(({ id, name, role, status, line, text }, i) => {
+      const prev = snap.agents[i];
+      if (prev && prev.id === id && prev.name === name && prev.role === role && prev.status === status && prev.line === line
+        && Boolean(prev.text) === Boolean(text) && prev.text?.kind === text?.kind && prev.text?.body === text?.body
+        && prev.text?.cut === text?.cut && prev.text?.label === text?.label) return prev;
+      return { id, name, role, status, line, text: text ? { kind: text.kind, body: text.body, cut: text.cut, label: text.label } : null };
+    });
+    if (rows.length === snap.agents.length && rows.every((r, i) => r === snap.agents[i])) return;
+    snap = { ...snap, agents: rows };
+    notify();
+  }
   return {
     snapshot: () => snap,
     subscribe(fn) {
@@ -20,13 +34,11 @@ export function createChatLive({ openThinking = null } = {}) {
       return () => listeners.delete(fn);
     },
     render(view) {
-      snap = { ...snap, agents: workingAgents(view) };
-      notify();
+      update(workingAgents(view));
     },
     openThinking: () => openThinking?.(),
     reset() {
-      snap = { ...snap, agents: [] };
-      notify();
+      update([]);
     },
   };
 }

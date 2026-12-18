@@ -4,10 +4,50 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { ApprovalConflict, submitApproval } from '../../../src/core/agent-control.js';
 import { promisify } from 'node:util';
 import { createDurableRuntime, createDurableClient } from '../../../src/core/durable/index.js';
 import { createScriptedProvider, getModel } from '../../../src/core/llm/index.js';
 import { startAgent, readAgentHistory, readAgentOutput } from '../../../src/core/agent/index.js';
+
+async function competingAnswers(options, client, round) {
+  const file = 'decision-' + round;
+  const llm = createScriptedProvider([
+    { toolCalls: [{ id: 'again', name: 'write', arguments: { path: file, content: 'ok' } }] },
+    { text: '[TASK_COMPLETE]' },
+  ]);
+  const run = startAgent({ ...options, llm, invocationKey: file, approvals: { tools: ['write'], timeoutSeconds: 30 } });
+  try {
+    let detail;
+    for (let n = 0; n < 300 && !detail; n++) {
+      const state = await client.getEvent(run.workflowId, 'agent_state', { timeoutSeconds: 0 });
+      if (state?.phase === 'waiting_approval') detail = state.detail;
+      else await sleep(20);
+    }
+    assert.ok(detail);
+    const votes = round % 2 ? [false, true] : [true, false];
+    const send = choice => submitApproval(client, run.workflowId, detail, choice, 'test');
+    const attempts = await Promise.allSettled(votes.map(send));
+    assert.equal((await run.done).ok, true);
+    const written = await fs.readFile(path.join(options.cwd, file), 'utf8').then(text => text === 'ok', e => {
+      if (e.code !== 'ENOENT') throw e;
+      return false;
+    });
+    let accepted = 0;
+    for (const [i, attempt] of attempts.entries()) {
+      if (attempt.status === 'fulfilled' && !attempt.value) continue; // A delayed receipt stays unconfirmed.
+      if (votes[i] === written) { assert.equal(attempt.status, 'fulfilled'); accepted++; }
+      else assert.ok(attempt.reason instanceof ApprovalConflict);
+    }
+    assert.equal(await send(written), true);
+    await assert.rejects(send(!written), ApprovalConflict);
+    const receipt = await client.getEvent(run.workflowId, 'tool_verdict:' + detail.step, { timeoutSeconds: 0 });
+    assert.deepEqual(receipt, { callId: detail.callId, approved: written });
+    assert.equal(llm.calls.length, 2);
+    return accepted;
+  } finally { await run.abort(); }
+}
 
 async function runAgent(directory) {
   const config = {
@@ -42,6 +82,9 @@ async function runAgent(directory) {
     assert.equal((await readAgentOutput(client, runner.workflowId)).map(record => record.delta ?? '').join(''), result.text);
     assert.deepEqual(await startAgent(options).done, result);
     assert.equal(llm.calls.length, 2);
+    let confirmed = 0;
+    for (let i = 0; i < 4; i++) confirmed += await competingAnswers(options, client, i);
+    assert.ok(confirmed > 0, 'at least one concurrent submission observed its receipt');
     const otherHive = path.join(directory, 'other-hive');
     await fs.mkdir(otherHive);
     const otherLLM = createScriptedProvider([{ text: 'Independent hive\n[TASK_COMPLETE]' }]);

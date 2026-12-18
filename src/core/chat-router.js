@@ -19,8 +19,9 @@ export class ChatRouter {
   }
 
   // name and milestone say who the id is ("QA Tester, m1"): since the rename an id no longer reads as its agent.
-  register(id, name = null, milestone = null) {
-    if (!this.instances.has(id)) this.instances.set(id, { queue: [], runner: null, terminal: false, name: name ? [promptName(name, id), milestone].filter(Boolean).join(', ') : null });
+  register(id, name = null, milestone = null, { reopen = false } = {}) {
+    const current = this.instances.get(id);
+    if (!current || reopen && current.terminal) this.instances.set(id, { queue: [], runner: null, terminal: false, name: name ? [promptName(name, id), milestone].filter(Boolean).join(', ') : null });
   }
 
   label(id) { const name = this.instances.get(id)?.name; return name ? `${id} (${name})` : id; }
@@ -65,26 +66,40 @@ export class ChatRouter {
   flush(id) {
     const target = this.instances.get(id);
     if (target.flushing) return target.flushing;
-    const job = (async () => {
+    if (!target.runner || !target.queue.length) return Promise.resolve();
+    // Claim the queue before invoking the runner, which may itself submit another message.
+    const { promise, resolve, reject } = Promise.withResolvers();
+    target.flushing = promise;
+    this.pending.add(promise);
+    this.#deliver(target).then(resolve, reject);
+    return promise;
+  }
+
+  async #deliver(target) {
+    try {
       while (target.runner && target.queue.length) {
         const message = target.queue.shift();
         target.inFlight = message;
+        const closed = Promise.withResolvers();
+        target.release = closed.resolve;
         let ack;
         try {
-          ack = await target.runner.sendMessage(`[Message from ${this.label(message.from)}; id ${message.id}]\n${message.text}`);
+          const pending = target.runner.sendMessage(`[Message from ${this.label(message.from)}; id ${message.id}]\n${message.text}`);
+          ack = await Promise.race([pending, closed.promise]);
         } catch (error) {
           ack = { ok: false, delivery: 'unknown', error: error?.message ?? 'Steer acknowledgement failed' };
         }
+        target.release = null;
         if (target.inFlight !== message) break;
         target.inFlight = null;
         message.delivery = ack?.delivery === 'unknown' || typeof ack?.ok !== 'boolean' ? 'unknown' : ack.ok ? 'delivered' : 'rejected';
         if (message.delivery !== 'delivered') message.reason = ack?.error ?? (message.delivery === 'unknown' ? 'Steer not acknowledged; delivery unknown. Do not resend automatically.' : 'Steer rejected');
         this.record('chat_delivery', { id: message.id, delivery: message.delivery, ...(message.reason ? { reason: message.reason } : {}) });
       }
-    })();
-    target.flushing = job;
-    this.pending.add(job);
-    return job.finally(() => { target.flushing = null; this.pending.delete(job); });
+    } finally {
+      this.pending.delete(target.flushing);
+      target.flushing = null;
+    }
   }
 
   finish(id) {
@@ -94,6 +109,7 @@ export class ChatRouter {
     if (target.inFlight) {
       const message = target.inFlight;
       target.inFlight = null;
+      target.release?.();
       message.delivery = 'unknown';
       message.reason = 'Recipient completed before acknowledgement; delivery unknown. Do not resend automatically.';
       this.record('chat_delivery', { id: message.id, delivery: message.delivery, reason: message.reason });

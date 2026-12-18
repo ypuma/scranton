@@ -3,7 +3,7 @@
   "recipe": "astryx-oklch-v2",
   "generatorVersion": "palette-generator-v1",
   "candidateFormatVersion": "palette-typescript-v1",
-  "candidateSha256": "1ad3fabb4e18262812882ef9b969a5455e4cdca92e9eb37df95f250341faf05b",
+  "candidateSha256": "bf07024663a05c898ce13bf2a81bd485620044a3c58b9470b639ba88833fb9bd",
   "request": {
     "recipe": "astryx-oklch-v2",
     "vibrancy": 50,
@@ -36,19 +36,19 @@
       {
         "id": "accent",
         "name": "Accent",
-        "seed": "#ffbd99",
-        "kind": "chromatic",
+        "seed": "#eeede9",
+        "kind": "neutral",
         "anchors": [
           {
             "mode": "light",
-            "stop": 85,
-            "color": "#ffbd99",
+            "stop": 95,
+            "color": "#eeede9",
             "policy": "exact"
           },
           {
             "mode": "dark",
-            "stop": 85,
-            "color": "#ffbd99",
+            "stop": 95,
+            "color": "#eeede9",
             "policy": "exact"
           }
         ]
@@ -56,19 +56,19 @@
       {
         "id": "neutral",
         "name": "Neutral",
-        "seed": "#353451",
+        "seed": "#414142",
         "kind": "neutral",
         "anchors": [
           {
             "mode": "light",
-            "stop": 25,
-            "color": "#353451",
+            "stop": 30,
+            "color": "#414142",
             "policy": "exact"
           },
           {
             "mode": "dark",
-            "stop": 25,
-            "color": "#353451",
+            "stop": 30,
+            "color": "#414142",
             "policy": "exact"
           }
         ]
@@ -160,51 +160,36 @@
       "accent": {
         "light": {
           "monotonic": true,
-          "minimumAdjacentDeltaE": 3.921784396345155,
-          "maximumAdjacentDeltaE": 19.05361708722762,
-          "maximumHueDrift": 17.645166398953165,
+          "minimumAdjacentDeltaE": 3.8368970007092646,
+          "maximumAdjacentDeltaE": 17.72297315921702,
+          "maximumHueDrift": 0,
           "hueIdentityRisk": null,
-          "gamutMappedStops": [
-            5,
-            10,
-            15,
-            20,
-            25,
-            30,
-            35,
-            40,
-            45
-          ],
+          "gamutMappedStops": [],
           "anchors": [
             {
               "mode": "light",
-              "stop": 85,
-              "color": "#ffbd99",
+              "stop": 95,
+              "color": "#eeede9",
               "policy": "exact",
-              "generatedColor": "#ffbd99",
+              "generatedColor": "#eeede9",
               "deltaE": 0
             }
           ]
         },
         "dark": {
           "monotonic": true,
-          "minimumAdjacentDeltaE": 3.791784444271399,
-          "maximumAdjacentDeltaE": 18.803373852305562,
-          "maximumHueDrift": 13.596738866629892,
+          "minimumAdjacentDeltaE": 3.8056746612936148,
+          "maximumAdjacentDeltaE": 17.72297315921702,
+          "maximumHueDrift": 0,
           "hueIdentityRisk": null,
-          "gamutMappedStops": [
-            10,
-            15,
-            20,
-            25
-          ],
+          "gamutMappedStops": [],
           "anchors": [
             {
               "mode": "dark",
-              "stop": 85,
-              "color": "#ffbd99",
+              "stop": 95,
+              "color": "#eeede9",
               "policy": "exact",
-              "generatedColor": "#ffbd99",
+              "generatedColor": "#eeede9",
               "deltaE": 0
             }
           ]
@@ -213,40 +198,36 @@
       "neutral": {
         "light": {
           "monotonic": true,
-          "minimumAdjacentDeltaE": 3.9241117324651076,
-          "maximumAdjacentDeltaE": 17.872600817930394,
-          "maximumHueDrift": 166.9872173927788,
-          "hueIdentityRisk": "yellow-to-brown",
-          "gamutMappedStops": [
-            100
-          ],
+          "minimumAdjacentDeltaE": 3.3766268968294844,
+          "maximumAdjacentDeltaE": 17.763777191722603,
+          "maximumHueDrift": 0,
+          "hueIdentityRisk": null,
+          "gamutMappedStops": [],
           "anchors": [
             {
               "mode": "light",
-              "stop": 25,
-              "color": "#353451",
+              "stop": 30,
+              "color": "#414142",
               "policy": "exact",
-              "generatedColor": "#353451",
+              "generatedColor": "#414142",
               "deltaE": 0
             }
           ]
         },
         "dark": {
           "monotonic": true,
-          "minimumAdjacentDeltaE": 3.9210955351645156,
-          "maximumAdjacentDeltaE": 17.942446880234332,
-          "maximumHueDrift": 166.83018385043727,
-          "hueIdentityRisk": "yellow-to-brown",
-          "gamutMappedStops": [
-            100
-          ],
+          "minimumAdjacentDeltaE": 3.3766268968294844,
+          "maximumAdjacentDeltaE": 17.763777191722603,
+          "maximumHueDrift": 0,
+          "hueIdentityRisk": null,
+          "gamutMappedStops": [],
           "anchors": [
             {
               "mode": "dark",
-              "stop": 25,
-              "color": "#353451",
+              "stop": 30,
+              "color": "#414142",
               "policy": "exact",
-              "generatedColor": "#353451",
+              "generatedColor": "#414142",
               "deltaE": 0
             }
           ]
@@ -462,10 +443,10 @@
         "mode": "light",
         "stop": 50,
         "closestFamilies": [
-          "Accent",
+          "Warning",
           "Danger"
         ],
-        "minimumFamilyDeltaE": 7.32093449544033,
+        "minimumFamilyDeltaE": 14.528971378000296,
         "strongestFamily": "Danger",
         "weakestFamily": "Warning",
         "chromaRatio": 1.4905848665055468
@@ -474,10 +455,10 @@
         "mode": "dark",
         "stop": 50,
         "closestFamilies": [
-          "Accent",
+          "Warning",
           "Danger"
         ],
-        "minimumFamilyDeltaE": 6.087756572517241,
+        "minimumFamilyDeltaE": 12.69516285339583,
         "strongestFamily": "Danger",
         "weakestFamily": "Success",
         "chromaRatio": 1.3363287020780132

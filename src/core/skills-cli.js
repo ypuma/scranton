@@ -95,6 +95,7 @@ export async function cmdSkills(args, values, { stdout, stderr, env = process.en
   }
   const after = skillLibrary(registry.dataDir, project.id);
   const value = action === 'journal' || action === 'learn' ? r.value : { ...r.value, library, enabled: after.enabled, recording: after.recording };
+  if (!values.json && value.warning) stderr.write(clean(value.warning) + '\n');
   stdout.write(values.json ? JSON.stringify(value) + '\n' : action === 'status' && after.recording ? recordingSummary(project, value) : summary(action, project, value, after.recording));
   return 0;
 }

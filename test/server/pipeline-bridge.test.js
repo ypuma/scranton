@@ -5,9 +5,10 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createProjectRegistry } from '../../src/core/projects.js';
 import { bridgeFixture } from '../core/bridges-fixture.js';
-import { createCredentials } from '../../src/core/credentials/index.js';
+import { createCredentials, providerRoute } from '../../src/core/credentials/index.js';
 import { startVisualizerServer } from '../../src/server/visualizer-server.js';
 
+const python = path.resolve('.scratch/pipeline/venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const key = 'bridge-key-never-in-config';
 async function fixture(t, real = false, ambient = false) {
   const f = await bridgeFixture(t, (body, res) => {
@@ -21,7 +22,7 @@ const reviewer = {verdict:'approve',summary:'Correct',criteria:[{id:'sum',status
     res.setHeader('Content-Type','text/event-stream');
     res.end(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''));
   });
-  const dir = f.dir, python = path.resolve('.scratch/pipeline/venv/Scripts/python.exe');
+  const dir = f.dir;
   f.store.providers.offline.api = 'anthropic-messages';
   fs.writeFileSync(path.join(f.credentialDir, 'store.json'), JSON.stringify(f.store));
   const credentials = await createCredentials({ env: f.env });
@@ -54,7 +55,7 @@ const reviewer = {verdict:'approve',summary:'Correct',criteria:[{id:'sum',status
   }
   const config = (id) => fs.readFileSync(path.join(dataDir, 'projects', project.id, 'chats', chat.id, 'pipeline/requests', id + '.json'), 'utf8');
   const decide = (id, s, decision = 'approve') => req(`${route}/${id}/decision`, { decision, gate: s.pending.gate, digest: s.pending.digest });
-  return { calls: f.calls, dir, workspace, route, req, wait, start, config, decide, credentialCalls: () => credentialCalls };
+  return { calls: f.calls, dir, workspace, route, req, wait, start, config, decide, offlineRoute: providerRoute(f.store.providers.offline), credentialCalls: () => credentialCalls };
 }
 
 test('Pipeline subscription and available-only model use the own bridge; API-key OpenAI stays direct', async (t) => {
@@ -71,19 +72,22 @@ test('Pipeline subscription and available-only model use the own bridge; API-key
   const cfg = JSON.parse(f.config(id));
   for (const m of Object.values(cfg.models)) {
     assert.equal(m.provider, 'command'); assert.equal(m.structured_output, 'json_text');
-    assert.deepEqual(m.command, [process.execPath, path.resolve('tools/pipeline-complete.js'), '--provider', 'offline', '--model', 'test']);
+    assert.deepEqual(m.command, [process.execPath, path.resolve('tools/pipeline-complete.js'), '--provider', 'offline', '--model', 'test', '--route', f.offlineRoute]);
     assert.equal(m.api_key_env, undefined);
   }
   assert.equal(f.config(id).includes(key), false);
   assert.equal((await f.decide(id, gate, 'reject')).code, 202); await f.wait(id, 'rejected');
   const direct = await f.start('openai'); await f.wait(direct, 'awaiting_approval');
-  assert.equal(f.credentialCalls(), 3);
-  assert.equal(JSON.parse(f.config(direct)).models.planner.provider, 'openai_compatible');
+  assert.equal(f.credentialCalls(), 1, 'one lookup for all roles sharing a provider');
+  for (const [role, model] of Object.entries(JSON.parse(f.config(direct)).models)) {
+    assert.equal(model.provider, 'openai_compatible');
+    assert.equal(model.api_key_env, 'SCRANTON_PIPELINE_KEY_' + role.toUpperCase());
+  }
   assert.equal(f.config(direct).includes(key), false);
 });
 
 test('real engine + loopback LLM over HTTP traverses both gates and applies verified edits', async (t) => {
-  if (!fs.existsSync('.scratch/pipeline/venv/Scripts/python.exe')) { t.skip('Development Python runtime is missing'); return; }
+  if (!fs.existsSync(python)) { t.skip('Development Python runtime is missing'); return; }
   const f = await fixture(t, true), id = await f.start('offline');
   const plan = await f.wait(id, 'awaiting_approval'); assert.equal(plan.pending.gate, 'plan');
   assert.equal((await f.decide(id, plan)).code, 202);

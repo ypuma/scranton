@@ -9,8 +9,7 @@ export function mountComposers(hosts, { followup, context, steer }) {
   if (hosts.followup) roots.push(mountIsland(hosts.followup, <Followup composer={followup} context={context} />));
   // under the transcript, in the older column (as wide as the conversation reads)
   if (hosts.steer) {
-    roots.push(mountIsland(hosts.steer, <SteerComposer store={steer} label="Message a running agent" placeholder="Message a running agent..."
-      style={{ margin: 'var(--s3) var(--gutter) 0' }} />));
+    roots.push(mountIsland(hosts.steer, <SteerComposer store={steer} label="Message a running agent" placeholder="Message a running agent…" />));
   }
   return roots;
 }

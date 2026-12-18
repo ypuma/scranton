@@ -38,6 +38,19 @@ function meter(env, stream, onLevel) {
   const Ctx = env.AudioContext ?? env.webkitAudioContext;
   if (typeof Ctx !== 'function') throw failure('unsupported');
   const ctx = new Ctx();
+  try {
+    return connectMeter(env, stream, ctx, onLevel);
+  } catch (error) {
+    closeContext(ctx);
+    throw error;
+  }
+}
+
+function closeContext(ctx) {
+  try { ctx.close?.()?.catch(() => {}); } catch { /* already closed */ }
+}
+
+function connectMeter(env, stream, ctx, onLevel) {
   const source = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
@@ -57,7 +70,7 @@ function meter(env, stream, onLevel) {
     stop() {
       env.clearInterval(timer);
       try { source.disconnect(); } catch { /* already gone */ }
-      return Promise.resolve(ctx.close?.()).catch(() => {});
+      closeContext(ctx);
     },
   };
 }
@@ -68,69 +81,98 @@ async function open(env) {
   return media.getUserMedia(AUDIO_CONSTRAINTS);
 }
 
-const release = (stream) => { for (const t of stream?.getTracks?.() ?? []) t.stop(); };
-
-// Level only, for the microphone test: nothing is recorded or sent. -> { stop() }
-export async function startLevelTest({ env = globalThis, onLevel = () => {} } = {}) {
-  const stream = await open(env);
-  let m;
-  try {
-    m = meter(env, stream, onLevel);
-  } catch (err) {
-    release(stream);
-    throw err;
-  }
-  let done = false;
-  return {
-    stop() {
-      if (done) return;
-      done = true;
-      release(stream);
-      onLevel(0);
-      m.stop();
-    },
+function ownTracks(stream) {
+  const tracks = stream.getTracks();
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    for (const track of tracks) {
+      try { track.stop(); } catch { /* still release the others */ }
+    }
   };
 }
 
-// -> { stop() -> Promise<Uint8Array WAV>, cancel() }. onEnd(code): the microphone went away on its own.
-export async function startCapture({ env = globalThis, workletUrl = WORKLET_URL, onLevel = () => {}, onEnd = () => {} } = {}) {
+function checkStream(stream, signal) {
+  signal?.throwIfAborted();
+  if (stream.getTracks().every(t => t.readyState === 'ended')) throw failure('no_mic');
+}
+
+// Level only, for the microphone test: nothing is recorded or sent. -> { stop() }
+export async function startLevelTest({ env = globalThis, onLevel = () => {}, signal } = {}) {
   const stream = await open(env);
-  let m = null;
-  let finished = false;
-  const close = () => {
-    if (finished) return;
-    finished = true;
-    release(stream);
-    onLevel(0);
-    m?.stop();
-  };
+  const release = ownTracks(stream);
+  let m;
   try {
+    checkStream(stream, signal);
     m = meter(env, stream, onLevel);
-    for (const t of stream.getTracks?.() ?? []) t.addEventListener?.('ended', () => { if (!finished) onEnd('no_mic'); });
-    const recorder = await (useWorklet(env, stream, m, workletUrl) ?? useRecorder(env, stream, m));
+  } catch (err) {
+    release();
+    throw err;
+  }
+  function stop() {
+    if (!m) return;
+    signal?.removeEventListener('abort', stop);
+    release();
+    m.stop();
+    m = null;
+    onLevel(0);
+  }
+  signal?.addEventListener('abort', stop, { once: true });
+  return { stop };
+}
+
+// -> { stop() -> Promise<Uint8Array WAV>, cancel() }. onEnd(code): the microphone went away on its own.
+export async function startCapture({ env = globalThis, workletUrl = WORKLET_URL, onLevel = () => {}, onEnd = () => {}, signal } = {}) {
+  const stream = await open(env);
+  const release = ownTracks(stream);
+  let m, recorder, closed = false, stopping = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener('abort', cancel);
+    release();
+    m?.stop();
+    onLevel(0);
+  }
+  function cancel() {
+    if (closed) return;
+    try { recorder?.drop(); } finally { close(); }
+  }
+  try {
+    checkStream(stream, signal);
+    signal?.addEventListener('abort', cancel, { once: true });
+    m = meter(env, stream, onLevel);
+    for (const t of stream.getTracks()) {
+      t.addEventListener?.('ended', () => { if (!closed && !stopping) onEnd('no_mic'); });
+    }
+    recorder = await (useWorklet(env, stream, m, workletUrl, signal) ?? useRecorder(env, stream, m));
+    checkStream(stream, signal);
     return {
       async stop() {
+        if (closed || stopping) throw failure('bad_audio');
+        stopping = true;
         try {
-          return await recorder.finish();
+          const output = recorder.finish();
+          release();
+          return await output;
         } finally {
           close();
         }
       },
-      cancel() {
-        recorder.drop();
-        close();
-      },
+      cancel,
     };
   } catch (err) {
-    close();
+    cancel();
     throw err;
   }
 }
 
 // null when this window has no AudioWorklet, else the promise of a recorder (falling back if the module fails)
-function useWorklet(env, stream, m, url) {
+function useWorklet(env, stream, m, url, signal) {
   if (!m.ctx.audioWorklet || typeof env.AudioWorkletNode !== 'function') return null;
   return m.ctx.audioWorklet.addModule(url).then(() => {
+    checkStream(stream, signal);
     const node = new env.AudioWorkletNode(m.ctx, 'scranton-voice', {
       numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', channelInterpretation: 'speakers',
     });
@@ -144,19 +186,23 @@ function useWorklet(env, stream, m, url) {
     node.connect(m.sink);
     const detach = () => { try { node.disconnect(); } catch { /* already gone */ } node.port.onmessage = null; };
     return {
-      finish: () => new Promise((resolve) => {
-        const timer = env.setTimeout(() => done?.(), FLUSH_MS);
-        done = () => {
+      finish: () => new Promise((resolve, reject) => {
+        const timer = env.setTimeout(() => done?.(false), FLUSH_MS);
+        done = (complete = true) => {
           done = null;
           env.clearTimeout(timer);
           detach();
-          resolve(encodeWav(chunks));
+          if (!complete) return reject(failure('bad_audio'));
+          try { resolve(encodeWav(chunks)); } catch (error) { reject(error); }
         };
-        node.port.postMessage('flush');
+        try { node.port.postMessage('flush'); } catch { done(false); }
       }),
-      drop: detach,
+      drop: () => done ? done(false) : detach(),
     };
-  }, () => null).then((r) => r ?? useRecorder(env, stream, m));
+  }, () => {
+    checkStream(stream, signal);
+    return useRecorder(env, stream, m);
+  });
 }
 
 function useRecorder(env, stream, m) {
@@ -166,9 +212,16 @@ function useRecorder(env, stream, m) {
   const parts = [];
   rec.addEventListener('dataavailable', (event) => { if (event.data?.size) parts.push(event.data); });
   rec.start(1000);
+  let failed = false, stopped = false, finish;
+  rec.addEventListener('error', () => { failed = true; finish?.(); });
+  rec.addEventListener('stop', () => { stopped = true; finish?.(); });
   return {
     finish: () => new Promise((resolve, reject) => {
-      rec.addEventListener('stop', async () => {
+      const timer = env.setTimeout(() => { failed = true; finish?.(); }, FLUSH_MS);
+      finish = async () => {
+        finish = null;
+        env.clearTimeout(timer);
+        if (failed) return reject(failure('bad_audio'));
         try {
           const bytes = await new env.Blob(parts).arrayBuffer();
           const decoded = await m.ctx.decodeAudioData(bytes);
@@ -176,9 +229,14 @@ function useRecorder(env, stream, m) {
         } catch {
           reject(failure('bad_audio'));
         }
-      }, { once: true });
-      rec.stop();
+      };
+      if (failed || stopped) return finish();
+      if (rec.state !== 'inactive') rec.stop();
     }),
-    drop: () => { if (rec.state !== 'inactive') rec.stop(); },
+    drop: () => {
+      failed = true;
+      finish?.();
+      if (rec.state !== 'inactive') rec.stop();
+    },
   };
 }

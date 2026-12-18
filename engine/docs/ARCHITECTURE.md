@@ -1,6 +1,6 @@
 # Scranton Pipeline – Architektur des implementierten MVP
 
-Stand: 10. November 2026, Engine 0.1.0. Maßgeblich ist `src/scranton_pipeline/`, nicht ein autonomes Agentenframework. Bedienung und reproduzierbarer Demo-Lauf: [README](../README.md). Desktop/HTTP: [PIPELINE](../../docs/PIPELINE.md).
+Diese Beschreibung der Engine 0.1.0 enthält die Änderungen vom 17. Dezember 2026. Maßgeblich ist `src/scranton_pipeline/`. Die [README](../README.md) beschreibt den reproduzierbaren Demo-Lauf. Die [Pipeline-Dokumentation](../../docs/PIPELINE.md) erklärt die Desktop- und HTTP-Anbindung.
 
 ## Teil A – Architekturentscheidung
 
@@ -80,7 +80,16 @@ Grundidee aus **GroundEval: A Deterministic Replacement for LLM-as-Judge in Stat
 - I1: Vollständiges Überschreiben (`modify` mit `content`) verlangt immer die vollständige, aktuelle, ungekürzt gezeigte Datei; andernfalls entsteht `unseen_edit` mit dem Hinweis, `replacements` zu verwenden. Für `modify` mit `replacements` und `delete` genügt ein aktueller, wenigstens teilweise gezeigter Read. Nur diese beiden Fälle sind von der Ausnahme für nicht vollständig lieferbare Python-Reads gedeckt; ein ganz fehlender Read genügt auch hier nicht. Neuanlagen benötigen keinen vorherigen Read. Python stellt Reparaturreads und bei Reviewrevisionen die Dateien der Planschritte mit eigenem Itembudget bereit; `unverifiable_target` protokolliert nicht vollständig verfügbare Python-Reads, hebt die Vollreadpflicht beim Überschreiben aber nicht auf. Beim Kürzen werden modellangeforderte Reads vor Python-eigenen Reads entfernt; deren Herkunft bleibt auch bei Deduplizierung erhalten.
 - `Criterion.checks` nennt konfigurierte Check-IDs; `[]` bedeutet alle Pflichtchecks. Bei `verified_by:"checks"` entscheidet Python ausschließlich aus Ergebnissen auf `head_commit`: alle zugeordneten Checks müssen `passed` sein. Der Reviewer bewertet nur `verified_by:"review"`; zusätzliche Check-Assessments haben keine Wirkung. Der Reviewer sieht die Python-Entscheidungen als Fakten mit ID, State, Check-IDs und K-IDs. Ein `approve`, das eigenen `not_met`-Assessments oder eigenen `blocking`-Findings widerspricht, ist ungültiger Output und geht in die begrenzte Outputreparatur. Nur ein ansonsten konsistentes `approve` bei einem durch Python als nicht erfüllt entschiedenen Checkkriterium wird zu `request_changes` mit Python-Finding (Kriterium, fehlgeschlagener Check und Outputtail), nicht zu ungültigem Output. Es folgt der normale, durch `max_review_rounds` begrenzte Revisionspfad.
 - Ein bestandenes Checkkriterium wird `demonstrated`, `by:"baseline"`, wenn mindestens einer seiner Checks an der Baseline `failed`, `timed_out` oder `error` war. Sonst ist es `met_not_demonstrated`, `by:"none"`: grün allein demonstriert keine Wirkung der Änderung.
-- Bei `grounding.counterfactual:"auto"`, einem solchen Kriterium sowie geänderten Test- **und** Nichttestdateien läuft höchstens eine Probe je Groundingentscheidung: private Workspace-/Gitkopie, zunächst Kontrolllauf der zugeordneten Checks mit `kind:"test"` mit der Änderung. Nur wenn alle bestehen, geänderte Nichttestdateien auf `base_commit` restaurieren bzw. neue entfernen, geänderte Tests behalten und dieselben Checks erneut starten. Scheitert die Kontrolle, ist die Probe `inconclusive`. Ein fehlschlagender zugeordneter Test promoviert das Kriterium zu `demonstrated`, `by:"probe"`; weiterhin grüne Tests nicht. `test_globs` bestimmt Testdateien. Kein passender Testcheck/Dateimix ergibt `not_needed`, Abschaltung `off`, Timeout/Fehler/nicht kopierbarer Workspace `inconclusive`. Die Probe selbst macht daraus keinen Laufdefekt; aktive Zeit und Cancel gelten weiter.
+- Bleibt die Menge der tatsächlich erforderlichen Checks leer, ist das Kriterium `undecided`. Es erhält keine Punkte. Die Lieferung nennt `criteria_without_checks`.
+- Die automatische Gegenprobe berücksichtigt zugeordnete Checks mit `kind:"test"` bei Änderungen an Test- und Nichttestdateien. `test_globs` bestimmt die Testpfade. Ohne passende Checks oder Dateien ergibt sich `not_needed`, bei deaktivierter Probe `off`.
+
+#### Gegenprobe je Testcheck
+
+`nodes/probe.py` führt für jeden Lauf des Tests eine neue Kopie aus demselben privaten Snapshot am gleichen Pfad aus. So kann der erste Testlauf weder Caches für den zweiten erzeugen noch Eingaben für ihn löschen. Für den Vergleich bleiben die neuen Tests erhalten, die übrigen Änderungen werden in der Kopie über die privaten Git-Objekte auf `base_commit` zurückgesetzt. Die Engine verwendet einen getrennten Index.
+
+Der Test muss mit dem Kandidaten bestehen. Besteht er anschließend auch mit dem ursprünglichen Code, ist kein Unterschied demonstriert. Andernfalls muss er mit dem alten Code ein zweites Mal scheitern und mit dem Kandidaten erneut bestehen. Erst diese Folge erlaubt `demonstrated` mit `by:"probe"`. Ein zugeordneter Test muss diesen Unterschied zeigen. Kein zugeordnetes Paar darf unvollständig sein. Ein anderes Kriterium kann unabhängig davon belegt sein.
+
+Die Gegenprobe verwendet ein Viertel der bei Beginn verbleibenden aktiven Zeit als Budget. Die Planung berücksichtigt die gemessene Checkdauer. Langsame Kopien, Zeitüberschreitung, fehlende Programme, geänderte Eingaben oder widersprüchliche Kontrollen können `inconclusive` ergeben. Fehler bei Sandbox oder Prozessbereinigung bleiben Fehler des Laufs. Wiederholung macht Reihenfolgeeffekte sichtbar, garantiert aber keine vollständige Kausalität.
 
 Jede angegebene Citation muss im **genau diesen Output erzeugenden Prompt** gezeigt worden sein (`unknown_citation`). Für ein Review-Assessment `met` ist mindestens eine gezeigte H-/K-ID nötig (`unsupported_assessment`); mit gültiger Citation wird es `attested`, nicht automatisch testbewiesen. `major`-/`blocking`-Findings brauchen ebenfalls H-/K-Citations. Jeder Findingpfad muss zu einer geänderten Datei gehören (`unsupported_finding`); er wird dadurch nicht zu einem Dateizugriff. Weitere Kriterienstates sind `not_met`, `unclear`, `undecided`; `by` ist `baseline|probe|review|none`.
 
@@ -95,6 +104,15 @@ Ein erstmals widerlegtes `blocked` im Schritt-/Lanescope wird unter `enforce` zu
 `grounding.jsonl` beginnt einmal bei Runanlage mit `settings {mode,weights}` (nicht erneut beim Resume). Pro ausgewertetem schema-gültigem Output folgt `output` mit `seq`, `ts`, `role`, `scope`, `node`, `lane`, `mode`, `weights`, `shown`, `cited`, `violations:[{kind,detail}]`, `absence:{verified,refuted,unverifiable}`, `targets:{total,seen}`, `unverifiable_target`, `accepted`. Schemafehler vor dieser Auswertung sind keine Groundingoutputs. Die letzte `criteria`-Zeile liefert Kriterien und Probe für die Bewertung. Auch verworfene Outputs bleiben im Trace und im Score. Tracezeilen und die Events `grounding`/`procedure` verwenden `plan:r<revision>` für den Planner, `review:<round>` für den Reviewer und `step:<id>`, `rev:<round>` bzw. `int:<wave>` für den Implementer.
 
 ### Score, `ground` und Lieferentscheidung
+
+Die Lanes teilen einen laufbezogenen Index der Evidenz-IDs und der Anzahl gültiger Tracezeilen.
+Er enthält keine Dateiinhalte und liegt außerhalb des Checkpoints. Unter dem jeweiligen Dateilock
+prüft die Engine vor dem Schreiben Dateikennung, Länge und Zeitstempel. Nach Neustart oder einer
+Änderung durch einen anderen Writer liest sie den betroffenen Index neu ein. Neue Evidenz eines
+Aufrufs wird gemeinsam geschrieben und geflusht. Ein abgerissener Anhang kann erneut registriert
+werden, weil die Engine nur IDs aus vollständigen JSON-Objekten zählt. Prüfungen und Scores lesen
+weiterhin die gespeicherten Zeilen. `evidence/bench-pipeline-grounding.py` prüft IDs, Nutzdaten und
+Sequenznummern und misst Schreibdauer, 95. Perzentil je Aufruf und Anzahl der fsync-Aufrufe.
 
 `grounding.py:score_trace` ist rein: gleicher Trace ergibt denselben Score, ohne Modell, Workspacezugriff oder Uhr. Mit `m` = Zahl der Kriterien in `demonstrated|met_not_demonstrated|attested` gilt:
 
@@ -112,7 +130,7 @@ adjusted = unadjusted * (1 - v)^2
 
 Komponenten mit leerem Nenner entfallen; ohne anwendbare Komponenten ist `trajectory=1`. Defaultgewichte `.5/.5`, Summe 1. Die Berechnung nutzt ungerundete Zwischenwerte, die Scorefelder werden auf vier Nachkommastellen gerundet. `violations` zählt einzelne Verstöße je Art, `v` dagegen Outputs mit irgendeinem Verstoß. Tiers: `clean` bei `v=0`, `minor` bei `0<v<=.10`, `major` bei `.10<v<=.25`, sonst `failing`. **Diese Namen/Grenzen sind Projektentscheidungen; das Paper legt keine Tiergrenzen fest.** Bei nur wenigen Modelloutputs pro Lauf verschiebt bereits ein einzelner verworfener Output das Tier (2 von 5 ergeben `failing`): Es beschreibt die Evidenzdisziplin der Modelle, nicht die fachliche Güte der gelieferten Änderung; unter `enforce` wurde jeder solche Output abgewiesen und repariert.
 
-Nach freigegebenem Review (auch bei deaktiviertem Review über `select_step`) folgt der feste Pythonknoten `ground`, Phase `review`, dann `package`. Er entscheidet Kriterien/Probe, schreibt den identitätsgebundenen Receipt `artifacts/grounding.json` und emittiert `criteria_decided` und `probe_finished`; Trace/Receipt vermeiden wiederholte Probes nach Crash. `report.md` enthält **Grounding** mit Scores, Verstoßzahlen, Kriterien/Entscheidungsmethode und Probe; `report.json.grounding`, `status.grounding` und am Liefer-Gate `pending.grounding` verwenden die Zusammenfassung. Vor dem ersten Output existiert sie bereits mit null Outputs und `criteria:[]` (der Default für die dann leere Trajektorie ist 1).
+Nach freigegebenem Review (auch bei deaktiviertem Review über `select_step`) folgt der feste Pythonknoten `ground`, Phase `review`, dann `package`. Er speichert die Entscheidung zu Kriterien und Probe im Trace. Danach schreibt er `criteria_decided` und `probe_finished` mit derselben `identity` und zuletzt den Receipt `artifacts/grounding.json`. Nach einem Abbruch zwischen Trace und Receipt ergänzt ein erneuter Aufruf nur fehlende Events und verwendet die aufgezeichnete Probe. `report.md` enthält **Grounding** mit Scores, Verstoßzahlen, Kriterien/Entscheidungsmethode und Probe; `report.json.grounding`, `status.grounding` und am Liefer-Gate `pending.grounding` verwenden die Zusammenfassung. Vor dem ersten Output existiert sie bereits mit null Outputs und `criteria:[]` (der Default für die dann leere Trajektorie ist 1).
 
 Lieferflags: `criteria_not_demonstrated` genau bei mindestens einem `met_not_demonstrated`; `grounding_violations` nur, wenn ein **angenommener** Output Verstöße hatte. Unter `enforce` repariert verworfene Antworten senken weiterhin den Score, setzen aber nicht dieses zweite Flag; unter `observe` angenommene Verstöße tun es. Die Flags sind Warnungen zur menschlichen Entscheidung, kein zusätzlicher Judge. Der Gate-Digest bindet Diffhash, Grounding und Flags.
 
@@ -456,14 +474,57 @@ Ownership ist eine sequenzielle **Knotengruppe**, nicht für jedes Feld genau ei
 | `limit` | Aufruf-/Token-/Zeit-/Datei-/Graphgrenze | terminal |
 | `invalid_input` | Konfiguration, Trust, Gate-Digest, aktiver Owner | CLI-Fehler exit 2; Vorabprüfungen soweit möglich vor Runanlage |
 
+**Retry timing and accounting.** LangGraph counts attempts. The graph waits
+inside the node using the pinned policy's exponential intervals and jitter.
+The stop signal and active deadline are checked at most 100 ms apart during
+sleep, subject to scheduling and I/O. Serial retries share the start of the
+node invocation. Parallel steps use the existing wave clock. Only a returned
+state update commits that node's duration. Uncheckpointed time on process
+exit or suspension is outside that measure.
+
+When an HTTP provider requests a specific delay, the gateway settles the
+reservation and persists the requested duration, target wall time and opaque
+configuration hash on the same usage row. Admission waits for the longest
+applicable delay *before* reserving. It never sleeps holding the usage file
+lock. Reopening derives time left from wall time, capped by the original delay,
+then uses a monotonic clock. The key covers provider, endpoint, model, key
+environment name and command. This is per run, so already-dispatched requests,
+other runs and different configurations can still hit provider limits.
+A single settlement function supplies counts to the return value, ledger
+and event. Reported usage takes precedence. Refusal and a confirmed HTTP
+connection failure before transmission release the token reservation.
+A read failure or ambiguous total timeout keeps it. Without reported usage,
+the visible estimate includes the arguments of valid and malformed calls
+once, excluding SDK diagnostics. Empty or truncated output keeps the
+reservation as a floor.
+
+The operator can resume a suspended run. Explicit credit or spend refusal
+on HTTP 429 ends the node without a retry. The event stream carries an
+optional `reason` and `retry_after_ms`, never the hash or raw headers.
+
 `runner.drive` suspendiert außerdem unerwartete Exceptions: Recovery bleibt möglich, ein interner Fehler ist damit aber nicht behoben. Das `warning`-Event mit Code `suspended` und das stderr-Log enthalten Exceptiontyp, redigierte Nachricht mit laufrelativen Pfaden (externe Pfade werden maskiert), `errno`, `winerror` und den innersten Engineframe als `Modul:Funktion`. Nicht jeder Plattenfehler wird als strukturierter terminaler `infrastructure`-Fehler klassifiziert; ein gewöhnlicher `OSError` kann diese Suspend-Grenze erreichen. Nicht pauschal „jeder Fehler hat bereits einen Bericht“ behaupten: Berichte entstehen bei erfolgreicher Finalisierung, nicht bei einem weiterhin suspendierten oder beim Schreiben selbst beschädigten Lauf.
 
 LangGraphs `add_node(timeout=...)` ist in der verwendeten API nur für **async**-Knoten zulässig. `step_timeout` unterbricht synchrones Python nicht sicher (API-Spike, zusätzlich nachprüfbar in der installierten Bibliothek). Dieser Graph bleibt synchron, um Locks, SQLite und Windows-Prozessbesitz einfach zu halten. Stattdessen:
 
-- Direkter HTTP-/Scripted-Modellaufruf im Daemon-Thread, Wartefrist `ModelConfig.timeout_s` (Standard 180 s, maximal 600 s). Nach Ablauf erhält der Aufrufer `TransientError`. **Der darunterliegende Providerthread lässt sich damit nicht zwangsweise abbrechen**; verspätete externe Arbeit/Kosten bleiben möglich.
-- Der `command`-Modellprovider läuft dagegen über einen eigenen Subprozess mit Gesamtdeadline und Prozessbaum-Cleanup vor einem Retry, nicht über den Daemon-Thread. Pro Aufruf entstehen private Request-/Responsedateien unter `tmp/provider`, die anschließend gelöscht werden. Exit 75 ist transient; andere Fehler oder ungültige Antworten sind `provider_rejected`. `SuspendRequested` passiert den Gateway unverändert: Parent-EOF während eines Commandaufrufs führt nach Cleanup zu Exit 5 / `suspended` statt terminalem Fehler; Resume wiederholt den unvollendeten Knoten.
+- Factory-built OpenAI-compatible models share the gateway's dedicated event
+  loop with one owned asynchronous client per model. The socket pool is reused
+  across calls. On stop, suspension or timeout the engine waits for task
+  cancellation before reporting the result. A local close cannot guarantee
+  cancellation or a refund by the remote service. The loop ends with the run,
+  evaluation or learning cycle. Scripted and injected synchronous clients keep
+  the daemon-thread adapter. It bounds how long the caller waits, but cannot
+  interrupt the injected function.
+- `ModelConfig.timeout_s` defaults to 180 seconds and caps at 600. Commands
+  use the smaller of this timeout and the remaining active budget. The owner
+  cleans up the process tree and private request and response files before a
+  retry. Exit 75 is transient. A parent disconnect suspends with exit 5.
+  Resuming can repeat an incomplete call. Explicit cancellation ends the run.
+- A provider error inside HTTP 200 is an infrastructure failure, unless the
+  provider explicitly reports throttling. JSON schema parsing can raise before
+  it returns a message. The gateway recovers reported usage on that path
+  and treats an output limit as an incomplete response in all three modes.
 - Subprozesse erhalten `timeout_s`; Windows startet suspendiert, ordnet vor dem Fortsetzen ein Job Object mit `KILL_ON_JOB_CLOSE` zu. POSIX benutzt eine eigene Prozessgruppe. Checks/Setup: Standard 600 s, maximal 3600 s; Gitadapter erhält `Limits.git_timeout_s` (Default 30 s); Docker-Preflight je 15 s, Cleanup/Sweep je Dockeraufruf 10 s.
-- `max_active_seconds` wird an Knotengrenzen geprüft. Es ist weder eine Wallclock-Frist über menschliche Wartezeit noch eine harte Unterbrechung beliebiger Python-I/O. Lanezeiten zählen gegen dasselbe `limits.max_active_seconds`; ein gemeinsamer Wave-Zeitanker begrenzt die parallele Arbeit, beim Merge wird die längste Lanezeit übernommen statt überlappende Lanezeiten zu addieren; fehlgeschlagene Retries/Interrupts liefern nicht dieselben Zustandsupdates wie regulär abgeschlossene Knoten.
+- `max_active_seconds` wird an Knotengrenzen, bei Modellaufrufen und während Wartezeiten vor Modellaufrufen geprüft. Es ist weder eine Wallclock-Frist über menschliche Wartezeit noch eine harte Unterbrechung beliebiger Python-I/O. Lanezeiten zählen gegen dasselbe `limits.max_active_seconds`; ein gemeinsamer Wave-Zeitanker begrenzt die parallele Arbeit, beim Merge wird die längste Lanezeit übernommen statt überlappende Lanezeiten zu addieren; fehlgeschlagene Retries/Interrupts liefern nicht dieselben Zustandsupdates wie regulär abgeschlossene Knoten.
 - `recursion_limit(limits)` setzt `planning = 1 + 2*max_plan_context_rounds + max_output_repairs`, `work = 1 + max_output_repairs + 2*max_step_context_rounds + 3*max_step_attempts` und `reviews = (max_review_rounds + 1)*(1 + max_output_repairs)`. Ergebnis: `17 + (max_replans + 1) * (planning + max_plan_steps * (2*work + 6) + 2) + max_review_rounds*work + reviews`, mit Defaults **688**. Die Reserve enthält pro Plangeneration vollständige Lane- und Integrationsarbeit samt Kontrollknoten; innere Lane-Supersteps zählen ebenfalls. Damit zählen Output-Reparaturen auch beim ersten Review und Kontext-/Reparaturbudgets nur einmal je Scope, nicht je Editversuch. `GraphRecursionError` finalisiert außerhalb des Graphen mit `limit/recursion_limit`.
 
 Datei-/Promptgrenzen aus `Limits`: Datei 1 MB, Snapshot 20.000 Dateien/100 MB, geänderte Dateien 25, Kontextabruf 100 KB/Item 20 KB, 100 Suchtreffer, Prompt 200 KB. Harte Konfigurationsobergrenzen stehen in `config.py`. `WorkspaceRepo` verwendet bei Initialisierung und weiteren Repooperationen `Limits.git_timeout_s`. Checks und Setup reichen `max_log_bytes`/`max_output_tail_bytes` bis zum Prozessadapter durch. Bei `json_text` wird das Schema vor dem Bounding eingerechnet; der Gateway prüft zusätzlich System+User inklusive Schema gegen `max_prompt_bytes` zuzüglich der tatsächlich gerenderten Guidancebytes innerhalb ihrer eigenen Zulage (keine Grenze für HTTP-Hüllenbytes).
@@ -486,16 +547,22 @@ Nur Betreiberkonfiguration bzw. feste Python-Argumente erzeugen argv. `shell=Fal
 
 ### Native Scranton-Sandbox
 
-Für neue Pipeline-Läufe ist `scranton` der Standard. Dieser Modus ist in dieser Version nur unter Windows verfügbar; fehlende Voraussetzungen führen zum Infrastrukturfehler, nicht zum Wechsel auf Docker, Host oder Low. Host bedeutet keine OS-Isolation und verlangt bei echten Läufen ausdrücklich `--trust-host`; für Fortsetzungen über den Supervisor bleibt bestehendes Vertrauen unverändert.
+Für neue Pipeline-Läufe ist `scranton` der Standard. Fehlende Voraussetzungen führen zum Infrastrukturfehler, nicht zum Wechsel auf Docker, Host oder Low. Host bedeutet keine OS-Isolation und verlangt bei echten Läufen ausdrücklich `--trust-host`; für Fortsetzungen über den Supervisor bleibt bestehendes Vertrauen unverändert.
+
+Auf macOS erzeugt `tools/pipeline-sandbox.js` nach exklusiver Anlage mit `allocate` über `seatbelt` die Profile für die Python-Engine. Sie gelten jeweils für die geprüfte Arbeitskopie, Runner-Bindung, Umgebung und Betriebsart. Vor dem Start jedes Befehls prüft die Engine erneut Ordner und geschützte Besitzmarkierung. Nur der Inhalt der Arbeitskopie wird in eine Lane kopiert. Ein Kopieren der Wurzelattribute kann auf APFS die Erstellungszeit und die Zugriffsrechte der Lane verändern.
+
+`tools/seatbelt.py` ruft `/usr/bin/sandbox-exec` mit separatem temporären Home und einer eigenen Prozessgruppe auf. Ein fester Monitor erhält die Steuerpipe. Bei Abbruch oder Tod des Owners beendet er die Gruppe. Der Programmaufruf verwendet positionsgetreue Argumente. Die Engine wertet keinen Tooltext als Shellcode aus. Ein Prozess mit neuer Session kann die Gruppe verlassen. Der Preflight prüft zuerst erfolgreiche, dann verweigerte Zugriffe in einem temporären Projekt und auf einen lokalen TCP-Listener. Checks laufen offline. Nur `low` erlaubt Netz für ausdrücklich markierte Setup-Befehle. Linux nutzt `bwrap` mit derselben Netzwerkregel und einem eigenen Schreibtest. Grenzen und Tests stehen in [ISOLATION.md](../../docs/ISOLATION.md#pipeline-check-and-setup-isolation).
+
+Unter Windows gelten folgende Betriebsarten.
 
 - `low` (Standard): eingeschränktes Token mit niedriger Integritätsstufe. Eigener Arbeitsordner und privates Temp sind beschreibbar; andere bereits vorhandene Low-Bereiche können weiterhin beschreibbar sein. Normale Medium-Dateien bleiben lesbar, Netzwerk bleibt für Checks und Setup offen (`low-integrity`, `check_network:"allow"`).
 - `strict`: AppContainer ohne Capabilities. Lesezugriff richtet sich nach den AppContainer-Rechten; Checks und Setup laufen ohne Netz (`appcontainer`, `check_network:"none"`). `setup[i].network:true` wird vor der Ausführung abgewiesen. Für Setup mit Netz bei netzlosen Checks Docker ausdrücklich wählen; keine breiten Zugriffsrechte auf Benutzer- oder Toolchainordner erteilen.
 
-Die Engine verwendet den Node-Runner `tools/pipeline-sandbox.js` über das absolute JSON-argv in `SCRANTON_PIPELINE_NATIVE_COMMAND`. Er nutzt dieselbe native Policy, denselben Windows-Helfer und dieselbe Härtung des Scranton-Credentialstores wie Team. Protokoll 1 trennt die echte Verfügbarkeitsprüfung (`probe`), exklusive Arbeitsordneranlage (`allocate`), Befehlsausführung (`exec`) und Wiederherstellung von Strict-Profilen (`recover`). Hauptworkspace, Lanes, Probe und Eval bekommen eigene gekennzeichnete Bäume; der reservierte Marker `.scranton-sandbox-owned` ist weder Teil von Kopien noch von Git, Diff oder Lieferung. Native bindet kein `/workspace/.pipeline` ein: Setupausgaben bleiben im Arbeitsordner, temporäre Dateien liegen in einem privaten Tempordner. Git und Modellaufrufe einschließlich der Completion-Bridge bleiben auf dem Host.
+Unter Windows verwendet die Engine den Node-Runner `tools/pipeline-sandbox.js` über das absolute JSON-argv in `SCRANTON_PIPELINE_NATIVE_COMMAND`. Er nutzt dieselbe native Policy, denselben Windows-Helfer und dieselbe Härtung des Scranton-Credentialstores wie Team. Protokoll 1 trennt die echte Verfügbarkeitsprüfung (`probe`), exklusive Arbeitsordneranlage (`allocate`), Befehlsausführung (`exec`) und Wiederherstellung von Strict-Profilen (`recover`). Hauptworkspace, Lanes, Probe und Eval bekommen eigene gekennzeichnete Bäume; der reservierte Marker `.scranton-sandbox-owned` ist weder Teil von Kopien noch von Git, Diff oder Lieferung. Native bindet kein `/workspace/.pipeline` ein: Setupausgaben bleiben im Arbeitsordner, temporäre Dateien liegen in einem privaten Tempordner. Git und Modellaufrufe einschließlich der Completion-Bridge bleiben auf dem Host.
 
 Die Engine steuert Zeitlimit und Abbruch; unter Windows hält der äußere Job Node und Helfer, der innere Job den Toolprozessbaum. Ein separater atomarer Receipt meldet Ergebnis oder Infrastrukturfehler; stdout/stderr enthalten nur Toolausgaben und werden nicht zur Fehlerklassifikation verwendet. `exited` mit 124 oder 125 ist ein normales Toolergebnis. Retained pipes bleiben `output_not_closed`; native Policy-, Start-, Ownership- oder Protokollfehler führen zu `sandbox_failed`, auch bei optionalen Checks. Strict-Profile werden vor Erstellung für die laufbezogene Wiederherstellung protokolliert. Das genaue Wire-Format und die Status-/Eventfelder stehen im [Pipeline-Vertrag](../../.enma/pipeline-contract.md#18-pipeline-sandboxing).
 
-Nicht in dieser Version: native Pipeline-Sandbox für macOS/Linux, eine `internetClient`-artige Capability für Strict-Setup, erneute Vertrauensbestätigung alter Hostläufe, ein typisierter Helfer-Rückkanal statt Exit 125 und weniger Aufwand beim erneuten Kennzeichnen großer Bäume pro Befehlsstart.
+Nicht in dieser Version: eine `internetClient`-artige Capability für Strict-Setup, erneute Vertrauensbestätigung alter Hostläufe, ein typisierter Helfer-Rückkanal statt Exit 125 und weniger Aufwand beim erneuten Kennzeichnen großer Bäume pro Befehlsstart.
 
 ### Docker-Sandbox
 
@@ -524,9 +591,18 @@ Runverzeichnisse enthalten Aufgabe, Kontext in Checkpoints, Diffs und Prüfausga
 
 ### Menschliche Gates und Idempotenz
 
-Plan: SHA-256 des kanonischen Plans, Freigabe standardmäßig immer. `auto_low_risk` greift nur ohne die Python-Flags `dependency_manifest_change`, `deletes_files`, `many_files` (>10), `ci_or_build_config`, `baseline_red`, bei Neuplanung immer `replan`. „Keine Flags“ ist kein Sicherheitsnachweis. Lieferung: nur bei `apply`, nie automatisch; Digest bindet den Diffhash, die Groundingzusammenfassung und die Liefer-Risikoflags; `delivery.diff_sha256` bleibt der reine Diffhash. Resume vergleicht Gate/Digest mit Status, Checkpoint-Interrupt und Artefaktdatei, bevor es fortsetzt.
+Ein Plan braucht standardmäßig die Freigabe seines SHA-256-Digests. Der Modus `auto_low_risk` greift nur ohne `dependency_manifest_change`, `deletes_files`, `many_files` (mehr als zehn), `ci_or_build_config` oder `baseline_red`. Neuplanung verlangt mit `replan` immer eine neue Entscheidung. Bei `apply` bindet der Lieferdigest den Diffhash, die Groundingzusammenfassung und die Risikoflags. `delivery.diff_sha256` bleibt der reine Diffhash.
 
-Vor Edits wird auf den im Zustand aufgezeichneten HEAD zurückgesetzt. Quellübernahme prüft alle Zielpfade vorab: Änderungen/Löschungen verlangen den ursprünglichen Manifesthash, Neuanlagen Abwesenheit; Originale werden gesichert, Fortschritt journalisiert und bei I/O-Fehler zurückgerollt. Wiederholung prüft Journal-/Backup-/Zielhashes. Dies ist kein Lock gegen einen fremden Editor, der zwischen Prüfung und Schreiben dieselben Dateien verändert; menschliche Paralleländerungen vermeiden.
+`recovery.py` liest den Interrupt aus demselben Checkpoint, dessen Ausführung fortgesetzt wird. Die Engine prüft Gate, Digest und die Datei aus dem Interrupt. Die öffentliche Pfadanzeige kann maskiert sein und entscheidet nie über den Dateizugriff. Die erste gespeicherte Entscheidung gehört genau dieser Checkpoint-ID. Ein neuer Interrupt mit demselben Digest übernimmt sie nicht. Nach einem Prozessabbruch unterscheidet der Runner, ob er die Antwort erneut zustellen muss oder ob der Graph sie bereits erhalten hat. Eine Ablehnung oder fertige Lieferentscheidung ist auch ohne aktive Modellverbindung möglich.
+
+#### Übernahme in die Quelle
+
+1. `tools/approved.py` liest die privaten Basis- und Zielcommits und prüft das freigegebene Manifest, den Diffhash sowie die Liste aus Aktion und Pfad. Die Inhalte kommen aus dem freigegebenen Git-Baum in ein separates temporäres Verzeichnis. Änderungen in einer liegen gebliebenen Arbeitskopie entscheiden nicht über die Lieferung.
+2. `tools/workspace_lock.py` und `src/core/workspace-lock.js` koordinieren Team und Pipeline über dieselbe lokale SQLite-Sperre pro Quellverzeichnis. Ein abgestürzter Prozess hält die Sperre nicht weiter. Das setzt ein gemeinsames temporäres Verzeichnis und eine gemeinsame Dateisystemsicht voraus.
+3. `tools/delivery.py` prüft alle Zielpfade. Änderungen und Löschungen brauchen die ursprünglichen Bytes und passende Metadaten. Neuanlagen verlangen freie Pfade. Vor dem Austausch werden die Sicherungen und die nächsten Operationen protokolliert. Die Freigabe behandelt nur die aufgeführten Dateien. Die Engine verändert weder HEAD noch Index des Quellprojekts.
+4. Eine Wiederaufnahme prüft Journal, Sicherungen und Identität der tatsächlich installierten Dateien. Ein bestätigter Abschluss bleibt erhalten. Bei einem Konflikt versucht die Engine nur eigene Änderungen zurückzunehmen und lässt unklare Dateien zur Prüfung stehen. Sie kann eine unterbrochene Rücknahme fortsetzen.
+
+Die Sperre serialisiert kooperierende Scranton-Prozesse auf demselben Rechner. Ein fremder Editor kann zwischen letzter Prüfung und Dateisystemoperation speichern. Ein Prozessabbruchtest erfasst weder Stromausfall noch sämtliche Dateisysteme. Das Journal ist daher kein allgemeines Mehrdatei-Transaktionssystem.
 
 Die Usage-Datei überlebt Prozesswechsel; vor jedem Aufruf wird unter Lock eine dauerhafte Reservierung geschrieben und anschließend durch das Ergebnis ersetzt. Scripted-Modelle zählen ihren Rollen-/Scopecursor darüber. Dennoch besteht kein Exactly-once-Protokoll mit einem externen Modellservice: ein Crash kann eine Reservierung ohne vollständige tatsächliche Tokenabrechnung zurücklassen; ein erneut ausgeführter Modellknoten kann eine andere Antwort liefern. Replay-Sicherheit der Dateioperationen und externe Aufruf-Idempotenz sind verschiedene Eigenschaften.
 
@@ -537,7 +613,8 @@ Die Usage-Datei überlebt Prozesswechsel; vor jedem Aufruf wird unter Lock eine 
 | Datei | Zweck |
 |---|---|
 | `run.json`, `config.json` | Anfrage/Workspacepfad und validierte Konfigurationskopie; Digestkontrolle beim Resume |
-| `checkpoints.sqlite` | Zustand und Interrupts |
+| `checkpoints.sqlite` | Zustand, Interrupts und die an den Checkpoint gebundene Antwort in `scranton_receipts` |
+| `allocations/<slot>.json` | Verzeichnisidentität und Markernachweis für Arbeitskopie, Lane und Gegenprobe. Unbekannte oder ersetzte Verzeichnisse werden nicht rekursiv entfernt. |
 | `events.jsonl` | sequenzierte, gelockte, pro Append geflushte/fsyncte Events |
 | `usage.jsonl` | Aufruf-/Tokenledger, auch Fehler; fehlende Modellusage wird geschätzt |
 | `status.json` | atomarer, abfragbarer Lebenszyklussnapshot, einschließlich `grounding` und `procedure` |
@@ -585,11 +662,17 @@ src/scranton_pipeline/
   routing.py                     reine konditionale Entscheidungen
   limits.py                      berechnete Rekursionsreserve
   runner.py                      Owner, Checkpoints, Start/Resume/Cancel/Status
+  recovery.py                    Run-Identität, Interrupt, Antwort und Wiederaufnahme
+  public_records.py              typisierte öffentliche Status- und Eventdaten
+  privacy.py                     Masken für bestehende lokale Artefakte
   report.py                      deterministische Berichte und Statusprojektion
   observability.py               Events, Usage, Status-I/O und JSON-Logging
   agents/command.py              Completion-Subprozessprotokoll v1 und private Promptdateien
   agents/gateway.py              begrenzter Modellaufruf und Outputvalidierung
   agents/providers.py            Modelladapter und scripted Replay
+  agents/direct.py, transport.py   Direct HTTP client ownership and cancellation
+  agents/response_error.py         Provider failures and usage recovery
+  agents/settlement.py             Shared token and charge rules
   agents/prompts.py              versionierte, begrenzte Promptbuilder
   nodes/common.py                Dependencies und Schritt-/Revisionsscope
   nodes/planner.py               Planvalidierung, Risikoflags und Outputreparatur
@@ -610,6 +693,10 @@ src/scranton_pipeline/
   tools/native_sandbox.py        Scranton-Adapter, Runner-Protokoll und Preflight
   sandbox_image/Dockerfile        paketiertes Pipeline-Image
   tools/checks.py                sequenzielle Checkausführung und Ergebnisstatus
+  tools/allocations.py           Identität und Bereinigung privater Verzeichnisse
+  tools/approved.py              freigegebene Git-Objekte und Diffbindung
+  tools/delivery.py              Quellübernahme, Journal und Rücknahme
+  tools/workspace_lock.py        gemeinsamer Schreibzugriff mit Team
   tools/secrets.py               Muster-/Wertredaktion
 tests/conftest.py                 lokale temporäre Fixtures
 tests/unit/test_fs_context.py     Pfade, Junctions und Kontext

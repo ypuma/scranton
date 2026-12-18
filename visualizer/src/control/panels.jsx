@@ -1,163 +1,183 @@
-// The run control's panels in the main column: the human-answer panel, the exit output of a run process that died,
-// recovery of a chat an earlier run still holds with the note a release leaves, and the empty state's words.
-// Rendered from run-panels-store.js; control-panel.js decides what they say. Server text is only ever a text child.
+// Each decision stays in the work column so it cannot be dismissed with a drawer.
+import { Dictation } from '../shared/dictation.jsx';
+import { submitKey, shortcutKey } from '../shared/focus.js';
 import { useEffect, useRef } from 'react';
 import { Button } from '@astryxdesign/core/Button';
-import { Card } from '@astryxdesign/core/Card';
 import { Code } from '@astryxdesign/core/Code';
-import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { VStack } from '@astryxdesign/core/VStack';
+import { shortcut } from '/js/platform.js';
 import { StatusLine } from '../status-line.jsx';
 import { useStore } from '../use-store.js';
 
-// the panels sit in the older page's column, spaced as its other panels are
-const SLOT = { margin: 'var(--s3) var(--gutter) 0' };
-const PRE = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 };
-const WAITING = { borderColor: 'var(--color-border-warning)' };
-const FAILED = { borderColor: 'var(--color-border-error)' };
-const control = (id) => {
-  const el = document.getElementById(id);
-  return el?.matches('input, textarea, button, [tabindex]') ? el : el?.querySelector('input, textarea, button') ?? el;
-};
-
-// focus follows the store's requests; 'hitl-first' is the first decision button
-function useFocus(s) {
+function useFocus(store, part, { to, seq }) {
   useEffect(() => {
-    const to = s.focus.to;
-    if (!to) return;
-    requestAnimationFrame(() => {
-      const el = to === 'hitl-first' ? document.querySelector('#hitl-actions button') : control(to);
-      el?.focus();
+    if (!to?.startsWith(part + '-')) return;
+    const frame = requestAnimationFrame(() => {
+      const node = to === 'hitl-first' ? document.querySelector('#hitl-actions button') : document.getElementById(to);
+      const target = node?.matches('textarea, button, [tabindex]') ? node : node?.querySelector('textarea, button');
+      if (!target || !store.consumeFocus(seq)) return;
+      if (to.endsWith('-title')) {
+        target.focus({ preventScroll: true });
+        target.closest('.run-panel')?.scrollIntoView?.({ block: 'nearest' });
+      } else target.focus();
     });
-  }, [s.focus.seq]);
+    return () => cancelAnimationFrame(frame);
+  }, [store, part, to, seq]);
 }
 
-function Head({ id, title, meta }) {
+function RunPanel({ id, label, title, meta, action, children }) {
+  const name = id === 'exit' ? 'exit-panel' : id;
   return (
-    <HStack gap={3} vAlign="baseline">
-      <Text type="supporting" aria-hidden="true" style={{ color: 'var(--color-text-warning)' }}>■</Text>
-      <Heading level={2}><span id={id} tabIndex={-1}>{title}</span></Heading>
-      {meta && <Text type="supporting" id={`${id.replace('-title', '')}-meta`} title={meta} style={{ marginLeft: 'auto', fontFamily: 'var(--font-family-code)' }}>{meta}</Text>}
-    </HStack>
+    <section className="run-slot" aria-label={label}>
+      <article id={name} className="run-panel" aria-labelledby={id + '-title'}>
+        <header className="run-heading">
+          <VStack gap={1}>
+            <HStack className="run-caption" vAlign="center" wrap="wrap" gap={2}>
+              <strong>{label}</strong>
+              {meta && <small id={id + '-meta'}>{meta}</small>}
+            </HStack>
+            <h2 id={id + '-title'} tabIndex={-1}>{title}</h2>
+          </VStack>
+          {action}
+        </header>
+        {children}
+      </article>
+    </section>
+  );
+}
+
+function Feedback({ h, store }) {
+  function submit(ev) {
+    ev.preventDefault();
+    if (!h.disabled) store.act('sendFeedback');
+  }
+  function keys(ev) {
+    if (h.disabled || !shortcutKey(ev)) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      store.act('cancelFeedback');
+    } else if (submitKey(ev)) submit(ev);
+  }
+  return (
+    <form id="hitl-feedback" noValidate onSubmit={submit}>
+      <VStack gap={3}>
+        <TextArea id="hitl-text" label={<>{h.feedbackLabel} <Text type="supporting">The milestone continues after you send.</Text></>}
+          value={h.feedback.text} rows={4} htmlMaxLength={16000} onChange={(v) => store.act('setFeedback', v)} onKeyDown={keys}
+          isReadOnly={h.disabled} status={h.feedback.invalid ? { type: 'error' } : undefined}
+          aria-describedby={h.feedback.invalid ? 'hitl-count hitl-status' : 'hitl-count'} />
+        <HStack gap={2} vAlign="center" wrap="wrap" className="run-reply">
+          <small id="hitl-count">{h.feedback.count}</small>
+          <Dictation target="hitl-text" owner={h.key} />
+          <small className="run-key">{shortcut('Enter')} to send</small>
+          <Button id="hitl-cancel" label="Cancel" isDisabled={h.disabled} onClick={() => store.act('cancelFeedback')} />
+          <Button id="hitl-send" type="submit" variant="primary" label="Send feedback" isDisabled={h.disabled} />
+        </HStack>
+      </VStack>
+    </form>
   );
 }
 
 function Hitl({ h, store }) {
-  const submit = (ev) => {
-    ev.preventDefault();
-    store.act('sendFeedback');
-  };
-  const keys = (ev) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      store.act('cancelFeedback');
-    } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) submit(ev);
-  };
+  const starts = [h.title + ': '];
+  if (/[.!?:]$/.test(h.title)) starts.push(h.title + ' ');
+  const prefix = starts.find(start => h.reason?.startsWith(start));
+  const reason = prefix ? h.reason.slice(prefix.length) : h.reason;
   return (
-    <Card role="region" id="hitl" aria-labelledby="hitl-title" padding={4} style={{ ...SLOT, ...WAITING }}>
-      <VStack gap={3}>
-        <Head id="hitl-title" title={h.title} meta={h.meta} />
-        <Text as="p" display="block" id="hitl-reason" style={{ ...PRE, maxHeight: '4.8em', overflow: 'auto', fontFamily: 'var(--font-family-code)' }}>{h.reason}</Text>
-        {h.actions && (
-          <HStack gap={2} wrap="wrap" id="hitl-actions" role="group" aria-label="Your decision">
-            {h.options.map((o) => (
-              <Button key={o.decision} id={`hitl-decision-${o.decision}`} data-decision={o.decision} label={o.label} variant={o.primary ? 'primary' : undefined}
-                isDisabled={h.disabled} aria-expanded={o.decision === 'feedback' ? h.feedback.open : undefined} onClick={() => store.act('decide', o.decision)} />
-            ))}
-          </HStack>
-        )}
-        {h.actions && h.feedback.open && (
-          <form id="hitl-feedback" noValidate onSubmit={submit}>
-            <VStack gap={2}>
-              <TextArea id="hitl-text" label={<>{h.feedbackLabel} <Text type="supporting">sent to its inbox, then the milestone continues</Text></>}
-                value={h.feedback.text} rows={4} htmlMaxLength={16000} onChange={(v) => store.act('setFeedback', v)} onKeyDown={keys}
-                status={h.feedback.invalid ? { type: 'error' } : undefined} aria-describedby="hitl-count" />
-              <HStack gap={2} hAlign="end" vAlign="center" wrap="wrap">
-                <span className="dictate" data-dictate="hitl-text" hidden />
-                <Text type="supporting" id="hitl-count">{h.feedback.count}</Text>
-                <Button id="hitl-cancel" label="Cancel" onClick={() => store.act('cancelFeedback')} />
-                <Button id="hitl-send" type="submit" variant="primary" label="Send feedback" isDisabled={h.disabled} />
-              </HStack>
-            </VStack>
-          </form>
-        )}
-        <HStack gap={2} vAlign="center" wrap="wrap">
-          <div id="hitl-status" tabIndex={-1}><StatusLine text={h.status.text} tone={h.status.tone} /></div>
-          {h.status.again && <Button id="hitl-again" size="sm" label="Answer again" onClick={() => store.act('answerAgain')} />}
+    <RunPanel id="hitl" label={h.actions ? 'Decision needed' : 'Your answer'} title={h.title} meta={h.meta}>
+      {reason && reason !== h.title && <p className="run-evidence" id="hitl-reason" tabIndex={0}>{reason}</p>}
+      {h.actions && (
+        <HStack gap={2} wrap="wrap" className="run-options" id="hitl-actions" role="group" aria-label="Your decision">
+          {h.options.map(o => (
+            <Button key={o.decision} id={`hitl-decision-${o.decision}`} data-decision={o.decision} label={o.label}
+              variant={o.primary && !h.feedback.open ? 'primary' : undefined} isDisabled={h.disabled}
+              aria-expanded={o.decision === 'feedback' ? h.feedback.open : undefined} onClick={() => store.act('decide', o.decision)} />
+          ))}
         </HStack>
-      </VStack>
-    </Card>
+      )}
+      {h.actions && h.feedback.open && <Feedback h={h} store={store} />}
+      <footer className="run-result" id="hitl-status" tabIndex={-1}>
+        <StatusLine text={h.status.text} tone={h.status.tone} />
+        {h.status.again && <Button id="hitl-again" size="sm" label="Answer again" onClick={() => store.act('answerAgain')} />}
+      </footer>
+    </RunPanel>
   );
 }
 
 function Exit({ x, store }) {
   const tail = useRef(null);
-  // the end of the output is what explains the exit: it is in view first
   useEffect(() => {
     if (tail.current) tail.current.scrollTop = tail.current.scrollHeight;
-  }, [x.key]);
+  }, [x.key, x.tail]);
   return (
-    <Card role="region" id="exit-panel" aria-labelledby="exit-title" padding={0} style={{ ...SLOT, ...FAILED, overflow: 'hidden' }}>
-      <HStack gap={3} vAlign="center" style={{ padding: 'var(--spacing-2) var(--spacing-2) var(--spacing-2) var(--spacing-4)' }}>
-        <Heading level={2}><span id="exit-title">{x.title}</span></Heading>
-        <Text type="supporting" id="exit-aside" title={x.asideTitle} style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{x.aside}</Text>
-        <Button id="exit-dismiss" size="sm" label="Dismiss" onClick={() => store.act('dismissExit')} />
-      </HStack>
-      {x.hint && <Text as="p" display="block" id="exit-hint" weight="semibold" style={{ margin: 0, padding: '0 var(--spacing-4) var(--spacing-2)' }}>{x.hint}</Text>}
-      <Text as="div" display="block" id="exit-tail" ref={tail} tabIndex={0} aria-label="Last output of the run process"
-        style={{ ...PRE, maxHeight: '16rem', overflow: 'auto', padding: 'var(--spacing-3) var(--spacing-4)', fontFamily: 'var(--font-family-code)', borderTop: '1px solid var(--color-border)' }}>
-        {x.tail}
-      </Text>
-    </Card>
+    <RunPanel id="exit" label={x.stopRequested ? 'Stop requested' : 'Run interrupted'} title={x.title}
+      action={<Button id="exit-dismiss" size="sm" label="Dismiss" onClick={() => store.act('dismissExit')} />}>
+      <small id="exit-aside" title={x.asideTitle}>{x.aside}</small>
+      {x.hint && <p id="exit-hint">{x.hint}</p>}
+      <pre className="run-evidence" id="exit-tail" ref={tail} role="region" aria-label="Last output of the run process" tabIndex={0}>
+        {x.tail || 'No output captured'}
+      </pre>
+    </RunPanel>
   );
 }
 
 function Recovery({ r, store }) {
+  const state = { alive: 'Process active', gone: 'Process ended', unknown: 'Process unverified' }[r.owner] ?? 'Recovery';
   return (
-    <Card role="region" id="recovery" aria-labelledby="recovery-title" padding={4} style={{ ...SLOT, ...WAITING }}>
-      <VStack gap={3}>
-        <Head id="recovery-title" title={r.title} meta={r.meta} />
-        <Text as="p" display="block" type="supporting" id="recovery-detail" style={{ margin: 0, maxWidth: '72ch' }}>{r.detail}</Text>
-        {r.error && (
-          <Text as="p" display="block" id="recovery-error" style={{ ...PRE, paddingLeft: 'var(--spacing-3)', borderLeft: '2px solid var(--color-border-error)', fontFamily: 'var(--font-family-code)' }}>{r.error}</Text>
-        )}
-        {r.times && <Text as="p" display="block" type="supporting" id="recovery-times" style={{ margin: 0 }}>{r.times}</Text>}
-        <HStack gap={2} wrap="wrap">
-          {r.stop.shown && <Button id="recovery-stop" label={r.stop.label} isDisabled={r.stop.disabled} onClick={() => store.act('stopOrphan')} />}
-          {r.release.shown && <Button id="recovery-release" label={r.release.label} aria-haspopup="dialog" isDisabled={r.release.disabled} onClick={() => store.act('release')} />}
-          <Button id="recovery-check" size="sm" label="Check again" onClick={() => store.act('checkRecovery')} />
+    <RunPanel id="recovery" label={state} title={r.title} meta={r.meta}>
+      <p id="recovery-detail">{r.detail}</p>
+      {(r.host || r.times) && (
+        <HStack className="run-identity" gap={3} wrap="wrap">
+          {r.host && <small>Host <bdi>{r.host}</bdi></small>}
+          {r.times && <small id="recovery-times">{r.times}</small>}
         </HStack>
-        <StatusLine id="recovery-status" text={r.status} />
+      )}
+      {r.error && <pre className="run-evidence" role="region" aria-label="Recovery error" tabIndex={0} id="recovery-error">{r.error}</pre>}
+      <HStack gap={2} wrap="wrap" className="run-options">
+        {r.stop.shown && <Button id="recovery-stop" label={r.stop.label} aria-haspopup="dialog" isDisabled={r.stop.disabled} onClick={() => store.act('stopOrphan')} />}
+        {r.release.shown && <Button id="recovery-release" label={r.release.label} aria-haspopup="dialog" isDisabled={r.release.disabled} onClick={() => store.act('release')} />}
+        <Button id="recovery-check" label="Check again" onClick={() => store.act('checkRecovery')} />
+      </HStack>
+      <StatusLine id="recovery-status" text={r.status} />
+    </RunPanel>
+  );
+}
+
+function Empty({ e, store }) {
+  if (e.kind === 'offline') return (
+    <HStack className="run-offline" gap={3} vAlign="center" wrap="wrap">
+      <VStack gap={1}>
+        <strong role="status">{e.title}</strong>
+        <Text type="supporting">{e.detail}</Text>
       </VStack>
-    </Card>
+      <Button id="control-retry" label="Retry" onClick={() => store.act('retryControl')} />
+    </HStack>
+  );
+  if (e.kind === 'checking') return <Text type="supporting" role="status">{e.title}…</Text>;
+  if (!e.enabled) return (
+    <Text as="p" display="block" id="empty-cli"><Text weight="semibold">No run yet</Text> - start one with <Code>scranton run &quot;...&quot;</Code> or <Code>scranton demo</Code></Text>
+  );
+  return (
+    <VStack id="empty-control" data-kind={e.kind || undefined} gap={1}>
+      <Text weight="semibold" id="empty-control-title">{e.title}</Text>
+      <Text type="supporting" id="empty-control-detail">{e.detail ?? <>Start with New run or use <Code>scranton run &quot;...&quot;</Code> in a terminal.</>}</Text>
+    </VStack>
   );
 }
 
 export function RunPanels({ store, part }) {
   const s = useStore(store);
-  useFocus(s);
+  useFocus(store, part, s.focus);
   if (part === 'hitl') return s.hitl ? <Hitl h={s.hitl} store={store} /> : null;
   if (part === 'exit') return s.exit ? <Exit x={s.exit} store={store} /> : null;
-  if (part === 'recovery') {
-    return (
-      <>
-        {s.recovery && <Recovery r={s.recovery} store={store} />}
-        {/* what a release could not check (Docker unreachable); shown once, after the panel is gone */}
-        {s.releaseNote && <Text as="p" display="block" type="supporting" id="release-note" style={{ ...SLOT, overflowWrap: 'anywhere' }}>{s.releaseNote}</Text>}
-      </>
-    );
-  }
-  // the empty state's words: the terminal commands without the control API, else what to do in this chat
-  const e = s.empty;
-  if (!e.enabled) {
-    return <Text as="p" display="block" id="empty-cli"><Text weight="semibold">No run yet</Text> - start one with <Code>scranton run &quot;...&quot;</Code> or <Code>scranton demo</Code></Text>;
-  }
-  return (
-    <Text as="p" display="block" id="empty-control" data-kind={e.kind || undefined}>
-      <Text weight="semibold" id="empty-control-title">{e.title}</Text> - <span id="empty-control-detail">{e.detail ?? <>start one with New run, or <Code>scranton run &quot;...&quot;</Code> in a terminal</>}</span>
-    </Text>
+  if (part === 'recovery') return (
+    <>
+      {s.empty.kind === 'offline' && <section className="run-slot"><Empty e={s.empty} store={store} /></section>}
+      {s.recovery && <Recovery r={s.recovery} store={store} />}
+      {s.releaseNote && <p id="release-note" className="run-slot">{s.releaseNote}</p>}
+    </>
   );
+  return s.empty.kind === 'offline' ? null : <Empty e={s.empty} store={store} />;
 }

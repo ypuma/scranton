@@ -634,8 +634,7 @@ LangGraph.js - contradicts the Python requirement; rejected.
 Model: a chat has a fixed engine. `chat.json` gains optional `engine: "pipeline"` (absent = the existing Scranton
 team). In a pipeline chat the legacy POST routes (`/runs`, `/chat`, `/hitl`, `/stop`, `/release`) answer 409
 `This chat uses the pipeline engine`; pipeline routes on a team chat answer 409 `This chat does not use the
-pipeline engine`. The legacy lease / heartbeat / orphan-recovery machinery is NOT used for pipeline runs and
-must not change behaviour (the engine has its own lock, checkpoints and `suspended` state).
+pipeline engine`. The registry uses a shared per-chat lease with mode `pipeline` for admission, cancellation handoff and cleanup. Recovery of a dead Pipeline supervisor only releases this lease. Python retains authority over its own lock, checkpoints, status and `suspended` state.
 
 New modules: `src/core/pipeline-command.js` (command resolution + capability probe),
 `src/core/pipeline-supervisor.js` (runs, processes, storage, credentials). Routes are mounted in
@@ -698,7 +697,7 @@ POST /api/projects/:p/chats/:c/pipeline/runs     -> 202 { ok: true, runId }
   errors: 400 validation - 409 chat has a non-terminal run / wrong engine / sandbox conflict (see §18)
           429 too_many_runs - 503 "Pipeline engine is not available: <reason>"
 GET  /api/projects/:p/chats/:c/pipeline/runs/:runId?after=<seq>
-  -> { status: RunStatus, live: bool, events: [ ...seq > after, at most 500 ], lastSeq: number,
+  -> { status: RunStatus, live: bool, events: [ ...seq > after, at most 500 ], lastSeq: number, hasMore: bool,
        plan: object|null, review: object|null, stderrTail: string }
 GET  /api/projects/:p/chats/:c/pipeline/runs/:runId/artifacts/:name      name: plan | diff | report | report-json
   -> { name, content: string, truncated: bool }                                  // <= 1 MiB of text
@@ -707,6 +706,26 @@ POST /api/projects/:p/chats/:c/pipeline/runs/:runId/resume     body {}   -> 202 
 POST /api/projects/:p/chats/:c/pipeline/runs/:runId/cancel     body {}   -> 202 { ok: true }       // any non-terminal status
 POST /api/projects/:p/chats                      body { title?, engine?: "pipeline" }   (existing route, new optional field)
 ```
+Follow `hasMore` with `after=lastSeq` as long as the cursor advances. A page may end before
+500 events when the next raw record would exceed the 2 MiB page budget. Older servers lack
+`hasMore` and signal a possible next page with 500 events. Malformed, non-increasing and
+oversized records (over 1 MiB) contribute a diagnostic. Incomplete lines wait for a newline.
+A terminal run may provide a final valid object without one. The in-memory index assumes
+append-only events and rescans on replacement or truncation. Ledger rows change on settlement,
+so the reader snapshots the open ledger descriptor afresh whenever its file version changes.
+
+The supervisor accepts one UTF-8 response up to 1,048,576 UTF-16 code units per invocation.
+A timeout or cancellation invalidates any earlier response. On owner exit, drain inherited
+pipes for at most 250 ms. Gracefully stop a guarded worker by closing stdin before escalating.
+A project listing reads a regular, single-link status using one open descriptor.
+It compares the revision before and after the read and caches that revision with
+the row. A zero-link observation during replacement gets a bounded fresh lookup.
+An ownership check that specified a revision rejects a replacement. A persistent
+conflict leaves the record unreadable. A saved status remains readable when a live owner check fails. The read cache lasts at most
+one second for an unchanged running status and cannot authorize a decision, resume or cancel.
+A deferred cancel may spend up to 120 seconds cleaning up its workspace.
+The supervisor may publish the empty `cancel.requested` marker under the registry lock. A 202 acknowledges the saved request. The live owner handles it or the caller takes a fresh lease. When the run has no active process, a later inspection or project listing can dispatch a pending request. Only an explicit retry clears a saved failure. Registered previews return while cleanup proceeds. `live` includes a verified local owner in another process. `cancelling` and `cancelError` are independent of `launchError`. The last marker check and release are serialized with requests. No Python process waits inside that critical section.
+
 `command` strings are tokenised by Node into argv (double and single quotes; no variable expansion, no shell,
 <= 64 tokens); the engine never sees a shell string. `decision` is checked against `status.pending`
 (gate + digest) BEFORE spawning `resume`; mismatch -> 409. File paths never come from the client: artifacts
@@ -868,13 +887,37 @@ signal honoured), cwd = a fresh private directory under `<run-dir>/tmp/provider/
 own environment minus every `SCRANTON_PIPELINE_KEY_*` variable (the provider needs the user's profile to find
 its credential store; this is a provider call, not untrusted code).
 - request file: `{"v":1,"role","model","system","user","max_output_tokens","temperature"}` (UTF-8 JSON).
-- response file: `{"text": string, "usage": {"input_tokens": int, "output_tokens": int} | null}`.
+- The UTF-8 response file is limited to 4,000,000 bytes including JSON escaping. Its shape is
+  `{"text": string, "usage": {"input_tokens": int, "output_tokens": int} | null}`. Optional
+  `cached_input_tokens` is part of input. The optional `finish_reason` is `stop` or `length`.
+  Only a length outcome without measured usage can include `observed` with the two token counts.
+  These partial or estimated counts can only raise the reservation. They never become measured usage.
 - exit 0 + valid response = success; exit 75 = transient (-> `TransientError`, retried by the node's
   RetryPolicy); anything else or a missing/invalid response -> `EngineError(INFRASTRUCTURE,"provider_rejected")`
   with a redacted, bounded tail of the command's output. Request, response and the private directory are deleted
   after every call (they contain prompt text). Usage `null` is recorded as an estimate, as everywhere else.
 
-Node: `tools/pipeline-complete.js --provider P --model M [--thinking T] <request.json> <response.json>` uses tools/completion-client.js and own LLM/credentials, with tools:[] and no agent session. Request v1 contains system, user, max_output_tokens and temperature. It rejects tools, tool-call output and old SCRANTON_PI_COMMAND / SCRANTON_PIPELINE_PI_TIMEOUT_MS settings. SCRANTON_PIPELINE_COMPLETE_TIMEOUT_MS sets a deadline capped at 600000 ms. Successful text/usage is written to response; transient classified failures exit 75, permanent/protocol failures 1. No credentials or prompt text in logs.
+On Node, `tools/pipeline-complete.js --provider P --model M [--thinking T] <request.json> <response.json>`
+uses the shared completion client, Scranton credentials and an empty tool list. Request v1 contains system,
+user, max_output_tokens and temperature. Reject tools in either direction, duplicate terminal events and
+legacy SCRANTON_PI_COMMAND / SCRANTON_PIPELINE_PI_TIMEOUT_MS settings. End the underlying stream on every exit.
+SCRANTON_PIPELINE_COMPLETE_TIMEOUT_MS is capped at 600000 ms. When Python supplies a parent deadline, reserve
+5% (at most five seconds) for receiving the result and closing the pipes. Successful text and usage go to
+the response file. Transient errors exit 75, permanent or protocol failures exit 1. Cleanup diagnostics
+must never override an existing result. Never log credentials, prompts or raw provider events.
+
+Bridge reservations use the smaller of the configured model limit and the role limit. When the
+subscription backend omits its wire cap, guard visible text and thinking at 16 UTF-8 bytes per
+requested output token. All adapters also bound that stream at 4,000,000 bytes. This heuristic
+cannot count hidden reasoning or guarantee a billing limit. Accept a complete answer above the
+estimated token budget and account for actual usage. A guard hit or oversized response file
+returns `length` without reusable text. A normal stop with no text is a formatting error.
+Both pass accounting to the gateway. Without counters, empty or truncated answers keep at least
+the reservation. A proposal must pass validation before it can have any effect.
+
+Only complete, nonnegative, safe integer token counts with a safe total count as measured usage. Unknown
+usage is null. A partial count can still rule out a free retry. Only a recognized refusal before any
+content, accounting or progress can return a rejection hint to a caller that opted in.
 
 Supervisor maps bridge models to provider:command and argv [process.execPath, <PACKAGE_ROOT>/tools/pipeline-complete.js, --provider, P, --model, M], structured_output:json_text. GET /api/pipeline models expose via:"direct"|"bridge". Host credentials are resolved by the own store, never Pi settings or a checkcontainer. The bridge and shared completion-client must be staged in desktop packaging; verify that gate separately. Automated tests use local/scripted clients, not real models. Historical Pi smoke evidence is not an acceptance test of the new bridge.
 
@@ -1035,8 +1078,9 @@ deterministic Python node merges their results one after another.
 ### Native Scranton sandbox (0.8.1)
 
 The [native sandbox contract](pipeline-native-sandbox-contract.md) governs this mode. New runs default to
-`mode:"scranton"` in engine config, CLI demo, HTTP and the UI. Pipeline native is Windows-only in this release:
-`Scranton sandbox for Pipeline is available on Windows only in this version`. Unavailable native fails closed
+`mode:"scranton"` in engine config, CLI demo, HTTP and the UI. The native backends are Windows tokens, macOS Seatbelt and Linux bubblewrap.
+On macOS and Linux, checks are offline. Only low mode permits per-command opt-in networking for setup.
+Unavailable native fails closed
 with a reason; there is no automatic fallback to Docker, Host or another Windows mode.
 
 | Windows mode | Backend | Check/setup network and reads |
@@ -1077,7 +1121,7 @@ Emit `sandbox_failed {mode,backend,code,message}` for native infrastructure fail
 executable paths, profile IDs or raw output in events.
 
 **Runner protocol v1 (internal).** Every engine child gets `SCRANTON_PIPELINE_NATIVE_COMMAND` from the
-supervisor as absolute JSON argv `[process.execPath, <package root>/tools/pipeline-sandbox.js]`. The engine uses
+supervisor as absolute JSON argv `[process.execPath, <package root>/tools/pipeline-sandbox.js]`. Windows and macOS use
 no other discovery path; a missing, invalid, non-absolute or nonexistent binding gives `runner_missing`. The
 runner shares Team's helper resolver and Scranton credential-store hardening lifecycle; Tauri sets the packaged
 helper path. Runner env is a small control allowlist without `NODE_*`, model keys or prompts. The engine sends
@@ -1086,6 +1130,7 @@ only the `scrubbed_env` payload explicitly; sandbox spawn sets private `TEMP`/`T
 | Verb (all require `--protocol 1`) | Inputs and results |
 |---|---|
 | `probe` | `--windows-mode low\|strict --scratch ABS_DIR`; one JSON line `{protocol,available,backend,windows_mode,check_network,setup_network_allowed,reason}`. Tests a real owned-root write and an outside overwrite denial with unchanged bytes; Strict also tests loopback denial against a reachable host control. Cleans up and exits 0 for available or unavailable; nonzero or invalid JSON means unavailable. |
+| `seatbelt` | On macOS, validate the owned workspace, control directory, state and mode. Return bounded JSON with offline checks and an optional setup profile. |
 | `allocate` | `--path ABS`; exclusively creates an owned root under an existing parent; one JSON line `{protocol,path,marker}`. |
 | `exec` | `--request ABS_FILE`; the host-only request names the owned root, temp parent, in-root cwd, argv with a host-resolved absolute executable, scrubbed env, network, Windows mode, deadline, receipt and profile record. A fresh owned temp is removed afterwards. Only tool streams go to stdout/stderr. The stdin control pipe stops the tree on EOF or any byte; the runner deadline is a backstop, with the engine as timing authority. |
 | `recover` | `--record ABS_FILE`; removes safely reachable ACEs without following reparse points, then reaps the recorded Strict profile even if ACE cleanup was partial. Only after successful reap is the record removed. One JSON line `{protocol,recovered}` (optional `warning:"ace_cleanup_incomplete"`). Record the planned profile before creation; delete the record after successful dispose. Reconcile leftovers for this run at start, resume and finish. |
@@ -1102,7 +1147,7 @@ The outer Windows Job owns Node and the helper; the inner Job owns the tool, wit
 probing both modes when `--windows-mode` is omitted. Without `--mode` the check remains Docker-only. No
 unconditional Docker sweeps on native or Host invocations.
 
-**Follow-ups, not in this release:** macOS/Linux Pipeline native; an `internetClient`-style Strict setup
+**Follow-ups, not in this release:** an `internetClient`-style Strict setup
 capability; re-acknowledgement for old Host runs; a typed helper exit channel instead of exit 125; and reducing
 per-exec relabel cost on large trees. Workspace links and junctions (including dependency links made by setup)
 are unsupported in native mode and cause `sandbox_failed`; use Docker for these projects.
@@ -1276,8 +1321,9 @@ Criterion states: `demonstrated`, `met_not_demonstrated`, `attested` (review, me
 `unclear`, `undecided`.
 
 21.7 Graph. One new node `ground` on the edge `review -> package` (review approves -> `ground` -> `package`;
-static edge out; phase `review`): decides the criteria (C1-C3), computes the scores, writes
-`artifacts/grounding.json`, emits `criteria_decided` and `probe_finished`. It can only fail the run through
+static edge out; phase `review`): decides the criteria (C1-C3), persists the trace, emits
+`criteria_decided` and `probe_finished`, then writes the scores to `artifacts/grounding.json`.
+Both events include the decision identity so replay delivers only missing events from that trace. It can only fail the run through
 the standing limits (time, cancel). `limits.recursion_limit`, `docs/graph.mmd` and their pin tests follow.
 Risk flags on the delivery gate (in the digest): `criteria_not_demonstrated`; `grounding_violations` iff an
 ACCEPTED output carried a violation (amended 2026-11-10 07:00: in `enforce` every violation was rejected and
@@ -1381,8 +1427,8 @@ Delivery gate: `pending.grounding` = the same object; `pending.risk_flags` may c
 `criteria_not_demonstrated`, `grounding_violations` (the latter only when an accepted output carried a
 violation, i.e. in `observe` mode - see 21.7).
 Events: `grounding {role, scope, accepted, violations:[kind], cited:n, shown:n, lane?}`,
-`absence_verified {kind, subject, files_searched}`, `criteria_decided {states:{state:n}}`,
-`probe_finished {status, checks:[id]}`, `procedure {role, scope, situation, matched}`.
+`absence_verified {kind, subject, files_searched}`, `criteria_decided {identity, states:{state:n}}`,
+`probe_finished {identity, status, checks:[id]}`, `procedure {role, scope, situation, matched}`.
 New node name in events and `status.node`: `ground` (phase `review`).
 
 ---------------------------------------------------------------------------------------------------

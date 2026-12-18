@@ -15,7 +15,9 @@ test('messages: one tab, the inboxes that hold a message fold under the transcri
   const panel = readFileSync(new URL('../../visualizer/src/activity-panel/activity-panel.jsx', import.meta.url), 'utf8');
   assert.deepEqual([...panel.matchAll(/\{ name: '([a-z]+)', label: '[A-Za-z]+'/g)].map((m) => m[1]), ['events', 'chat']);
   assert.doesNotMatch(read('index.html') + panel, /mail-panel|tab-mail|Mailboxes/);
-  assert.match(panel, /<MessagesList store=\{stores\.chat\} \/>\s*<Inboxes store=\{stores\.dashboard\} \/>\s*<SteerComposer/);
+  assert.match(panel, /const Transcript = memo\(MessagesList\);/);
+  assert.match(panel, /const InboxList = memo\(Inboxes\);/);
+  assert.match(panel, /<Transcript store=\{stores\.chat\} active=\{messaging\} \/>\s*<InboxList store=\{stores\.dashboard\} active=\{messaging\} \/>\s*<SteerComposer/);
   const view = readFileSync(new URL('../../visualizer/src/dashboard/dashboard.jsx', import.meta.url), 'utf8');
   assert.match(view, /<summary>Inboxes <span className="tab-count" id="inbox-count">/);
   assert.match(view, /if \(!boxes\.length\) return null;/, 'no Inboxes without a message');
@@ -24,17 +26,17 @@ test('messages: one tab, the inboxes that hold a message fold under the transcri
   assert.doesNotMatch(js, /mb-file|mb-meta', 'empty'/, 'no file path column, no empty rows');
 });
 
-test('sidebar and view bar: plain words for the one project, a name under every icon, a tab bar on a phone', () => {
+test('sidebar and view bar: plain words for the one project, a horizontal toolbar, a tab bar on a phone', () => {
   const html = read('index.html');
   assert.match(readFileSync(new URL('../../visualizer/src/nav/sidebar.jsx', import.meta.url), 'utf8'), /\{s\.single && <Token id="nav-mode" label="One project" title="[^"]+" \/>\}/);
   assert.match(readFileSync(new URL('../../src/server/registry-router.js', import.meta.url), 'utf8'),
     /const title = !registry && runs\[0\]\?\.goal \? derivedChatTitle\(String\(runs\[0\]\.goal\)\) : chat\.title;/, 'the one chat is called what it was first asked');
   const css = read('styles.css');
-  assert.match(css, /\.viewbar \{[^}]*flex: 0 0 5rem;\s*width: 5rem;/);
+  assert.match(css, /\.viewbar \{[^}]*flex: none; width: auto; height: 100%;/);
   assert.match(css, /\.bar-label \{ font-size: 0\.6875rem; line-height: 1; font-weight: 500; white-space: nowrap; \}/);
   const phone = css.slice(css.indexOf('/* a phone has no width to give to a column'));
-  assert.match(phone, /^[^\n]*\n@media \(max-width: 600px\) \{\s*body \{ padding-bottom: 3\.5rem; \}[\s\S]*?\.viewbar \{\s*position: fixed; top: auto; right: 0; bottom: 0; left: 0; width: auto; height: 3\.5rem;\s*flex-direction: row;/);
-  assert.match(css, /\.side \{ position: fixed; top: var\(--topbar-h\); right: 5rem; bottom: 0;/, 'the overlaid side panel ends at the wider bar');
+  assert.match(phone, /^[^\n]*\n@media \(max-width: 600px\) \{\s*body \{ padding-bottom: 3\.5rem; \}[\s\S]*?\.viewbar \{\s*position: fixed; top: auto; right: 0; bottom: 0; left: 0; width: auto; height: 3\.5rem;[^}]*flex-direction: row;/);
+  assert.match(css, /\.side \{ position: fixed; top: var\(--topbar-h\); right: 0; bottom: 0;/, 'the overlaid side panel spans the width below the toolbar');
 });
 
 test('Start says why it cannot be pressed', () => {
@@ -192,7 +194,7 @@ test('controls: 28px with a pointer, 40px where the screen is touched, 16px chec
 test('plan in Chat: the message names the milestones, the Plan panel holds the rest', async () => {
   // the brief is an island component (src/shared/plan.jsx): the count and the titles, no description, no criteria
   const plan = readFileSync(new URL('../../visualizer/src/shared/plan.jsx', import.meta.url), 'utf8');
-  const brief = plan.slice(plan.indexOf('export function PlanBrief('), plan.indexOf('export function Plan('));
+  const brief = plan.slice(plan.indexOf('export function PlanBrief('));
   assert.match(brief, /`Plan (?:·|\\u00b7) \$\{items\.length\} \$\{unit\}\$\{items\.length === 1 \? '' : 's'\}`/);
   assert.doesNotMatch(brief, /description|criteria/);
   assert.match(read('js/main.js'), /plan: \{ brief: true, open: \(\) => side\.set\('plan', \{ focus: true \}\) \},/);

@@ -25,10 +25,12 @@ export function createModelManager({ models, directory, fetchModel }) {
   const file = id => path.join(directory, `ggml-${id}.bin`);
   function sweep(prefix = '') {
     sweepArtifacts(directory, name => name.startsWith(prefix) && name.endsWith('.part') &&
+      models.some(pin => name.startsWith(path.basename(file(pin.id)) + '.')) &&
       !artifactIsActive(/\.bin\.(\d{1,10})-[a-f0-9-]{36}\.part$/.exec(name)?.[1], name, activeParts));
   }
   sweep();
   const identity = async (pin) => {
+    if (!plainDirectory(directory)) return null;
     const s = await fs.lstat(file(pin.id), { bigint: true }).catch(() => null);
     if (!s?.isFile() || s.size !== BigInt(pin.bytes)) return null;
     return `${s.dev}:${s.ino}:${s.size}:${s.birthtimeNs}:${s.mtimeNs}:${s.ctimeNs}`;
@@ -67,6 +69,7 @@ export function createModelManager({ models, directory, fetchModel }) {
     try {
       const response = await fetchModel(pin.url, { signal });
       if (!response.ok || !response.body) throw new Error('Model download failed');
+      if (!plainDirectory(directory)) throw new Error('Invalid voice model cache');
       const hash = createHash('sha256');
       await pipeline(Readable.fromWeb(response.body, { signal }), async function* (source) {
         for await (const chunk of source) {
@@ -78,10 +81,11 @@ export function createModelManager({ models, directory, fetchModel }) {
       }, createWriteStream(staged, { flags: 'wx', mode: 0o600 }), { signal });
       if (item.received !== pin.bytes || hash.digest('hex') !== pin.sha256) throw new Error('Model does not match pin');
       signal.throwIfAborted();
+      if (!plainDirectory(directory)) throw new Error('Invalid voice model cache');
       await fs.rename(staged, target);
       checks.delete(pin.id);
     } finally {
-      try { await fs.rm(staged, { force: true }); }
+      try { if (plainDirectory(directory)) await fs.rm(staged, { force: true }); }
       finally { activeParts.delete(name); }
     }
   }
@@ -93,7 +97,7 @@ export function createModelManager({ models, directory, fetchModel }) {
         const valid = await installed(pin);
         const item = downloads.get(pin.id);
         return { id: pin.id, label: pin.label, bytes: pin.bytes, installed: valid,
-          ...(item && { download: { received: Math.min(item.received, pin.bytes), total: pin.bytes } }) };
+          ...(item && { download: { revision: item.revision, received: Math.min(item.received, pin.bytes), total: pin.bytes } }) };
       }));
     },
     async verifiedFile(id) {
@@ -102,16 +106,23 @@ export function createModelManager({ models, directory, fetchModel }) {
     download(id) {
       const pin = lookup(id);
       if (downloads.has(id)) return;
-      const item = { controller: new AbortController(), received: 0 };
+      const item = { controller: new AbortController(), revision: randomUUID(), received: 0 };
       downloads.set(id, item);
       // The status reconciles to not installed on a failed/cancelled background download.
       item.done = transfer(pin, item).catch(() => {}).finally(() => downloads.delete(id));
     },
-    async remove(id) {
+    async remove(id, revision) {
       lookup(id);
       const item = downloads.get(id);
-      item?.controller.abort();
-      if (item) await item.done;
+      if (revision !== undefined && (!item || revision !== item.revision)) throw voiceError(412, 'download_changed');
+      // Cancelling never falls through to deleting a verified installation.
+      if (item) {
+        item.controller.abort();
+        await item.done;
+        if (revision !== undefined && await installed(lookup(id))) throw voiceError(412, 'download_changed');
+        return;
+      }
+      if (!plainDirectory(directory)) return;
       await fs.rm(file(id), { force: true });
       checks.delete(id);
     },

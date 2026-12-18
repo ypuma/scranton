@@ -35,8 +35,9 @@ def test_lane_inherits_deadline_and_does_not_sum_durations(tmp_path, monkeypatch
     deps = deps_at(tmp_path)
     deps.cfg = deps.cfg.model_copy(update={"limits": deps.cfg.limits.model_copy(update={"max_active_seconds": 10})})
     monkeypatch.setattr(parallel, "lane_dependencies", lambda s, d: d)
-    times = iter([100., 102., 102., 102., 102., 102.])
-    monkeypatch.setattr(graph.time, "monotonic", lambda: next(times))
+    # Advance only the lane clock. Journal lock timeouts use the real monotonic clock.
+    times = iter([100., 102., 102.])
+    monkeypatch.setattr(graph, "time", SimpleNamespace(monotonic=lambda: next(times)))
     state = {"plan": PLAN["plan"], "wave": {"number": 1, "indices": [0]}, "active_seconds": 9., "workspace": {}}
     # Dispatch epoch=100; lane entry=102 must include queue/wave wall time.
     monkeypatch.setattr(deps, "repo", lambda: SimpleNamespace(git_dir=tmp_path / "git"))
@@ -54,6 +55,7 @@ def test_cleanup_retries_and_warns_without_raising(tmp_path, monkeypatch):
         attempts.append(path)
         raise PermissionError("locked")
     monkeypatch.setattr(parallel, "remove_lane", locked)
+    monkeypatch.setattr(parallel.Allocation, "remove", lambda root: locked(root.workspace))
     monkeypatch.setattr(parallel.time, "sleep", lambda _: None)
     parallel.cleanup_lanes({"wave": {"number": 1, "indices": [0]}}, deps)
     assert len(attempts) == 6
@@ -216,6 +218,7 @@ def test_finalize_cleans_provider_and_survives_locked_lanes(tmp_path, monkeypatc
     def locked(path):
         raise PermissionError("locked")
     monkeypatch.setattr(parallel, "remove_lane", locked)
+    monkeypatch.setattr(parallel.Allocation, "remove", lambda root: locked(root.workspace))
     monkeypatch.setattr(parallel.time, "sleep", lambda _: None)
     state = {"run_id": "test0001", "task": "test", "source_dir": str(tmp_path), "delivery_mode": "patch",
         "wave": {"number": 1, "indices": [0]}}

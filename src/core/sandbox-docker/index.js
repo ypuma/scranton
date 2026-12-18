@@ -16,7 +16,7 @@ export function containerArgs({ name, runId, worktree, mask, image, network }) {
   return ['run', '--detach', '--rm', '--pull=never', '--name', name, '--label', `scranton.run=${runId}`, '--init', '--read-only', '--cap-drop=ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--pids-limit', '256', '--memory', '2g', '--cpus', '2', '--network', network,
     '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777', '--workdir', '/workspace',
     '--mount', `type=bind,source=${worktree},target=/workspace`, '--mount', `type=bind,source=${mask},target=/workspace/.git,readonly`,
-    '--env', 'HOME=/tmp', '--entrypoint', '/bin/sleep', image, 'infinity'];
+    '--env', 'HOME=/tmp', '--env', 'PYTHONDONTWRITEBYTECODE=1', '--entrypoint', '/bin/sleep', image, 'infinity'];
 }
 
 function executableInContainer(file, worktree) {

@@ -38,11 +38,11 @@ test('middle truncation has one marker and never splits UTF-8 code points', () =
   assert.doesNotMatch(out[0].content, /\ufffd/);
 });
 
-test('overflow trimming removes the other half of a tool call/output pair', () => {
+test('overflow trimming drops a whole call batch and leaves later calls intact', () => {
   const call = { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: {} }] };
   const result = { role: 'toolResult', toolCallId: 'c1', content: [] };
   assert.deepEqual(removeOldest([call, result, user('u')]), [user('u')]);
-  assert.deepEqual(removeOldest([result, call, user('u')]), [{ role: 'assistant', content: [] }, user('u')]);
+  assert.deepEqual(removeOldest([result, call, user('u')]), [call, user('u')]);
 });
 
 test('summarizer retains tool declarations, retries transient errors, and preserves original user task', async t => {

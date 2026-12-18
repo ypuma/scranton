@@ -66,7 +66,9 @@ test('cancel removes a partial download and exposes byte progress', async t => {
   } });
   voice.download(pin.id);
   await until(async () => (await voice.status()).models[0].download?.received === 4);
-  assert.deepEqual((await voice.status()).models[0].download, { received: 4, total: pin.bytes });
+  const progress = (await voice.status()).models[0].download;
+  assert.match(progress.revision, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(progress, { received: 4, total: pin.bytes, revision: progress.revision });
   await voice.remove(pin.id);
   assert.ok(cancelled);
   assert.equal((await voice.status()).models[0].download, undefined);
@@ -222,4 +224,30 @@ test('startup sweeps respect another process until its artifact owner exits', as
     owner.kill('SIGKILL');
     await exited.catch(() => {});
   }
+});
+
+test('a linked model directory cannot supply or remove a speech model elsewhere', async t => {
+  const { voice, install, modelDir, modelFile, localData } = await voiceFixture(t);
+  await install();
+  const elsewhere = path.join(localData, 'external');
+  await fs.rename(modelDir, elsewhere);
+  await fs.symlink(elsewhere, modelDir, process.platform === 'win32' ? 'junction' : 'dir');
+  const status = await voice.status();
+  await voice.remove(pin.id).catch(() => {});
+  assert.deepEqual(await fs.readFile(path.join(elsewhere, path.basename(modelFile))), modelBytes);
+  assert.equal(status.models[0].installed, false);
+  await assert.rejects(voice.transcribe(wav()), { status: 409 });
+});
+
+test('the model cache leaves unrelated partials and user folders untouched', async t => {
+  const { options, localData, modelDir } = await voiceFixture(t);
+  await fs.mkdir(modelDir);
+  const partial = path.join(modelDir, 'translation.part');
+  const other = path.join(localData, 'voice-temp', 'recording-meeting');
+  await fs.mkdir(other, { recursive: true });
+  await fs.writeFile(partial, 'unrelated download');
+  await fs.writeFile(path.join(other, 'memo'), 'keep');
+  await createVoice(options).close();
+  assert.equal(await fs.readFile(partial, 'utf8'), 'unrelated download');
+  assert.equal(await fs.readFile(path.join(other, 'memo'), 'utf8'), 'keep');
 });

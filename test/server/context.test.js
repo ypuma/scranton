@@ -259,3 +259,37 @@ test('context routes expose repository instructions separately and respect the e
   assert.equal((await f.req(f.projectRoute)).value.instructions, null);
   assert.equal((await f.req(f.chatRoute())).value.instructions, null);
 });
+
+test('project context detects a stale edit from another client without blocking unrelated settings', async (t) => {
+  const f = await server(t);
+  const read = () => fetch(f.srv.url + f.projectRoute, { headers: { 'X-Scranton-Client': '1' } });
+  const sha = (text) => createHash('sha256').update(text).digest('hex');
+  const before = await read();
+  assert.equal(before.headers.get('x-scranton-notes-revision'), sha(''));
+  const { settings } = await before.json();
+  const post = (part, body) => f.req(f.projectRoute + '/' + part, body);
+  const notes = 'first\r\n🙂';
+  assert.equal((await post('notes', { text: notes, expected: sha('') })).status, 200);
+  assert.equal((await post('notes', { text: 'second', expected: sha('') })).status, 409);
+  const after = await read();
+  assert.equal(after.headers.get('x-scranton-notes-revision'), sha('first\n🙂'));
+  assert.equal((await after.json()).notes.text, 'first\n🙂');
+  const rule = { mode: 'tokens', value: 6500 };
+  const expected = { budget: settings.budget, models: { model: null } };
+  assert.equal((await post('settings', { crossChat: false, expected: { crossChat: true } })).status, 200);
+  assert.equal((await post('settings', { models: { other: rule } })).status, 200);
+  assert.equal((await post('settings', { models: { model: rule }, expected })).status, 200);
+  assert.equal((await post('settings', { models: { model: null }, budget: rule, expected })).status, 409);
+  assert.equal((await post('settings', { crossChat: true, expected: { crossChat: true } })).status, 409);
+  const current = (await (await read()).json()).settings;
+  assert.deepEqual(current, { crossChat: false, budget: settings.budget, models: { model: rule, other: rule } });
+  const applied = await post('settings', { budget: rule, models: { model: null }, expected: current });
+  assert.equal(applied.status, 200);
+  assert.deepEqual(applied.value.settings, { crossChat: false, budget: rule, models: { other: rule } });
+  for (const bad of [null, 1, [], {}, 'bad', { extra: rule }, { budget: null }, { models: {} },
+    { models: { model: { ...rule, extra: true } } }, { crossChat: true }, { budget: rule, models: { other: rule } }]) {
+    assert.equal((await post('settings', { budget: rule, models: { model: null }, expected: bad })).status, 400);
+    assert.equal((await post('notes', { text: '', expected: bad })).status, 400);
+  }
+  assert.equal((await post('settings', { expected: settings })).status, 400);
+});

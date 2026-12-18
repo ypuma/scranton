@@ -305,7 +305,7 @@ export function parseRuns(doc) {
     if (!r || typeof r !== 'object' || typeof r.runId !== 'string' || !RUN_ID_RE.test(r.runId) || seen.has(r.runId)) continue;
     seen.add(r.runId);
     runs.push({
-      runId: r.runId, goal: str(r.goal), status: str(r.status) || null,
+      runId: r.runId, goal: str(r.goal), status: str(r.status) || null, ...(r.simulated === true && { simulated: true }),
       startedAt: str(r.startedAt) || null, endedAt: str(r.endedAt) || null, current: r.current === true,
       summary: str(r.summary), reply: parseReply(r.reply), usage: parseRunUsage(r.usage),
     });

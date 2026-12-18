@@ -11,8 +11,8 @@ export function createSettingsPage({ topbar = createTopbarStore() } = {}) {
       notify: {
         available: t.bell.shown && !t.bell.disabled,
         on: t.bell.shown && !t.bell.disabled && t.bell.pressed,
-        hint: !t.bell.shown ? 'not available in this window'
-          : t.bell.disabled ? 'blocked for this page in the browser\'s site settings' : 'when a run needs you or ends',
+        hint: t.bell.hint || (!t.bell.shown ? 'not available in this window'
+          : t.bell.disabled ? 'blocked for this page in the browser\'s site settings' : 'when a run needs you or ends'),
       },
       controls,
       accounts: controls && t.accounts.shown,

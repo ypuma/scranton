@@ -5,7 +5,7 @@ export const RUN_DEFAULTS_KEY = 'scranton.runDefaults';
 
 export const DENSITIES = ['compact', 'comfortable', 'airy'];
 export const MOTIONS = ['off', 'subtle', 'lively'];
-export const PREF_DEFAULTS = Object.freeze({ density: 'comfortable', motion: 'lively', color: true });
+export const PREF_DEFAULTS = Object.freeze({ density: 'comfortable', motion: 'subtle', color: false });
 
 function object(raw) {
   try {
@@ -26,14 +26,14 @@ export function parsePrefs(raw) {
   };
 }
 
-// The page reads the choices from attributes of the root element; a default leaves none.
+// The base stylesheet is comfortable, lively and coloured. Set only the attributes it needs.
 export function applyPrefs(root, prefs) {
   const set = (name, value, standard) => {
     if (value === standard) delete root.dataset[name];
     else root.dataset[name] = value;
   };
   set('density', prefs.density, PREF_DEFAULTS.density);
-  set('motion', prefs.motion, PREF_DEFAULTS.motion);
+  set('motion', prefs.motion, 'lively');
   set('color', prefs.color ? 'on' : 'off', 'on');
 }
 

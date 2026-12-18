@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
+import { maskDiagnostic } from './diagnostic-secrets.js';
 import { writeFileAtomicSync } from './util.js';
 import { readRunLease, runOwnerStatus } from './run-lease.js';
 
@@ -36,11 +36,7 @@ export function readThoughts(hiveDir, runId, after = 0) {
   });
   return { v: 1, runId, thoughts, next: thoughts.length ? thoughts.at(-1).n : after };
 }
-export function cleanActivity(value) {
-  return stripVTControlCharacters(String(value ?? '')).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]').replace(/\b(?:sk|ghp|github_pat)[-_][A-Za-z0-9_-]{8,}/g, '[redacted]')
-    .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
-}
+export function cleanActivity(value) { return maskDiagnostic(value); }
 
 export function readLive(hiveDir) {
   try {
@@ -85,7 +81,11 @@ export function createLiveActivity(hiveDir, runId) {
     update(instanceId, agent, record) {
       if (closed) return;
       let entry = snapshot.instances[instanceId] ??= { agent, phase: 'idle', thinking: null, thinkingCut: false, text: null, textCut: false, open: null, updatedAt: null };
-      if (record.type === 'message_start' && record.message?.role === 'assistant') {
+      if (record.type === 'retry_wait') {
+        blocks.delete(instanceId);
+        Object.assign(entry, { phase: 'thinking', open: null, text: null, thinking: null, retry: record.retry });
+      } else if (record.type === 'message_start' && record.message?.role === 'assistant') {
+        delete entry.retry;
         flush(instanceId, agent);
         blocks.set(instanceId, new Map());
         Object.assign(entry, { phase: 'thinking', thinking: null, thinkingCut: false, text: null, textCut: false, open: null });
@@ -108,7 +108,7 @@ export function createLiveActivity(hiveDir, runId) {
         const clean = cleanActivity(raw);
         entry[kind] = clean.slice(-2000); entry[kind + 'Cut'] = selected.some(v => v.cut) || clean.length > 2000;
         entry.phase = kind;
-      } else if (record.type === 'tool_execution_start') entry.phase = 'tool';
+      } else if (record.type === 'tool_execution_start') { delete entry.retry; entry.phase = 'tool'; }
       else if (record.type === 'tool_execution_end' || record.type === 'message_end') {
         entry.phase = 'idle';
         if (record.type === 'message_end') {

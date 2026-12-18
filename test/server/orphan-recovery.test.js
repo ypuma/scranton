@@ -72,6 +72,18 @@ test('hard-killed server child is automatically finished on restart; chat accept
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.hive, 'runs', runId, 'state.json'))).status, 'aborted');
 });
 
+test('a demo interrupted before the first event stays out of project memory', async t => {
+  const f = fixture(t), runId = legacy(f);
+  const owner = path.join(f.hive, 'control', 'owner.json');
+  fs.writeFileSync(owner, JSON.stringify({ ...JSON.parse(fs.readFileSync(owner, 'utf8')), mode: 'demo' }));
+  const srv = await server(t, f);
+  assert.equal((await req(srv, '/api/runs/release', { runId })).status, 200);
+  assert.equal(journal(f.hive)[0].execution?.simulated, true);
+  const { listRuns, listContextRuns } = await import('../../src/core/thread.js');
+  assert.equal(listRuns(f.hive)[0].simulated, true);
+  assert.deepEqual(listContextRuns(f.hive).runs, []);
+});
+
 test('legacy unknown owner releases through protected single route and permits a new run', { timeout: 60000 }, async (t) => {
   const f = fixture(t), runId = legacy(f), srv = await server(t, f);
   assert.equal((await req(srv, '/api/control')).value.orphan.owner, 'unknown', 'legacy lease must be unknown');
@@ -314,4 +326,265 @@ test('fix3 item1: server automatic undo recovery preserves the real last run byt
   for (const [name, bytes] of Object.entries(saved)) assert.deepEqual(fs.readFileSync(path.join(f.hive, name)), bytes, name);
   assert.equal(fs.existsSync(path.join(f.hive, 'runs')), false);
   assert.equal(leases.readRunLease(f.hive), null); assert.equal(leases.readRunHeartbeat(f.hive), null);
+});
+
+for (const mode of ['run', 'undo', 'pipeline']) test('a dead local PID cannot release another host’s ' + mode, async t => {
+  const f = fixFixture(t), runId = legacy(f);
+  deadHeartbeat(f, runId);
+  const own = path.join(f.hive, 'control', 'owner.json');
+  const before = JSON.stringify({ ...leases.readRunLease(f.hive), host: 'different-machine.example', mode });
+  fs.writeFileSync(own, before);
+  const controller = createControl({ hive: f.hive, workspace: f.workspace, auth });
+  cleanup(t, () => controller.close());
+  await controller.recoverGone();
+  const status = controller.snapshot();
+  assert.ok(status.recoveryRequired);
+  assert.equal(status.orphan.owner, 'unknown');
+  assert.match(status.orphan.recoveryError, /another host|another computer/i);
+  assert.equal(fs.readFileSync(own, 'utf8'), before);
+  assert.equal(fs.existsSync(path.join(f.hive, 'events.jsonl')), false);
+});
+
+test('one temporary recovery conflict releases its slot on a later check without a restart', async t => {
+  const f = fixFixture(t), runId = legacy(f);
+  deadHeartbeat(f, runId);
+  const now = Date.now;
+  let skew = 0;
+  t.mock.method(Date, 'now', () => now() + skew);
+  const file = path.join(f.hive, 'control', 'recovery.lock');
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid }));
+  const controller = createControl({ hive: f.hive, workspace: f.workspace, auth });
+  cleanup(t, () => controller.close());
+  await controller.recoverGone();
+  assert.equal(leases.readRunLease(f.hive)?.runId, runId);
+  assert.equal(controller.snapshot().orphan.recoveryError, null);
+  fs.rmSync(file);
+  await controller.recoverGone();
+  assert.equal(leases.readRunLease(f.hive)?.runId, runId, 'a poll burst must not spin on the same lock');
+  skew += 2500;
+  await controller.recoverGone();
+  assert.equal(leases.readRunLease(f.hive), null);
+  assert.equal(controller.snapshot().recoveryRequired, false);
+  assert.deepEqual(journal(f.hive).map(row => row.type), ['run_started', 'run_finished']);
+});
+
+test('a change in the lease host during cleanup prevents publishing recovery to a different owner', async t => {
+  const f = fixFixture(t), runId = legacy(f);
+  deadHeartbeat(f, runId);
+  dockerJournal(f, runId);
+  const foreign = { ...leases.readRunLease(f.hive), host: 'different-machine.example' };
+  const docker = { executable: 'fixture', run: async () => {
+    fs.writeFileSync(path.join(f.hive, 'control/owner.json'), JSON.stringify(foreign));
+    return '';
+  } };
+  const controller = createControl({ hive: f.hive, workspace: f.workspace, auth, recoveryDocker: docker });
+  cleanup(t, () => controller.close());
+  await controller.recoverGone();
+  assert.deepEqual(leases.readRunLease(f.hive), foreign);
+  assert.deepEqual(journal(f.hive).map(row => row.type), ['run_started']);
+});
+
+test('a reservation cannot be released or claimed again while the launcher waits', { timeout: 10000 }, async t => {
+  const f = fixture(t);
+  const inside = Promise.withResolvers(), resume = Promise.withResolvers();
+  let starts = 0;
+  const srv = await server(t, f, { control: {
+    workspace: f.workspace, auth,
+    async acquire(hive, info) {
+      const lease = leases.acquireRunLease(hive, info);
+      inside.resolve(lease);
+      await resume.promise;
+      return lease;
+    },
+    runner() {
+      starts++;
+      throw Error('Stop before executing the fixture');
+    }
+  } });
+  const start = () => req(srv, '/api/runs', { demo: { scenario: 'happy', delayMs: 0 } });
+  const first = start();
+  try {
+    const { runId, token } = await inside.promise;
+    assert.equal((await req(srv, '/api/runs/release', { runId })).status, 409);
+    assert.equal((await start()).status, 409);
+    assert.equal(leases.readRunLease(f.hive)?.token, token);
+    const status = (await req(srv, '/api/control')).value;
+    assert.equal(status.recoveryRequired, false);
+    assert.equal(status.run?.runId, runId);
+    assert.equal(status.run?.starting, true);
+    assert.equal(fs.existsSync(path.join(f.hive, 'events.jsonl')), false);
+  } finally { resume.resolve(); await first; }
+  assert.equal((await first).status, 500);
+  assert.equal(starts, 1);
+  assert.equal(leases.readRunLease(f.hive), null);
+  assert.equal((await req(srv, '/api/control')).value.run, null);
+});
+
+test('a transient Docker outage backs off, then completes verified automatic recovery', async t => {
+  const f = fixFixture(t), runId = legacy(f);
+  deadHeartbeat(f, runId);
+  dockerJournal(f, runId);
+  const now = Date.now;
+  let clock = now(), checks = 0, unavailable = true;
+  t.mock.method(Date, 'now', () => clock);
+  const docker = { executable: 'fixture', run: async () => {
+    checks++;
+    if (unavailable) throw Error('Temporary outage');
+    return '';
+  } };
+  const controller = createControl({ hive: f.hive, workspace: f.workspace, auth, recoveryDocker: docker });
+  cleanup(t, () => controller.close());
+  let attempts = 0;
+  for (const wait of [5000, 10000, 20000, 40000, 60000, 60000]) {
+    await controller.recoverGone();
+    assert.equal(checks, ++attempts);
+    const tried = checks;
+    clock += wait - 1;
+    await controller.recoverGone();
+    assert.equal(checks, tried);
+    assert.equal(leases.readRunLease(f.hive)?.runId, runId);
+    assert.match(controller.snapshot().orphan.recoveryError, /could not be checked/);
+    assert.deepEqual(journal(f.hive).map(row => row.type), ['run_started']);
+    clock++;
+  }
+  unavailable = false;
+  await controller.recoverGone();
+  assert.equal(leases.readRunLease(f.hive), null);
+  assert.deepEqual(journal(f.hive).map(row => row.type), ['run_started', 'run_finished']);
+  assert.equal(controller.snapshot().recoveryRequired, false);
+});
+
+for (const action of ['stop', 'release']) test(action + ' can require the same orphan even when the run ID was reused', async t => {
+  const f = fixture(t);
+  const entry = { runId: 'earlier', mode: 'run', startedAt: new Date().toISOString() };
+  const old = leases.acquireRunLease(f.hive, entry);
+  const srv = await server(t, f);
+  const current = async () => (await req(srv, '/api/control')).value.orphan;
+  const before = await current();
+  leases.releaseRunLease(f.hive, old.token);
+  const later = leases.acquireRunLease(f.hive, entry);
+  const post = (revision, id = entry.runId) =>
+    req(srv, '/api/runs/' + action, { runId: id }, { 'If-Match': '"' + revision + '"' });
+  const result = await post(before.revision ?? 'previous');
+  assert.equal(result.status, 412);
+  assert.equal(leases.readRunLease(f.hive).token, later.token);
+  assert.ok(!fs.existsSync(path.join(f.hive, 'control/stop.json')));
+  const now = await current();
+  assert.match(before.revision, /^[a-f0-9]{64}$/);
+  assert.notEqual(before.revision, now.revision);
+  assert.ok(!JSON.stringify(now).includes(later.token));
+  assert.equal(now.host, later.host);
+  assert.equal((await post(now.revision, 'wrong-id')).status, 409);
+  assert.equal((await post(now.revision)).status, action === 'stop' ? 202 : 200);
+  if (action === 'stop') {
+    const stop = JSON.parse(fs.readFileSync(path.join(f.hive, 'control/stop.json')));
+    assert.equal(stop.runId, entry.runId);
+    assert.equal(stop.instance, later.instance);
+    assert.ok((await current()).stopRequestedAt);
+    leases.releaseRunLease(f.hive, later.token);
+  }
+});
+
+test('a different lease with the same run ID cannot supply stop or heartbeat evidence', async t => {
+  const f = fixture(t);
+  const lease = leases.acquireRunLease(f.hive, { runId: 'same', mode: 'run', startedAt: new Date().toISOString() });
+  const at = new Date().toISOString();
+  const prior = { v: 1, runId: lease.runId, instance: 'earlier', pid: process.pid, at };
+  fs.writeFileSync(path.join(f.hive, 'control/heartbeat.json'), JSON.stringify({ ...prior, cleanup: 'unresolved', reason: 'older error' }));
+  fs.writeFileSync(path.join(f.hive, 'control/stop.json'), JSON.stringify({ ...prior, ts: at }));
+  const srv = await server(t, f);
+  const { orphan } = (await req(srv, '/api/control')).value;
+  assert.equal(orphan.heartbeatAt, null);
+  assert.equal(orphan.stopRequestedAt, null);
+  assert.equal(orphan.recoveryError, null);
+  assert.equal(leases.cliRecoveryStatus(f.hive).seconds, null);
+  leases.releaseRunLease(f.hive, lease.token);
+});
+
+for (const mode of ['pipeline', 'undo']) test('Team stop refuses an unread request for ' + mode, async t => {
+  const f = fixture(t);
+  const lease = leases.acquireRunLease(f.hive, { runId: 'held', mode });
+  const srv = await server(t, f);
+  const { orphan } = (await req(srv, '/api/control')).value;
+  const response = await req(srv, '/api/runs/stop', { runId: 'held' });
+  assert.equal(response.status, 409);
+  assert.equal(orphan.mode, mode);
+  assert.match(response.value.error, new RegExp(mode, 'i'));
+  assert.ok(!fs.existsSync(path.join(f.hive, 'control/stop.json')));
+  leases.releaseRunLease(f.hive, lease.token);
+});
+
+test('automatic recovery retries a temporary ownership gate failure without duplicating completion', async t => {
+  const f = fixFixture(t), runId = legacy(f);
+  deadHeartbeat(f, runId);
+  const now = Date.now;
+  let skew = 0, blocked = true;
+  t.mock.method(Date, 'now', () => now() + skew);
+  const rm = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (blocked && file === path.join(f.hive, 'control', 'owner.json')) {
+      throw Object.assign(Error('Owner is busy'), { code: 'EBUSY' });
+    }
+    return rm(file, ...args);
+  });
+  const controller = createControl({ hive: f.hive, workspace: f.workspace, auth });
+  cleanup(t, () => controller.close());
+  await controller.recoverGone();
+  assert.ok(leases.readRunLease(f.hive));
+  assert.match(controller.snapshot().orphan.recoveryError, /busy/);
+  blocked = false;
+  await controller.recoverGone();
+  assert.ok(leases.readRunLease(f.hive));
+  skew += 5100;
+  await controller.recoverGone();
+  assert.equal(leases.readRunLease(f.hive), null);
+  assert.deepEqual(journal(f.hive).map(row => row.type), ['run_started', 'run_finished']);
+});
+
+for (const state of ['aged', 'lost', 'PID unavailable']) test('a running process retains its chat through sleep with the heartbeat ' + state, async t => {
+  const f = fixture(t);
+  const own = leases.acquireRunLease(f.hive, { runId: 'live', mode: 'run' });
+  const done = leases.startRunHeartbeat(f.hive, own.token);
+  try {
+    const file = path.join(f.hive, 'control', 'heartbeat.json');
+    const old = { ...leases.readRunHeartbeat(f.hive), at: '2000-01-01T00:00:00.000Z' };
+    if (state === 'lost') fs.unlinkSync(file);
+    else fs.writeFileSync(file, JSON.stringify(state === 'aged' ? old : { ...old, pid: 2147483647 }));
+    const srv = await server(t, f);
+    const info = (await req(srv, '/api/control')).value;
+    assert.equal(info.orphan?.owner, 'alive');
+    assert.equal(leases.cliRecoveryStatus(f.hive).automatic, false);
+    assert.equal((await req(srv, '/api/runs/release', { runId: own.runId })).status, 409);
+    assert.equal(leases.readRunLease(f.hive).token, own.token);
+    assert.equal(fs.existsSync(path.join(f.hive, 'events.jsonl')), false);
+    assert.throws(() => leases.acquireRunLease(f.hive, { runId: 'later' }), { code: 'EEXIST' });
+  } finally { done(); }
+  leases.releaseRunLease(f.hive, own.token);
+});
+
+test('two processes cannot use the same lease while one is suspended', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  const child = spawn(process.execPath, ['bin/scranton.js', 'demo', '--scenario', 'blocked', '--delay', '0',
+    '--hive', f.hive, '--workspace', f.workspace, '--on-breaker', 'hive'], { env: f.env, stdio: 'ignore', detached: true });
+  const closed = once(child, 'close');
+  cleanup(t, async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await killTree(child);
+    await closed;
+  });
+  await until(() => { try { return journal(f.hive); } catch { return []; } }, events => events.some(e => e.type === 'hitl_request'));
+  process.kill(child.pid, 'SIGSTOP');
+  const held = leases.readRunLease(f.hive);
+  const before = fs.readFileSync(path.join(f.hive, 'events.jsonl'));
+  const beat = { ...leases.readRunHeartbeat(f.hive), at: '2000-01-01T00:00:00.000Z' };
+  fs.writeFileSync(path.join(f.hive, 'control/heartbeat.json'), JSON.stringify(beat));
+  const srv = await server(t, f);
+  assert.equal((await req(srv, '/api/runs/release', { runId: held.runId })).status, 409);
+  assert.deepEqual(fs.readFileSync(path.join(f.hive, 'events.jsonl')), before);
+  assert.throws(() => leases.startRunHeartbeat(f.hive, held.token), /already running/);
+  assert.equal((await req(srv, '/api/runs/stop', { runId: held.runId })).status, 202);
+  process.kill(child.pid, 'SIGCONT');
+  assert.equal((await closed)[0], 130);
+  assert.equal(leases.readRunLease(f.hive), null);
+  assert.equal(journal(f.hive).filter(e => e.type === 'run_finished').length, 1);
 });

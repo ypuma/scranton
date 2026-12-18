@@ -33,6 +33,8 @@ There is no tool-finished event: a tool ends the way it does today.
 
 ## 2. Usage (journal, Team)
 
+A scripted run keeps its usage series for replay. The Team run line, agent totals and Pipeline usage summary mark simulated figures. Only the labelled demo chart shows simulated dollar amounts. The chat total excludes `simulated: true` in the Team or Pipeline run list and substitutes live totals only for a real current run. Team takes this marker from `execution.simulated`. The Pipeline detail API reports it on `status.simulated` when the run uses its private sample source. Demo transcript footers show a demo label and omit charges. An earlier Team sample that wrote to an actual project keeps its original change receipt.
+
 New event, one per assistant message (model call) that reports usage, in RPC and in JSON mode:
 
     { v, seq, ts, runId, type: "agent_usage", agent, instanceId, model: string | null,
@@ -78,6 +80,7 @@ Routes, with the same guards as the neighbouring state routes:
 - `thinking` / `text`: the tail (max 2,000 chars each) of the reasoning / the visible text of the assistant
   message being produced. Both reset when the next assistant message starts. `*Cut` is true when the head
   was dropped. `null` means none was seen (the model exposes no reasoning, or thinking is off).
+- While a provider retry is pending, the optional `retry` field supplies the next attempt number, its ISO time `until` and a reason (`rate_limit` or `temporary`). Both live tails are empty. The next assistant start clears the retry.
 - An instance entry is removed when its agent finishes. The file is emptied when the run ends, is aborted
   or fails. No file or no run: `{ v: 1, runId: null, updatedAt: null, instances: {} }`.
 - Writes: at most one per 400 ms per run, trailing edge so the last state lands.
@@ -113,7 +116,15 @@ Pipeline has no tool calls and no SSE; its view polls `.../pipeline/runs/:runId`
 - That response gains `usage` in the SAME shape as section 2 (`agent` = role), aggregated on the Node side
   (`src/core/pipeline-supervisor.js`, `inspect`) from the run's usage ledger / `llm_call` events. Where no
   per-call cost exists, `cost` is `null` in the points and the run total comes from `status.usage`. An
-  estimated cost is marked with `estimated: true` on the usage object.
+  estimated cost is marked with `estimated: true` on the usage object. Only accept that estimate
+  when the call count and both token counts agree and there are no outstanding reservations.
+- `input`, `output` and `calls` describe settled rows, including failed attempts. Current servers also
+  supply `cachedInput`, `estimatedCalls`, `reservedTokens`, `reservedCalls`, `budgetTokens`,
+  `maxTotalTokens` and `maxCalls`. Both limits may be null. The charged total is
+  `input + output - cachedInput + reservedTokens`. Only events supply completion timestamps.
+  A settled ledger row without an event still counts. A point with no time has `ts: null`.
+  Preserve the response totals when `budgetTokens` is present, even if an older status differs.
+  A chat total with any missing run price has unknown cost.
 - Optional `liveText` in the same response (NOT `live`: that key already exists as the boolean liveness
   flag and keeps its meaning), in the shape of section 3 - only if the Node bridge can tee the
   reasoning without a change to the Python engine. Otherwise it is absent and the UI shows the role's

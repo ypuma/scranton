@@ -32,6 +32,7 @@ class PipelineState(TypedDict, total=False):
     lane: dict[str, Any]
     run_id: str
     task: str
+    mask_refs: dict[str, dict[str, Any]]
     cross_run_history: dict[str, Any]
     source_dir: str
     delivery_mode: str
@@ -62,7 +63,9 @@ class PipelineState(TypedDict, total=False):
     deviations: list[str]
     review: dict[str, Any] | None
     review_round: int
+    review_progress: dict[str, Any]
     delivery: dict[str, Any] | None
+    delivery_manifest: dict[str, dict[str, Any]]
     delivery_approval: dict[str, Any] | None
     counters: Annotated[dict[str, int], merge_counters]
     active_seconds: Annotated[float, operator.add]
@@ -91,6 +94,20 @@ def current_step(state: PipelineState) -> PlanStep | None:
     plan = get_plan(state)
     index = state.get("step_index", -1)
     return plan.steps[index] if plan is not None and 0 <= index < len(plan.steps) else None
+
+
+def edit_scope(state: PipelineState) -> list[PlanStep]:
+    """The same accepted steps supply automatic reads, grounding and write validation."""
+    if state.get("mode") not in {"revision", "integration"}:
+        step = current_step(state)
+        return [step] if step else []
+    plan = get_plan(state)
+    if not plan:
+        return []
+    if state.get("mode") == "revision":
+        return plan.steps
+    return [plan.steps[i] for i in state.get("wave", {}).get("indices", [])
+            if state.get("lanes", {}).get(plan.steps[i].id, {}).get("state") == "merged"]
 
 
 def done_ids(state: PipelineState) -> set[str]:

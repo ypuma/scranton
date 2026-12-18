@@ -57,7 +57,7 @@ test('GET aliases expose current/archived bounded reply and summary, with event-
   assert.deepEqual((await f.req('/api/runs')).value, { runs });
 });
 
-test('real question demo followed by a new run archives reply and supplies it to Michael', { timeout: 40000 }, async (t) => {
+test('question demos archive the answer for replay and keep it out of follow-up prompts', { timeout: 40000 }, async (t) => {
   const f = await setup(t);
   const wait = async () => {
     for (let i = 0; i < 300; i++) { const c = (await f.req('/api/control')).value; if (!c.run && c.lastExit) return c; await sleep(40); }
@@ -70,6 +70,8 @@ test('real question demo followed by a new run archives reply and supplies it to
   const { runs } = (await f.req('/api/runs')).value;
   assert.equal(runs.length, 2); assert.ok(runs.every((r) => r.reply.kind === 'answer' && r.status === 'success'));
   assert.deepEqual(runs.map((r) => r.current), [false, true]);
+  const { formatThreadContext } = await import('../../src/core/thread.js');
+  assert.equal(formatThreadContext(runs), '');
   const archive = fs.readFileSync(path.join(f.hive, 'runs', runs[0].runId, 'events.jsonl'), 'utf8'); assert.match(archive, /run_reply/);
 });
 

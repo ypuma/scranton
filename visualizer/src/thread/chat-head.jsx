@@ -3,7 +3,12 @@
 // Rendered from chat-head-store.js; thread.js, view-mode.js and run-rail.js fill it and answer its presses. The
 // Chat | Dashboard switch is shown by the view bar. The section keeps the older page's .thread class for its place
 // in the column.
-import { useEffect } from 'react';
+import { Dictation } from '../shared/dictation.jsx';
+import { dialogTrigger, submitKey } from '../shared/focus.js';
+import { Mark } from '../shared/mark.jsx';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { TextArea } from '@astryxdesign/core/TextArea';
+import { useEffect, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -26,17 +31,31 @@ const control = (id) => {
 };
 
 function Empty({ e, store }) {
+  const [request, setRequest] = useState('');
+  const review = () => request.trim() ? store.press('emptyAction', request) : store.press('emptyAction');
+  const keys = (ev) => {
+    if (submitKey(ev)) {
+      ev.preventDefault();
+      review();
+    }
+  };
   return (
     <VStack gap={3} id="thread-empty">
+      <Mark size={44} />
       <Heading level={1} id="thread-empty-title">{e.title}</Heading>
       {e.detail && <Text id="thread-empty-detail">{e.detail}</Text>}
-      <HStack gap={2} wrap="wrap">
-        {e.action && <Button id="thread-empty-action" variant="primary" label={e.action} onClick={() => store.press('emptyAction')} />}
-        {e.alt && <Button id="thread-empty-alt" label={e.alt} onClick={() => store.press('emptyAlt')} />}
-      </HStack>
+      <VStack gap={2} className={e.draft ? 'compose-box' : undefined}>
+        {e.draft && <TextArea id="first-request" label="Request" isLabelHidden value={request} onChange={setRequest}
+          htmlMaxLength={32768} rows={3} placeholder={e.draft === 'task' ? 'Describe a task…' : 'What should change in this project?'} onKeyDown={keys} />}
+        <HStack gap={2} wrap="wrap" hAlign="end" className="compose-tools">
+          {e.draft && <Dictation target="first-request" owner={e.draft} />}
+          {e.alt && <Button id="thread-empty-alt" variant="ghost" label={e.alt} onClick={() => store.press('emptyAlt')} />}
+          {e.action && <Button id="thread-empty-action" variant="primary" label={request.trim() ? 'Review request' : e.action} onClick={review} />}
+        </HStack>
+      </VStack>
       {e.accounts && (
         <Text type="supporting" id="thread-empty-accounts">Agents need a signed-in account unless an API key is set in the environment.{' '}
-          <Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts" onClick={() => store.press('accounts')} />
+          <Button id="thread-empty-accounts-open" size="sm" variant="ghost" label="Open Accounts" onClick={dialogTrigger(() => store.press('accounts'))} />
         </Text>
       )}
     </VStack>
@@ -47,7 +66,8 @@ export function ChatHead({ store }) {
   const s = useStore(store);
   useEffect(() => {
     if (!s.focus.to) return;
-    requestAnimationFrame(() => control(s.focus.to)?.focus());
+    const frame = requestAnimationFrame(() => control(s.focus.to)?.focus());
+    return () => cancelAnimationFrame(frame);
   }, [s.focus.seq]);
   const { name, picker, banner, rail } = s;
   const chat = s.thread.chat;
@@ -59,7 +79,7 @@ export function ChatHead({ store }) {
           {name.task && chat && <Text type="supporting" id="thread-kind" title="A task chat: one instruction for this computer, in no project">Task</Text>}
           <HStack gap={2} vAlign="center" className="thread-title-row">
             {name.title && <Heading level={1}><span id="thread-title" tabIndex={-1} title={name.title} style={CLAMP}>{name.title}</span></Heading>}
-            {chat && name.rename && <Button id="thread-rename" size="sm" variant="ghost" label="Rename" aria-haspopup="dialog" onClick={() => store.press('rename')} />}
+            {chat && name.rename && <IconButton id="thread-rename" icon={<svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.25" fill="none" strokeLinejoin="round" aria-hidden="true"><path d="m2 14 1-4L11.5 1.5l3 3L6 13l-4 1Zm7.5-10.5 3 3"/></svg>} size="sm" variant="ghost" label="Rename" aria-haspopup="dialog" onClick={() => store.press('rename')} />}
             {chat && name.host && <Token id="thread-host" label={name.host} />}
           </HStack>
           {chat && <VisuallyHidden><span id="thread-state" data-tone={name.loud ? 'loud' : undefined}>{name.state}</span></VisuallyHidden>}
@@ -76,7 +96,7 @@ export function ChatHead({ store }) {
           </div>
         )}
       </HStack>
-      {s.empty.shown && !chat && <Empty e={s.empty} store={store} />}
+      {s.empty.shown && !chat && <Empty key={s.empty.draft} e={s.empty} store={store} />}
       {chat && banner.shown && (
         <HStack gap={2} vAlign="center" wrap="wrap" id="replay-banner" role="status">
           <Text aria-hidden="true">◐</Text>

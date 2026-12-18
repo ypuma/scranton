@@ -4,7 +4,9 @@
 // budget, sharing switch and notes. It reads on scope change, when a run of the chat finished, after each change and
 // when the drawer opens; it never polls. Every answer is checked against the chat it was asked for, so a reply that
 // lands after the page moved on is dropped. Everything the views get is plain text.
-import { CLIENT_HEADERS, CONTROL_HEADERS } from './control.js';
+import { request } from './request.js';
+import { createContextDrafts, conditional } from './context-drafts.js';
+export { request };
 import { formatWhen } from './format.js';
 import { findChat, findProject, sameScope, ALIVE_STATUSES } from './scope.js';
 import {
@@ -29,26 +31,18 @@ const LINE_TITLE = 'What the next turn of this chat receives as context';
 const QUIET = Object.freeze({ text: '', tone: '' });
 const STATUS_OF = { settings: 'cross', notes: 'notes', budget: 'budget' };
 
-// GET without a body, POST as JSON with the control headers. -> { ok, status, data }; status 0 = no answer
-export async function request(url, { body, signal } = {}) {
-  try {
-    const r = await fetch(url, body === undefined
-      ? { cache: 'no-store', headers: CLIENT_HEADERS, signal }
-      : { method: 'POST', cache: 'no-store', headers: CONTROL_HEADERS, body: JSON.stringify(body), signal });
-    let data = null;
-    try { data = await r.json(); } catch { /* empty or non-JSON body */ }
-    return { ok: r.ok, status: r.status, data };
-  } catch {
-    return { ok: false, status: 0, data: null };
-  }
-}
-
 const crossHint = (on) => `${on
   ? 'On: the next turn of every chat here also gets a short digest of the other chats of this project.'
   : 'Off: no chat of this project receives or provides the other chats part.'} Projects never share anything with each other.`;
 const crossText = (on) => (on
   ? 'Sharing is on. The chats of this project see a short digest of each other\'s turns.'
   : 'Sharing is off. No chat of this project receives or provides the other chats part.');
+
+function projectResponse(r) {
+  const project = parseProjectContext(r.data);
+  const revision = r.headers?.get?.('X-Scranton-Notes-Revision');
+  return { ...project, revision: /^[a-f0-9]{64}$/.test(revision) ? revision : null };
+}
 
 const blockView = (s) => ({ id: s.id, title: s.title, exact: Boolean(s.exact), kind: s.exact ? 'Exact' : 'Summary', size: tokenText(s.tokens), note: sectionNote(s), text: s.text });
 
@@ -72,19 +66,17 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   let loading = false;
   let readChat = null;
   // the planner pick the last chat read was asked for, as JSON
-  let readPick = 'null';
+  let readPick = 'null', loadedPick = null;
   let readProject = null;
-  let sending = null;
+  const drafts = createContextDrafts();
+  // A submitted edit keeps its original owner even when the drawer moves.
+  const pending = new Map();
+  const sharingErrors = new Map();
+  let closeAfterSave = false;
   // the change on its way: 'reset' | 'restore' | 'settings' | 'notes' | 'budget'
   let busy = null;
   let confirming = false;
-  // the notes editor and the saved notes it started from; null while there is none
-  let notes = '';
-  let notesSnap = null;
   let notesInvalid = false;
-  // the budget control, and as it was last filled from the documents; null while it was not
-  let budget = { mode: 'auto', value: '', only: false };
-  let budgetSnap = null;
   let budgetInvalid = false;
   // the switch while its change is on its way
   let crossPending = null;
@@ -97,13 +89,30 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   let snap = null;
 
   const registry = () => getProjects()?.mode === 'registry';
-  const dirty = () => notesSnap !== null && notes !== notesSnap;
-  const budgetForm = () => JSON.stringify([budget.mode, budget.value, budget.only]);
-  const budgetDirty = () => budgetSnap !== null && budgetForm() !== budgetSnap;
+  const key = () => scope?.project;
+  const dirty = () => drafts.notes(key()) !== undefined;
+  const budgetDirty = () => Boolean(drafts.budget(key()));
   const unsaved = () => dirty() || budgetDirty();
+  const notesConflict = () => drafts.notesConflict(key(), pdoc);
+  const budgetConflict = () => drafts.budgetConflict(key(), doc, pdoc);
+  const form = () => drafts.budget(key()) ?? budgetState(doc, pdoc);
   // only a Pipeline chat sends the pick: a Team chat's recipients are the Agents defaults
   const pick = () => (findChat(getProjects(), scope)?.engine === 'pipeline' ? plannerModel() : null);
   const want = (to) => { focus = { to, seq: focus.seq + 1 }; };
+
+  const budgetReady = () => doc && pdoc && !chatError && loadedPick === JSON.stringify(pick());
+
+  function reconcile() {
+    const changedNotes = dirty(), changedBudget = budgetDirty();
+    drafts.reconcile(key(), budgetReady() ? doc : null, pdoc);
+    if (changedNotes && !dirty()) {
+      notesError = '';
+      notesInvalid = false;
+      status = { ...status, notes: { text: DONE_TEXT.notes, tone: '' } };
+    }
+    if (changedBudget && !budgetDirty()) budgetIdle();
+    if (pdoc && pdoc.settings.crossChat === sharingErrors.get(key())?.requested) sharingErrors.delete(key());
+  }
 
   function lineView() {
     const show = Boolean(scope) && registry() && available === true && Boolean(doc || chatError);
@@ -117,17 +126,23 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
 
   function budgetView(d) {
     const s = budgetState(d, pdoc);
+    const budget = form(), conflict = budgetConflict();
     const defaults = pdoc?.defaults ?? DEFAULTS;
     const mode = BUDGET_MODES.includes(budget.mode) ? budget.mode : s.mode;
     const [lo, hi] = defaults[mode];
     const v = Number(budget.value);
-    const off = Boolean(busy) || !pdoc;
+    const off = Boolean(busy) || !budgetReady();
     return {
       ...budget, min: lo, max: hi, range: rangeText(mode, defaults),
+      scopeHint: budget.only ? 'This rule applies only to the selected model.'
+        : budget.removeOverride ? 'Saving replaces the project rule and removes this model’s override.'
+          : s.override ? 'Saving changes the project rule. This model keeps its override.'
+            : 'This rule applies to every chat in the project. Individual models can override it.',
       // Automatic has no id an override could be stored under
       onlyLabel: s.id ? `Only for ${modelText(s.id)}` : '',
       preview: Number.isInteger(v) && v >= lo && v <= hi ? previewText({ mode, value: v }, d, defaults) : '',
-      disabled: off, saveDisabled: off || !budgetDirty(), resetDisabled: off || atDefault(s, pdoc),
+      conflict, dirty: budgetDirty(), disabled: off || Boolean(conflict?.moved),
+      saveDisabled: off || !budgetDirty() || Boolean(conflict), resetDisabled: off || Boolean(conflict) || atDefault(s, pdoc),
       resetTitle: s.override ? `Remove the override for ${modelText(s.id)}; the project rule applies again` : `Back to the default: ${ruleText(defaults.budget)}`,
       error: budgetError, invalid: budgetInvalid, status: status.budget,
     };
@@ -136,6 +151,8 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   function contentView(d) {
     const navDoc = getProjects();
     const text = usageText(d);
+    const notes = drafts.notes(key()) ?? pdoc?.notes.text ?? '';
+    const conflict = notesConflict();
     const { used, tokens: budgetTokens } = d.budget;
     const flags = flagsText(d);
     // the project document carries the AGENTS.md summary; a chat document that has it stands in until that is read
@@ -161,10 +178,10 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       projectName: findProject(navDoc, scope?.project)?.name ?? '',
       projectError,
       instructions: instructionsText(i), instructionsPaths: instructionsPaths(i),
-      cross: { checked: shared, hint: crossHint(shared), disabled: Boolean(busy) || !pdoc, status: status.cross },
+      cross: { checked: shared, hint: crossHint(shared), disabled: Boolean(busy) || !pdoc, status: sharingErrors.get(key())?.status ?? status.cross },
       notes: {
-        value: notes, disabled: !pdoc || busy === 'notes', count: notesCount(notes), saveDisabled: Boolean(busy) || !pdoc || !dirty(),
-        undo: dirty(), error: notesError, invalid: notesInvalid, status: status.notes,
+        project: key(), value: notes, disabled: !pdoc || busy === 'notes', count: notesCount(notes), conflict,
+        saveDisabled: Boolean(busy) || !pdoc || !dirty() || Boolean(conflict), undo: Boolean(pdoc) && !busy && dirty(), error: notesError, invalid: notesInvalid, status: status.notes,
       },
       budget: budgetView(d),
     };
@@ -180,7 +197,7 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       error: available === false ? '' : chatError,
       retry: Boolean(chatError || projectError) && !loading && !busy,
       busy: Boolean(busy) || (loading && !doc),
-      foot: dirty() ? 'Unsaved notes' : budgetDirty() ? 'Unsaved budget' : '',
+      foot: closeAfterSave ? 'Waiting for save…' : dirty() ? 'Unsaved notes' : budgetDirty() ? 'Unsaved budget' : '',
       content: doc ? contentView(doc) : null,
       focus,
     };
@@ -210,9 +227,12 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       if (r.ok) {
         const d = parseChatContext(r.data);
         available = true;
-        if (d.valid) doc = d;
+        if (d.valid) {
+          doc = d;
+          loadedPick = JSON.stringify(asked);
+        }
         chatError = d.valid ? '' : UNREADABLE;
-        if (d.valid) syncBudget();
+        if (d.valid) reconcile();
       } else if (unsupported(r.status)) {
         available = false;
         doc = null;
@@ -237,12 +257,11 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
     return request(url, { signal: ctl.signal }).then((r) => {
       if (at !== gen || readProject !== ctl) return;
       readProject = null;
-      const p = r.ok ? parseProjectContext(r.data) : null;
+      const p = r.ok ? projectResponse(r) : null;
       if (p?.valid) {
         pdoc = p;
         projectError = '';
-        syncNotes();
-        syncBudget();
+        reconcile();
       } else {
         projectError = r.ok ? UNREADABLE : contextError(r.status, r.data);
       }
@@ -260,7 +279,12 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
     const project = PROJECT_KINDS.has(kind);
     const url = project ? contextUrl(scope.project, kind === 'budget' ? 'settings' : kind) : chatContextUrl(scope.project, scope.chat, kind);
     if (!url) return { stale: true };
-    const at = gen;
+    const at = gen, owner = key();
+    if (project) {
+      body = conditional(kind, body, doc, pdoc);
+      pending.set(owner, kind);
+      if (kind === 'settings') sharingErrors.delete(owner);
+    }
     busy = kind;
     // a read still on its way would land on top of this answer; a failed change reads again what it cancelled
     const dropped = Boolean(readChat);
@@ -276,11 +300,30 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
     notesError = '';
     budgetError = '';
     changed();
-    const ctl = new AbortController();
-    sending = ctl;
-    const r = await request(url, { body, signal: ctl.signal });
-    if (at !== gen) return { stale: true };
-    sending = null;
+    const r = await request(url, { body });
+    const updated = project && r.ok ? projectResponse(r) : null;
+    if (project) {
+      pending.delete(owner);
+      if (kind === 'settings' && !updated?.valid) {
+        const text = r.ok ? UNREADABLE : contextError(r.status, r.data);
+        sharingErrors.set(owner, { requested: body.crossChat, status: { text, tone: 'error' } });
+      }
+      if (updated?.valid && kind !== 'settings') drafts.clear(owner, kind);
+    }
+    if (at !== gen) {
+      // The reply may describe another chat. Re-read the active one when
+      // returning to this project before its submission has settled.
+      if (project && owner === key()) {
+        busy = null;
+        closeAfterSave = false;
+        if (!updated?.valid) projectError = r.ok ? UNREADABLE : contextError(r.status, r.data);
+        refresh();
+        changed();
+      }
+      return { stale: true };
+    }
+    const closing = closeAfterSave;
+    closeAfterSave = false;
     busy = null;
     crossPending = null;
     status = { ...status, [where]: QUIET };
@@ -288,20 +331,19 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       const error = contextError(r.status, r.data);
       if (kind === 'notes') notesError = error;
       else status = { ...status, [where]: { text: error, tone: 'error' } };
-      // the drawer was closed and opened again meanwhile, and its read waited for this answer
-      if (project && !pdoc) loadProject();
-      if (dropped) loadChat();
+      if (project && (r.status === 409 || r.status === 0 || r.status >= 500)) refresh();
+      else if (dropped) loadChat();
       changed();
       return { error };
     }
     let ok = true;
     if (project) {
-      const p = parseProjectContext(r.data);
+      const p = updated;
       ok = p.valid;
       if (p.valid) {
         pdoc = p;
-        syncNotes({ force: kind === 'notes' });
-        syncBudget({ force: kind === 'budget' });
+        projectError = '';
+        reconcile();
         status = { ...status, [where]: { text: done || (kind === 'settings' ? crossText(p.settings.crossChat) : DONE_TEXT[kind]), tone: '' } };
       } else {
         status = { ...status, [where]: { text: UNREADABLE, tone: 'error' } };
@@ -314,6 +356,7 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       ok = d.valid;
       if (d.valid) {
         doc = d;
+        loadedPick = 'null';
         available = true;
         chatError = '';
         status = { ...status, [where]: { text: DONE_TEXT[kind], tone: '' } };
@@ -325,22 +368,25 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       }
     }
     changed();
+    if (ok && closing) requestClose();
     return ok ? {} : { error: UNREADABLE };
   }
 
   // ------------------------------------------------------------ notes
-  function syncNotes({ force = false } = {}) {
-    if (!pdoc || (!force && dirty())) return;
-    notes = pdoc.notes.text;
-    notesSnap = notes;
+  function resolveNotes(keep) {
+    if (busy || !pdoc) return;
+    if (keep && dirty()) drafts.setNotes(key(), drafts.notes(key()), pdoc, true);
+    else drafts.clear(key(), 'notes');
     notesInvalid = false;
-    // a failed save that landed after the drawer closed is still shown when it opens again
-    if (force) notesError = '';
+    notesError = '';
+    status = { ...status, notes: QUIET };
+    want('context-notes');
+    changed();
   }
 
   async function saveNotes() {
-    if (busy || !pdoc || !dirty()) return;
-    const built = buildNotes(notes);
+    if (busy || !pdoc || !dirty() || notesConflict()) return;
+    const built = buildNotes(drafts.notes(key()));
     if (built.error) {
       notesError = built.error;
       notesInvalid = true;
@@ -355,14 +401,15 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   }
 
   // ------------------------------------------------------------ budget
-  // The control follows the documents until the human changes it; an override of this recipient wins over the
-  // project rule, as on the server.
-  function syncBudget({ force = false } = {}) {
-    if (!doc || (!force && budgetDirty())) return;
-    const s = budgetState(doc, pdoc);
-    budget = { mode: s.mode, value: s.value, only: s.only };
-    budgetSnap = budgetForm();
-    budgetInvalid = false;
+  function resolveBudget(keep) {
+    if (busy || !budgetReady()) return;
+    if (keep && budgetDirty()) {
+      const current = form();
+      drafts.setBudget(key(), { ...current, only: Boolean(doc.model.id) && current.only, removeOverride: false }, doc, pdoc, true);
+    } else drafts.clear(key(), 'budget');
+    budgetIdle();
+    want('context-budget-value');
+    changed();
   }
 
   function budgetIdle() {
@@ -372,15 +419,17 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   }
 
   async function saveBudget() {
-    if (busy || !pdoc || !doc) return;
-    const built = buildBudget(budget, budgetState(doc, pdoc), pdoc);
+    if (busy || !budgetReady() || !budgetDirty() || budgetConflict()) return;
+    const built = buildBudget(form(), budgetState(doc, pdoc), pdoc);
     if (built.error) {
       budgetError = built.error;
       budgetInvalid = built.field === 'value';
       want(built.field === 'value' ? 'context-budget-value' : built.field === 'only' ? 'context-budget-only' : 'context-budget-mode');
       return changed();
     }
-    const r = await act('budget', built.body);
+    const done = form().only ? 'Budget saved for ' + modelText(doc.model.id) + '.'
+      : !form().removeOverride && budgetState(doc, pdoc).override ? 'Project budget saved. This model keeps its override.' : '';
+    const r = await act('budget', built.body, done);
     if (r.error && isOpen) {
       want('context-budget-value');
       changed();
@@ -388,7 +437,7 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   }
 
   async function resetBudget() {
-    if (busy || !pdoc || !doc) return;
+    if (busy || !budgetReady() || budgetConflict()) return;
     const r = await act('budget', buildBudgetReset(budgetState(doc, pdoc)).body, DONE_TEXT.budgetReset);
     if (!r.stale && isOpen) {
       want(snap.content?.budget.resetDisabled ? 'context-budget-value' : 'context-budget-reset');
@@ -408,15 +457,14 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
   }
 
   function finish() {
+    drafts.clear(key());
     isOpen = false;
+    closeAfterSave = false;
     readProject?.abort();
     readProject = null;
     pdoc = null;
     projectError = '';
-    notesSnap = null;
-    notes = '';
-    // the control is filled from the documents again when the drawer opens
-    budgetSnap = null;
+    notesInvalid = budgetInvalid = false;
     confirming = false;
     status = { cross: QUIET, notes: QUIET, budget: QUIET, action: QUIET };
     notesError = '';
@@ -432,13 +480,19 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
 
   // the Close button or the scrim: unsaved notes or budget ask first
   function requestClose() {
+    if (PROJECT_KINDS.has(busy)) {
+      closeAfterSave = true;
+      return changed();
+    }
     if (!unsaved() || !confirm) return finish();
+    const at = gen, notes = drafts.notes(key()), budget = drafts.budget(key());
     const both = dirty() && budgetDirty();
     confirm({
       title: both ? 'Discard unsaved changes?' : dirty() ? 'Discard notes changes?' : 'Discard budget changes?',
       detail: both ? 'The project notes and the context budget you changed are not saved.' : dirty() ? 'The project notes you changed are not saved.' : 'The context budget you changed is not saved.',
       ok: 'Discard',
       action: () => {
+        if (at !== gen || !isOpen || busy || notes !== drafts.notes(key()) || budget !== drafts.budget(key())) return {};
         finish();
         return {};
       },
@@ -452,7 +506,7 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       askReset(false);
       return true;
     }
-    if (!unsaved() || !confirm) {
+    if (!PROJECT_KINDS.has(busy) && (!unsaved() || !confirm)) {
       finish();
       return false;
     }
@@ -460,27 +514,33 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
     return true;
   }
 
-  // Another chat on screen (or none): everything of the old one is dropped and the new one read.
+  // Drop chat documents and abort reads. Project drafts and submitted
+  // writes survive a switch, including a switch to an unrelated project.
   function setScope(next) {
     const s = next?.project && next?.chat ? { project: next.project, chat: next.chat } : null;
     if (sameScope(s, scope) && Boolean(s) === Boolean(scope) && gen > 0) return;
     gen += 1;
-    for (const c of [readChat, readProject, sending]) c?.abort();
-    readChat = readProject = sending = null;
+    readChat?.abort();
+    readProject?.abort();
+    readChat = readProject = null;
+    isOpen = false;
+    closeAfterSave = false;
     scope = s;
     doc = null;
+    loadedPick = null;
     pdoc = null;
     available = null;
     chatError = '';
     projectError = '';
     loading = false;
-    busy = null;
+    busy = pending.get(key()) ?? null;
     crossPending = null;
     confirming = false;
-    budgetSnap = null;
+    notesInvalid = budgetInvalid = false;
+    notesError = budgetError = '';
+    status = { cross: QUIET, notes: QUIET, budget: QUIET, action: QUIET };
     const c = findChat(getProjects(), scope);
     last = c ? { alive: ALIVE_STATUSES.has(c.status), runs: c.runs } : null;
-    if (isOpen) finish();
     changed();
     loadChat();
   }
@@ -510,26 +570,32 @@ export function createContextStore({ getProjects = () => null, confirm = null, p
       return () => listeners.delete(fn);
     },
     setScope, projects, refresh, open, requestClose, escape, plannerChanged,
+    foreground() { if (isOpen && !busy && !readChat && !readProject) refresh(); },
     render: changed,
     doc: () => doc,
     shown: () => Boolean(snap.line),
     setNotes(text) {
-      notes = text;
+      if (!pdoc || busy === 'notes') return;
+      drafts.setNotes(key(), text, pdoc);
       notesInvalid = false;
       notesError = '';
       status = { ...status, notes: QUIET };
       changed();
     },
     saveNotes,
-    undoNotes() {
-      syncNotes({ force: true });
-      want('context-notes');
-      changed();
-    },
+    undoNotes: () => resolveNotes(false),
+    keepNotes: () => resolveNotes(true),
+    undoBudget: () => resolveBudget(false),
+    keepBudget: () => resolveBudget(true),
     setBudget(name, value) {
-      // another mode keeps the budget it stands for
-      if (name === 'mode' && BUDGET_MODES.includes(value) && doc) budget = { ...budget, mode: value, value: switchMode(value, budget.value, doc.model.window, pdoc?.defaults) };
-      else budget = { ...budget, [name]: value };
+      if (busy || !budgetReady() || budgetConflict()?.moved) return;
+      const { mode, value: current, only, removeOverride = false } = form();
+      const next = { mode, value: current, only, removeOverride, [name]: value };
+      if (name === 'only') next.removeOverride = !value && budgetState(doc, pdoc).override;
+      if (name === 'mode' && BUDGET_MODES.includes(value) && value !== mode) {
+        next.value = switchMode(value, current, doc.model.window, pdoc.defaults);
+      }
+      drafts.setBudget(key(), next, doc, pdoc);
       budgetIdle();
       changed();
     },

@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { reduce, reduceAll } from '../../visualizer/public/js/state.js';
 import { teamRunView, pipelineRunView, foldCalls, parseLive, RAIL_KEY, RAIL_WIDE, NO_REASONING } from '../../visualizer/public/js/activity-model.js';
 import { parseRunDoc } from '../../visualizer/public/js/pipeline-model.js';
+import { createDashboard } from '../../visualizer/public/js/dashboard.js';
+import { createPipeline } from '../../visualizer/public/js/pipeline.js';
 import { createPipelineView } from '../../visualizer/public/js/pipeline-view.js';
 import { createRunRail, railAgents, RAIL_AGENTS_SHOWN } from '../../visualizer/public/js/run-rail.js';
 import { usageFigures } from '../../visualizer/public/js/usage-chart.js';
@@ -393,6 +395,24 @@ test('live poll: a 404 turns the feature quietly off; an error hides the tails a
   assert.equal(none.asked.length, 0);
 });
 
+test('the run line reports each call immediately and identifies demo figures on agent cards', () => {
+  installTree();
+  const dashboard = createDashboard();
+  const flow = createPipeline();
+  const { state } = run([['agent_usage', { agent: 'dwight', instanceId: 'dwight-m1', usage: { input: 20, output: 5, cost: 0.02 } }]]);
+  dashboard.render(state);
+  assert.equal(dashboard.snapshot().figs.cost.n, 0.03);
+  assert.equal(dashboard.snapshot().figs.cost.text, '$0.030');
+  const simulated = { ...state, execution: { ...state.execution, simulated: true } };
+  dashboard.render(simulated);
+  assert.equal(dashboard.snapshot().figs.cost.n, null);
+  assert.equal(dashboard.snapshot().figs.cost.text, 'Simulated');
+  flow.render(simulated);
+  assert.equal(flow.snapshot().cards.dwight.figures.at(-1), 'Demo');
+  flow.render(state);
+  assert.match(flow.snapshot().cards.dwight.figures.at(-1), /^\$/);
+});
+
 // ------------------------------------------------------------ the page
 
 test('page: the rail is a column beside the main column, the dashboard shows the board instead of a milestone list', () => {
@@ -419,10 +439,10 @@ test('page: the rail is a column beside the main column, the dashboard shows the
   assert.match(html, /<main class="dash" id="dash">\s*<div class="island-contents" id="dash-main-island"><\/div>\s*<section class="activity-panel"/);
   const work = readFileSync(new URL('../../visualizer/src/dash/dash-main.jsx', import.meta.url), 'utf8');
   const sections = [...work.matchAll(/<Fold folds=\{stores\.folds\} name="([a-z]+)" title=(?:"[^"]*"|\{[^}]*\}) titleId="([a-z-]+)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(sections, [['agents', 'h-pipeline'], ['lanes', 'h-lanes'], ['board', 'h-board'], ['usage', 'h-usage']]);
-  assert.deepEqual(FOLD_DEFAULTS, { agents: true, lanes: false, board: true, usage: false }, 'open at first sight: who works, and the board');
+  assert.deepEqual(sections, [['agents', 'h-pipeline'], ['tools', 'h-tools'], ['lanes', 'h-lanes'], ['board', 'h-board'], ['usage', 'h-usage']]);
+  assert.deepEqual(FOLD_DEFAULTS, { agents: true, tools: false, lanes: false, board: true, usage: false }, 'open at first sight: who works, and the board');
   assert.match(work, /<button type="button" className="fold-toggle" id=\{`fold-\$\{name\}-toggle`\} aria-expanded=\{open\} aria-controls=\{`fold-\$\{name\}`\} aria-labelledby=\{titleId\}/, 'the chevron is a named button that says its state');
-  assert.match(work, /<div className="fold-body" id=\{`fold-\$\{name\}`\}><div className="fold-inner">/, 'the body it controls');
+  assert.match(work, /<div className="fold-body" id=\{`fold-\$\{name\}`\} inert=\{!open\}><div className="fold-inner">/, 'the body it controls');
   assert.doesNotMatch(html + work, /id="milestones"|milestones-panel/);
   const runline = readFileSync(new URL('../../visualizer/src/dashboard/dashboard.jsx', import.meta.url), 'utf8');
   assert.match(runline, /<dt>Cost<\/dt><dd><CountUp className="fig-value" id="kpi-cost"/, 'the cost is a first-class figure of the run line');
@@ -436,9 +456,7 @@ test('page: the rail is a column beside the main column, the dashboard shows the
   assert.match(css, /--rail-w: 22rem;/);
   assert.match(css, /\.rail \{[^}]*flex: 0 0 var\(--rail-w\);[^}]*overflow: hidden;/);
   assert.match(css, /\.rail-body \{[^}]*overflow: hidden auto;/, 'the rail scrolls on its own');
-  // the dashboard reads the usage of the run, which counts every call as it is reported
   const dashboard = read('js/dashboard.js');
-  assert.match(dashboard, /cost: \{ n: u\.cost, text: formatCost\(u\.cost\)/);
   assert.doesNotMatch(dashboard, /renderMilestones|\$\('milestones'\)/);
 });
 

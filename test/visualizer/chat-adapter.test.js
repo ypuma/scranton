@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { teamChatAdapter, CHAT_EVENT_TYPES } from '../../visualizer/public/js/chat-adapter-team.js';
+import { createTeamTranscript, teamChatAdapter, CHAT_EVENT_TYPES } from '../../visualizer/public/js/chat-adapter-team.js';
 import {
   ENTRY_KINDS, TEXT_MAX, cleanText, cleanLine, splitKeyword, isLong, groupRuns, runDigest, entryKey, entryLabel, announcement,
 } from '../../visualizer/public/js/chat-entries.js';
@@ -203,7 +203,7 @@ test('the bundled demo recording reads as a conversation with one reply', () => 
   assert.match(out[0].text, /^Build a tiny todo CLI/);
   assert.equal(out.filter((x) => x.kind === 'reply').length, 1);
   assert.deepEqual(pick(out.at(-1), ['kind', 'replyKind', 'text', 'tone']), { kind: 'reply', replyKind: 'summary', text: 'All 3 milestones passed', tone: 'ok' });
-  assert.match(out.at(-1).context, /^Success · 3\/3 milestones · 3 files written · [\d.]+k tokens · \$\d+\.\d+ · \dm \d\ds$/);
+  assert.equal(out.at(-1).context, 'Demo · Success · 3/3 milestones · 3 files written · 4m 55s');
   assert.ok(out.filter((x) => x.kind === 'agent').length >= 8, 'tasks, handoffs and bug reports');
   assert.deepEqual(out.filter((x) => x.kind === 'question').map((x) => x.tone), [null], 'the question of the recording was answered');
   assert.ok(out.some((x) => x.kind === 'human' && /^You chose Feedback for the Developer\n\nTreat a missing todos\.json/.test(x.text)));
@@ -313,4 +313,99 @@ test('long messages, redraw keys, labels and what is announced', () => {
   const long = { ...agent, text: 'a'.repeat(5000) };
   assert.notEqual(entryKey(long), entryKey({ ...long, text: `${'a'.repeat(4999)}b` }));
   assert.ok(entryKey(long).length < 400, 'a long text is not copied into its key');
+});
+
+test('a later tool never moves across a human instruction, answer or question', () => {
+  const first = tool('dwight', 'read', 'first.js'), second = tool('dwight', 'read', 'second.js');
+  const message = ['chat_message', { id: 'm', from: 'human', to: 'dwight', text: 'Use second.js', delivery: 'queued' }];
+  const question = ['hitl_request', { milestoneId: 'm1', reason: 'Retry?' }];
+  for (const boundary of [[message], [question], [question, ['hitl_response', { milestoneId: 'm1', decision: 'retry' }]]]) {
+    const out = adapt([START, first, ...boundary, second]).slice(1);
+    assert.deepEqual(out.filter(e => e.kind === 'activity').map(e => e.text), ['read first.js', 'read second.js']);
+    assert.equal(out.at(-1).text, 'read second.js');
+  }
+  assert.equal(adapt([START, message, first, message, second]).at(-1).text, '2 tools, last: read second.js');
+});
+
+test('a stopped owner is no longer waiting, even without the final run event', () => {
+  const ev = events([START, ['hitl_request', { milestoneId: 'm1', reason: 'Retry?' }]]);
+  const last = extra => teamChatAdapter({ events: ev, ...extra }).at(-1);
+  assert.equal(last({}).tone, 'warn');
+  assert.equal(last({ state: { ...reduceAll(ev), status: 'exited' } }).tone, null);
+  assert.equal(last({ runs: [{ runId: RUN, endedAt: ev.at(-1).ts }] }).tone, null);
+});
+
+test('a policy or unattended abort is visible as an automatic decision, never credited to the human', () => {
+  for (const by of ['policy', 'unattended']) {
+    const ev = events([START, ['hitl_request', { milestoneId: 'm1', reason: 'Retry?' }], ['hitl_response', { milestoneId: 'm1', decision: 'abort', by }]]);
+    const answer = teamChatAdapter({ events: ev }).at(-1);
+    assert.equal(answer.kind, 'activity');
+    assert.match(answer.text, /automatic.*abort/i);
+    assert.equal(reduceAll(ev).log.at(-1).source, 'orchestrator');
+    assert.match(reduceAll(ev).log.at(-1).text, /automatic.*abort/i);
+  }
+});
+
+test('overlapping event windows and repeated aborts do not delete the reply or repeat evidence', () => {
+  const ev = events([START, msg('dwight', 'Working'), ['milestone_finished', { milestoneId: 'm1', status: 'aborted' }],
+    ['run_finished', { status: 'aborted', summary: 'Stopped' }]]);
+  const expecting = teamChatAdapter({ events: ev });
+  assert.equal(expecting.at(-1).kind, 'reply');
+  assert.deepEqual(teamChatAdapter({ events: [...ev, ...ev] }), expecting);
+  assert.deepEqual(teamChatAdapter({ events: [...ev, { ...ev.at(-1), seq: 5 }] }), expecting);
+});
+
+test('a later success does not bury a shell result that ran without a requested change', () => {
+  const agent = 'dwight', toolCallId = 'c'.repeat(24);
+  const out = adapt([START, tool(agent, 'read', 'first.js'),
+    ['agent_tool', { agent, instanceId: agent, tool: 'bash', detail: 'node --test', toolCallId }],
+    ['agent_status', { agent, instanceId: agent, status: 'thinking', toolResult: { tool: 'bash', toolCallId, outcome: 'ok', exitCode: 0, staleAfter: 1 } }],
+    tool(agent, 'read', 'second.js')]);
+  const shell = out.find(e => e.text.includes('node --test'));
+  assert.equal(shell?.tone, 'warn');
+  assert.match(shell.text, /Exit 0.*Earlier change failed/);
+  assert.equal(out.at(-1).text, 'read second.js');
+});
+
+test('refreshing a live run reuses identical history, and invalidates changes to its record or events', () => {
+  const read = createTeamTranscript();
+  const earlier = events([START, msg('dwight', 'A'.repeat(14000)), ['hitl_request', { reason: 'Retry?' }]], 'old');
+  const current = events([START, msg('dwight', 'Now')]);
+  const input = {
+    runs: [{ runId: 'old' }, { runId: RUN }],
+    state: reduceAll(current), events: [...earlier, ...current],
+  };
+  const verify = data => {
+    const actual = read(data);
+    assert.deepEqual(actual, teamChatAdapter(data));
+    return actual;
+  };
+  const archived = { ...input, events: current, archives: new Map([['old', earlier]]) };
+  assert.deepEqual(read(archived), teamChatAdapter(input));
+  const a = verify(archived);
+  const added = events([msg('dwight', 'Another')])[0];
+  const b = verify({ ...archived, events: [...current, { ...added, seq: 3 }] });
+  assert.ok(a[1] === b[1], 'unchanged history shares prior messages');
+  const ended = verify({ ...archived, runs: [{ runId: 'old', endedAt: earlier[2].ts }] });
+  assert.equal(ended[2].tone, null);
+  const replacement = { ...earlier[1], text: 'Replacement' };
+  const updated = verify({ ...archived, archives: new Map([['old', [earlier[0], replacement, earlier[2]]]]) });
+  assert.equal(updated[1].text, 'Replacement');
+  assert.equal(a[1].text.length, 14000);
+  verify({ ...archived, outbox: [{ runId: 'old', id: 'm', to: 'dwight', delivery: 'unknown', text: 'Old draft' }] });
+  verify({ ...archived, state: reduceAll(earlier) });
+  assert.deepEqual(read({ ...archived, events: input.events }), teamChatAdapter(input));
+  assert.deepEqual(verify({}), []);
+});
+
+test('a scripted result identifies the demo on the live page and in the saved history', () => {
+  const runs = parseRuns({ runs: [{ runId: RUN, goal: 'Example', simulated: true, status: 'success', summary: 'OK' }] });
+  const ev = events([['run_started', { request: 'Example', execution: { simulated: true } }],
+    ['agent_usage', { agent: 'dwight', input: 300, output: 100, cost: 0.3 }],
+    ['run_finished', { status: 'success', summary: 'OK' }]]);
+  for (const data of [{ events: ev }, { runs }, { runs, events: ev.slice(1) }, { state: reduceAll(ev), events: ev.slice(1) }]) {
+    const reply = teamChatAdapter(data).find(x => x.kind === 'reply');
+    assert.match(reply.context, /^Demo · Success/);
+    assert.doesNotMatch(reply.context, /\$|tokens/);
+  }
 });

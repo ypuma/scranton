@@ -98,7 +98,7 @@ export function createUndo({ getProjects = () => null, confirm, active = () => f
         r(null);
       }, UNDO_TIMEOUT_MS);
     });
-    const r = await Promise.race([request(url, { body, signal: ctl.signal }), late]);
+    const r = await Promise.race([request(url, { body, signal: ctl.signal, timeoutMs: UNDO_TIMEOUT_MS }), late]);
     clearTimeout(timer);
     if (at !== gen) return {};
     sending = null;

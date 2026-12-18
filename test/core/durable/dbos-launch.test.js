@@ -12,7 +12,7 @@ for (const mode of ['success', 'contention', 'admin unavailable', 'admin forbidd
     let polls = 0;
     const secret = 'postgresql://user:secret@localhost/disposable?connect_timeout=3';
     t.mock.method(DBOS, 'setConfig', () => {});
-    t.mock.method(DBOS, 'listWorkflows', async () => []);
+    t.mock.method(DBOS, 'listWorkflows', async () => { calls.push('list'); return []; });
     t.mock.method(DBOS, 'shutdown', async () => { calls.push('shutdown'); });
     t.mock.method(DBOS, 'launch', async () => {
       calls.push('launch');
@@ -66,6 +66,7 @@ for (const mode of ['success', 'contention', 'admin unavailable', 'admin forbidd
         assert.deepEqual(calls.slice(-2), ['end', 'shutdown']);
       } else {
         await launching;
+        assert.ok(!calls.includes('list'), 'No marker storage, no workflow scan');
         assert.equal(calls.filter(call => call === 'launch').length, 1);
         const fallback = ['admin unavailable', 'admin forbidden', 'both unavailable', 'target missing', 'lock forbidden'].includes(mode);
         assert.deepEqual(connections, fallback ? ['postgres', 'disposable'] : ['postgres']);

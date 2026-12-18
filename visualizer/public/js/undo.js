@@ -64,7 +64,7 @@ export function parseRestorePoints(doc) {
     const left = undoneAt ? 0 : count(x.remaining) ?? files;
     const counts = files !== null && left !== null && count(x.undone) !== null && count(x.unrestorable) !== null
       ? { undone: x.undone, unrestorable: x.unrestorable } : {};
-    points.push({ runId: x.runId, createdAt: iso(x.createdAt), files, undoneAt, remaining: left === null || files === null ? left : Math.min(left, files), unreadable: false, ...counts });
+    points.push({ runId: x.runId, createdAt: iso(x.createdAt), files, undoneAt, remaining: left === null || files === null ? left : Math.min(left, files), unreadable: false, ...(x.sample === true && { sample: true }), ...counts });
   }
   return { valid, points };
 }
@@ -123,7 +123,7 @@ export function undoState(run, points) {
   if (undone(point)) return 'undone';
   if (lost(point)) return 'unrestorable';
   if (counted(point) && !open(point)) return 'none';
-  if (list.slice(0, at).some(open)) return 'older';
+  if (!point.sample && list.slice(0, at).some(p => !p.sample && open(p))) return 'older';
   return partly(point) ? 'partial' : 'offer';
 }
 

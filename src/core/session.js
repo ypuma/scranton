@@ -240,8 +240,19 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     return Boolean(registry?.listProjects().some((p) => holds(p.workspace)));
   }
 
-  const unavailable = pipelineCheck ? pipelineCheck() : pipelineReason(env);
-  const pipelineAvailable = async () => !unavailable && (Boolean(pipelineCheck) || (await probePipeline({ env })).available);
+  const checkRuntime = pipelineCheck ?? (() => pipelineReason(env));
+  let unavailable = checkRuntime();
+  // Keep the keystroke hint synchronous. Revalidate only at a decision point,
+  // so installing or repairing an engine never requires abandoning this chat.
+  async function pipelineAvailable() {
+    if (pipelineCheck) unavailable = pipelineCheck();
+    else {
+      const probe = await probePipeline({ env });
+      unavailable = probe.available ? null : probe.reason;
+    }
+    return !unavailable;
+  }
+  const missingRuntime = ui => ui.notice(`The Pipeline is not available: ${clean(unavailable)}. Use /team or try again after repairing Pipeline.`);
   const engineOf = (c) => (c.engine === 'pipeline' ? 'pipeline' : c.engine === 'task' ? 'task' : 'team');
   let preference = 'auto';
   let engine = task ? 'task' : chat ? engineOf(chat) : unavailable ? 'team' : 'auto';
@@ -292,7 +303,10 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
         const decision = await routeDecision(text, pipelineAvailable);
         engine = decision.engine;
         ui.notice(`Selected ${engineName(engine)}. ${decision.reason}`);
-      } else engine = preference;
+      } else {
+        if (preference === 'pipeline' && !await pipelineAvailable()) return missingRuntime(ui);
+        engine = preference;
+      }
       if (!chat) chat = registry.createChat(project.id, { title: derivedChatTitle(text), ...(engine === 'pipeline' ? { engine: 'pipeline' } : {}) });
     } catch (err) { ui.notice(`scranton: ${clean(err.message)}`, 'error'); return; }
     await ui.run(messageArgv(text), engineName(engine));
@@ -369,12 +383,14 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
         return 'exit';
       case 'new':
         chat = null;
+        if (!task && preference !== 'team') unavailable = checkRuntime();
         engine = task ? 'task' : unavailable ? 'team' : preference;
         ui.notice('Your next message starts a new chat.');
         return;
       case 'auto': case 'pipeline': case 'team':
         if (task) { ui.notice(`/${name}: ${NO_PROJECT}`); return; }
-        if (name === 'pipeline' && unavailable) { ui.notice(`The Pipeline is not available: ${clean(unavailable)}`); return; }
+        if (name === 'pipeline' && !await pipelineAvailable()) return missingRuntime(ui);
+        if (name === 'auto') unavailable = checkRuntime();
         preference = name;
         ui.notice(name === 'auto' ? 'Each message selects its engine automatically.' : `Your next messages use ${engineName(name)} in this chat.`);
         if (!chat) engine = unavailable ? 'team' : name;
@@ -495,6 +511,7 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     inspect(tab) { return goalChat ? inspect(tab, goalChat, 'team') : inspect(tab, chat, engine); },
     routeHint(text) {
       if (task || !text.trim() || text.trimStart().startsWith('/')) return null;
+      if (preference === 'pipeline' && unavailable) return 'Pipeline unavailable · Retry or use /team';
       if (preference !== 'auto') return `${engineName(preference)} · Selected with /${preference}`;
       return engineHint(text, unavailable ? false : pipelineCheck ? true : undefined);
     },
@@ -517,7 +534,7 @@ export function createSession({ values = {}, env = process.env, cwd = process.cw
     },
     completions(line) {
       if (line.startsWith('/goal ')) return GOAL_COMPLETIONS.filter(cmd => cmd.startsWith(line));
-      if (line.startsWith('/git diff ')) return ['/git diff staged'].filter((cmd) => cmd.startsWith(line));
+      if (line.startsWith('/git diff ')) return ['/git diff staged', '/git diff unstaged', '/git diff untracked'].filter((cmd) => cmd.startsWith(line));
       if (line.startsWith('/git ')) return GIT_COMPLETIONS.filter((cmd) => cmd.startsWith(line));
       return line.startsWith('/') ? COMMANDS.filter((cmd) => cmd.startsWith(line)) : [];
     },

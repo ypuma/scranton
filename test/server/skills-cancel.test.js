@@ -33,8 +33,8 @@ async function setup(t, env) {
     for (const [k, v] of Object.entries(previous)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  async function req(url, body) {
-    const r = await fetch(server.url + url, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Scranton-Client': '1', 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  async function req(url, body, headers = {}) {
+    const r = await fetch(server.url + url, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Scranton-Client': '1', 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await r.text();
     try { return { code: r.status, value: JSON.parse(text) }; } catch { return { code: r.status, value: text }; }
   }
@@ -80,4 +80,15 @@ test('Turning learning off over HTTP stops a running learner cycle before config
   assert.equal(state.lastLearn.ok, false);
   assert.match(state.lastLearn.error, /cancelled/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.lib, 'library.json'))).settings.mode, 'off');
+});
+
+test('a stale off decision cannot cancel a later learner', async t => {
+  const f = await setup(t, { FAKE_PIPELINE_SKILLS_SLOW_MS: '20000' });
+  const pid = await f.learning();
+  const off = await f.req(f.route, { action: 'off' }, { 'If-Match': '"skills-0"' });
+  assert.equal(off.code, 412);
+  assert.ok(alive(pid));
+  assert.ok((await f.req(f.route)).value.learning);
+  assert.equal((await f.req(f.route, { action: 'off' }, { 'If-Match': '"skills-1"' })).code, 200);
+  assert.equal(alive(pid), false);
 });

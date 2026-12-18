@@ -189,14 +189,16 @@ test('review 1: POSIX roots are private and foreign-owned roots are rejected', a
   process.getuid = () => 1000;
   t.after(() => { if (getuid) process.getuid = getuid; else delete process.getuid; });
   const stat = fs.statSync, chmod = [];
-  t.mock.method(fs, 'statSync', (...args) => { const s = stat(...args); return Object.assign(s, { uid: 1000 }); });
+  // Nesting two mocks on statSync leaked the first synthetic owner into later tests.
+  let uid = 1000;
+  t.mock.method(fs, 'statSync', (...args) => Object.assign(stat(...args), { uid }));
   t.mock.method(fs, 'chmodSync', (p, mode) => chmod.push([p, mode]));
   const manager = new WorktreeManager({ ...f, runId: 'private' });
   manager.git = async () => { throw Error('Stop after root setup'); };
   await assert.rejects(manager.init(), /Stop after root setup/);
   await manager.close();
   assert.ok(chmod.some(([p, mode]) => p === previous && mode === 0o700));
-  t.mock.method(fs, 'statSync', (...args) => { const s = stat(...args); return Object.assign(s, { uid: 2000 }); });
+  uid = 2000;
   const denied = new WorktreeManager({ ...f, runId: 'foreign' });
   await assert.rejects(denied.init(), /owned by the current user/);
 });

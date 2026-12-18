@@ -45,13 +45,14 @@ export async function* googleEvents(events, blocks, output, { envelope = false }
     if (raw.error || chunk?.error) throw streamError(raw.error ?? chunk.error, env);
     if (!chunk) throw protocolError('Missing Google response envelope');
     const candidate = chunk.candidates?.[0];
+    if (terminal && (candidate?.content?.parts?.length || candidate?.finishReason)) throw protocolError('Content after finish reason');
     if (chunk.promptFeedback?.blockReason) throw protocolError('Prompt blocked');
     for (const part of candidate?.content?.parts ?? []) {
       if (typeof part.text === 'string') {
         const type = part.thought === true ? 'thinking' : 'text';
         const signatureKey = type === 'thinking' ? 'thinkingSignature' : 'textSignature';
         // A signature belongs to its part, not to a neighboring text block.
-        if (current !== undefined && (blocks.get(current).type !== type || blocks.get(current)[signatureKey])) { yield blocks.end(current); current = undefined; }
+        if (current !== undefined && (blocks.get(current).type !== type || blocks.get(current)[signatureKey])) { yield* blocks.end(current); current = undefined; }
         if (current === undefined) { current = serial++; yield blocks.start(current, { type, [type]: '' }); }
         if (part.thoughtSignature) blocks.get(current)[signatureKey] = part.thoughtSignature;
         yield blocks.delta(current, part.text);
@@ -59,10 +60,10 @@ export async function* googleEvents(events, blocks, output, { envelope = false }
         const block = blocks.get(current); block[block.type === 'thinking' ? 'thinkingSignature' : 'textSignature'] = part.thoughtSignature;
       }
       if (part.functionCall) {
-        if (current !== undefined) { yield blocks.end(current); current = undefined; }
+        if (current !== undefined) { yield* blocks.end(current); current = undefined; }
         const call = part.functionCall, key = serial++;
         yield blocks.start(key, { type: 'toolCall', id: call.id ?? `google-call-${randomUUID()}`, name: call.name, arguments: {}, ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}) });
-        yield blocks.delta(key, JSON.stringify(call.args ?? {})); yield blocks.end(key);
+        yield blocks.delta(key, JSON.stringify(call.args ?? {})); yield* blocks.end(key);
       }
     }
     const u = chunk.usageMetadata;
@@ -74,5 +75,5 @@ export async function* googleEvents(events, blocks, output, { envelope = false }
     }
   }
   if (!terminal) throw incompleteStream('Incomplete Google stream');
-  if (current !== undefined) yield blocks.end(current);
+  if (current !== undefined) yield* blocks.end(current);
 }

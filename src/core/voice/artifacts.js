@@ -36,9 +36,9 @@ export function sweepArtifacts(root, shouldRemove, recursive = false) {
     throw error;
   }
   for (const name of names) {
-    if (!shouldRemove(name)) continue;
     const file = path.join(root, name);
     try {
+      if (!shouldRemove(name)) continue;
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (stat?.isSymbolicLink() || !(recursive ? stat?.isDirectory() : stat?.isFile())) continue;
       // Recursive rm unlinks nested symlinks/junctions rather than traversing them.

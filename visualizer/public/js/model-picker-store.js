@@ -6,7 +6,8 @@ import {
   buildModels, credentialHint, defaultLabel, planNote, runRoles, parseModelKey,
 } from './accounts.js';
 import { store } from './control-panel.js';
-import { getJson } from './accounts-store.js';
+import { latestRead } from './latest-read.js';
+import { getJson } from './request.js';
 import { ROLE_NAMES, ROLE_TITLES, ROLE_DESCRIPTIONS, ASSISTANT_ID } from './state.js';
 
 // a built-in role: its name, what it does and its description, from the one table of state.js
@@ -21,8 +22,8 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
   let catalogKey = '';
   // every stored choice, also one for a custom agent the catalog does not list (yet)
   let stored = parseStoredModels(store.get(MODELS_KEY), null);
-  let loading = null;
   let loadedOnce = false;
+  let failed = false;
   let status = '';
   // gates: the stages the Workflow section picked (undefined: the engine default); agents: the server's catalog;
   // task: the drawer starts a task run, which has the Assistant alone
@@ -76,10 +77,12 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
     const hint = !ctx.demo && credentialHint({ accounts, catalog });
     const plan = ctx.demo ? '' : planNote(catalog, accounts);
     return {
-      shown: true, status, demo, open,
+      shown: true, status, demo, open, retry: failed && !models.loading(),
       rows: roles.filter((role) => (ctx.task ? role === ASSISTANT_ID : role !== ASSISTANT_ID && (demo || used.includes(role)))).map((role) => ({
         role, ...(builtin(role) ?? custom[role] ?? { label: role, hint: 'custom gate' }), id: role,
-        options: options(role), value: values[role] ?? '', note: notes[role] ?? '', disabled: demo, invalid: invalid.has(role),
+        options: options(role), value: values[role] ?? '',
+        note: failed && stored[role] ? `Saved model ${stored[role].model} has not been verified.` : notes[role] ?? '',
+        unverified: failed && Boolean(stored[role]), disabled: demo, invalid: invalid.has(role),
       })),
       note: ctx.demo ? 'A demo uses a scripted model; no real model is used.' : `Only models of signed-in accounts and configured API keys can be picked. ${AUTOMATIC_NOTE}`,
       docker: ctx.demo || ctx.sandbox !== 'docker' ? '' : DOCKER_NOTE,
@@ -93,28 +96,33 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
     for (const fn of listeners) fn();
   }
 
-  function load() {
-    if (loading) return loading;
-    if (!loadedOnce) status = 'Loading the model list...';
+  const models = latestRead(signal => getJson('/api/models', signal), (doc) => {
+    const next = doc && parseModels(doc);
+    failed = doc !== null && !next;
+    if (doc === null) {
+      support = 'no';
+      catalog = null;
+      status = '';
+    } else if (next) {
+      support = 'yes';
+      loadedOnce = true;
+      catalog = next;
+      status = '';
+    } else {
+      status = Object.keys(stored).length ? 'Could not verify saved models. Retry or select the agent default.'
+        : loadedOnce ? 'Could not refresh models. Showing the last available list.' : 'The model list could not be loaded; every role uses its default.';
+      if (support === 'unknown') support = 'yes';
+    }
+    fill();
     changed();
-    loading = getJson('/api/models').then((doc) => {
-      loading = null;
-      if (doc === null) {
-        support = 'no';
-      } else if (doc !== undefined && parseModels(doc)) {
-        support = 'yes';
-        loadedOnce = true;
-        catalog = parseModels(doc);
-        status = '';
-      } else {
-        // keep what was loaded before; without a list only the default is offered
-        status = 'The model list could not be loaded; every role uses its default.';
-        if (support === 'unknown') support = 'yes';
-      }
-      fill();
-      changed();
-    });
-    return loading;
+  });
+
+  async function load(fresh = false) {
+    if (!loadedOnce) status = 'Loading the model list...';
+    let pending = models.run(fresh);
+    changed();
+    // A follow-up waiting for the original load needs the replacement too.
+    while (!await pending && models.loading()) pending = models.run();
   }
 
   snap = compute();
@@ -133,7 +141,7 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
     // the Accounts drawer changed who is signed in
     setAccounts(list) {
       accounts = list;
-      if (support === 'yes' && open) load();
+      if (open || models.loading()) load(true);
       else changed();
     },
     sync(next) {
@@ -161,8 +169,18 @@ export function createModelPickerStore({ openAccounts, canOpenAccounts }) {
     openAccounts: () => openAccounts({ returnTo: 'run-submit' }),
     // run = { demo, noPlan, gates } of the run to start (a follow-up is never a demo) -> { models } or { error, field }
     selection(run = ctx) {
-      if (support !== 'yes' || (run.demo && !run.task)) return { models: {} };
+      if (support === 'no' || (run.demo && !run.task)) return { models: {} };
       syncRoles();
+      if (failed || models.loading() || !loadedOnce) {
+        const used = run.task ? [ASSISTANT_ID] : runRoles({ noPlan: run.noPlan, gates: run.gates });
+        const role = used.find(id => Object.hasOwn(stored, id));
+        if (role) return {
+          field: 'models.' + role,
+          error: failed ? 'The saved model could not be verified. Retry the model list or choose the agent default.'
+            : 'Checking saved models. Wait for the list before starting this run.',
+        };
+      }
+      if (support !== 'yes') return { models: {} };
       // a task run: the Assistant's pick alone, checked like any other
       if (run.task) {
         const v = values[ASSISTANT_ID] ?? '';
