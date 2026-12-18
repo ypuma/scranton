@@ -26,6 +26,16 @@ Team fits iterative work that needs direct tools and conversations. Pipeline fit
 
 See the [dispatcher](../src/core/agent/README.md#tool-execution), [file and search tools](../src/core/tools/README.md), [durability contract](../src/core/durable/README.md) and [OS boundaries](ISOLATION.md). A role with a permitted shell has the powers of that shell inside its execution environment. File tool observations do not govern arbitrary commands.
 
+### Evaluating MCP Code Mode changes
+
+Run the [Code Mode checks](../evidence/README.md#mcp-code-mode-on-linux-and-macos) against source on Linux and macOS. For a signed Mac bundle, record its digest and the verifier revision. Use the bundled `scranton-node` and pass the app path to exercise the shipped modules.
+
+For each Assistant and Developer batch, the verifier approves IDs 1 and 3 and denies ID 2. The API must reject a decision for the parent step and a late attempt to reverse the denial. The server log must show IDs 1 and 3 once each, with no request for ID 2.
+
+Require successful file and loopback probes before isolation, then the expected OS errors for the same targets under isolation. A skip or timeout cannot prove enforcement.
+
+The [comparison](../evidence/README.md#compare-two-engine-commits) stops on a changed outcome. With `identicalInputs`, use the timing spread to estimate noise under comparable host load and toolchains.
+
 ### A minimum for a specific tool decision
 
 Consider a nonempty file split into **n** one-line pages of one unchanged revision. In the file tracker, enable writes, file review v2 and compaction policy v1. Read a subset **R** in one retained exchange and another subset **L** in later calls. The tracker may now discard the first exchange. Read any further subset **M** (possibly empty), then request a plain replacement on the next response. There are no edits, byte fragments, explicit regeneration flags or other files in this model.

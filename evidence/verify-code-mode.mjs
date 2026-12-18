@@ -58,6 +58,7 @@ const turns = [
 ];
 async function verify(role, network) {
   const events = [], seen = new Set(), answers = [];
+  let deniedDecision;
   const enabled = network !== 'none';
   const config = loadConfig({ cwd: folder, env: {}, fileConfig: {
     workspace, hiveDir, execution: { sandbox: { mode: 'scranton', network } },
@@ -98,7 +99,8 @@ async function verify(role, network) {
         const approved = args.id !== 2;
         const verdict = { step, workflowId, callId, approved };
         const wrong = await http({ ...verdict, step: 'tool:1:0' });
-        assert.notEqual(wrong.status, 202);
+        assert.equal(wrong.status, 404, 'An approval for the parent step must be rejected');
+        if (!approved) deniedDecision = verdict;
         const decision = await http(verdict);
         assert.equal(decision.status, 202);
         answers.push(approved);
@@ -112,6 +114,8 @@ async function verify(role, network) {
     const elapsedMs = Math.round(performance.now() - start);
     if (!enabled) return { role, network, advertised: false, elapsedMs };
     assert.deepEqual(answers, [true, false, true]);
+    const stale = await http({ ...deniedDecision, approved: true });
+    assert.equal(stale.status, 404, 'A completed denial must not be reversible');
     const messages = provider.calls.at(-1).context.messages.filter(m => m.role === 'toolResult');
     assert.equal(messages.length, 3);
     assert.equal(messages[0].content, 'Script completed\n["mcp__sales_db__get_item"]');
@@ -138,14 +142,19 @@ try {
     assert.ok(await verifyIsolation(), 'Linux Code Mode requires working bubblewrap isolation');
   }
   const results = [];
-  for (const role of ['pam', 'dwight']) results.push(await verify(role, 'allow'));
-  results.push(await verify('dwight', 'none'));
-  const requests = fs.readFileSync(wire, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const calls = requests.filter(r => r.method === 'tools/call');
-  assert.equal(calls.length, 4);
-  assert.deepEqual(calls.map(c => c.params.arguments.id).sort(), [1, 1, 3, 3]);
+  let serverCalls = 0;
+  for (const [role, network] of [['pam', 'allow'], ['dwight', 'allow'], ['dwight', 'none']]) {
+    const result = await verify(role, network);
+    const requests = fs.readFileSync(wire, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const calls = requests.filter(r => r.method === 'tools/call');
+    const ids = calls.slice(serverCalls).map(c => c.params.arguments.id).sort();
+    assert.deepEqual(ids, network === 'allow' ? [1, 3] : [], role + ' sent unexpected MCP requests');
+    results.push({ ...result, serverIds: ids });
+    serverCalls = calls.length;
+  }
+  assert.equal(serverCalls, 4);
   console.log(JSON.stringify({ root, node: process.version, platform: process.platform, arch: process.arch,
-    transport: 'stdio', scripted: true, results, serverCalls: calls.length }));
+    transport: 'stdio', scripted: true, results, serverCalls }));
 } finally {
   await shutdownAgentRuntimes();
   fs.rmSync(folder, { recursive: true, force: true });
