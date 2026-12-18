@@ -145,16 +145,9 @@ fn failure(app: &AppHandle, message: &'static str) -> Status {
     inner.status.failure(message);
     publish(app, &inner.status)
 }
-fn authorized(window: &WebviewWindow) -> bool {
-    if window.label() != "main" { return false; }
-    match (window.url().ok(), crate::server_url(window.app_handle())) {
-        (Some(page), Some(server)) => page.origin() == server.origin(),
-        _ => false,
-    }
-}
 fn command_app(window: &WebviewWindow) -> Result<&AppHandle, Status> {
     let app = window.app_handle();
-    if authorized(window) { Ok(app) } else {
+    if crate::authorized(window) { Ok(app) } else {
         Err(reject(&locked(app).inner.lock().unwrap().status, "Update commands are only available in the main dashboard."))
     }
 }

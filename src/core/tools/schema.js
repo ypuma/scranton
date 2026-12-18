@@ -1,3 +1,5 @@
+import { codeDescription, codeOptions } from '../code-mode/options.js';
+
 const string = (extra = {}) => ({ type: 'string', ...extra });
 const integer = (minimum = 1) => ({ type: 'integer', minimum });
 const object = (properties, required = []) => ({ type: 'object', additionalProperties: false, properties, required });
@@ -8,6 +10,10 @@ const listing = { path: string({ description: 'Directory or file to search; empt
 const shell = object({ command: string({ minLength: 1 }), timeout: { type: 'number', exclusiveMinimum: 0, description: 'Seconds, not milliseconds (default 120, at most 1800).' }, cwd: string({ description: 'Relative to the working directory; empty or omitted means the working directory.' }) }, ['command']);
 const replacement = object({ oldText: string({ description: 'Exact current text, with real line breaks (not \\n escapes); must occur once.' }), newText: string() }, ['oldText', 'newText']);
 const definitions = [
+  ['codemode', codeDescription, object({
+    code: string({ minLength: 1, maxLength: 65536, description: 'Async JavaScript body, no Markdown fences.' }),
+    timeout_ms: { ...integer(100), maximum: 300000 }, max_output_tokens: { ...integer(), maximum: 16000 },
+  }, ['code'])],
   ['request_access', 'Request run-wide access to an absolute outside path (or ~/path). Scranton verifies human orders and asks for approval when needed. Outside writes are not covered by undo.', object({ path: file, mode: string({ enum: ['read', 'write'] }), reason: string({ minLength: 1 }) }, ['path', 'mode', 'reason'])],
   ['read', 'Read text by line. offset starts at 1. For a very long line use byteOffset from the continuation notice. Images and binary files are unsupported.', object({
     ...range, offset: integer(),
@@ -40,6 +46,7 @@ export function toolDefinitions(allow = []) {
 
 // Only audited observers can be retried freely. New effects default to a durable marker.
 export function toolPolicy(name) {
+  if (name === 'codemode') return 'composite';
   if (['read', 'ls', 'grep', 'find'].includes(name)) return 'pure';
   return ['write', 'edit'].includes(name) ? 'guarded' : 'at-most-once';
 }
@@ -61,6 +68,7 @@ export function prepareTool(name, args, allow) {
     args = { ...rest, edits: [{ oldText, newText }] };
   }
   validate(definition.parameters, args);
+  if (name === 'codemode') codeOptions(args);
   if (name === 'read') {
     if (args.byteLimit !== undefined && args.byteOffset === undefined) throw new Error('byteLimit requires byteOffset. Use byteOffset=0 to start at the beginning of a line.');
     if (args.byteOffset !== undefined && args.limit !== undefined && args.limit !== 1) throw new Error('byteOffset reads one line. Omit limit or use limit=1.');

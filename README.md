@@ -43,6 +43,7 @@ With `--lead`, the Planner stays in charge for the whole run as the main orchest
 
 | Capability | What you can do |
 | --- | --- |
+| [Code Mode for MCP](docs/guide/code-mode.md) | Connect personal servers in Settings → MCP. The Assistant and Team Developer can combine calls and send selected results to the model. |
 | Own runtime | Run agents with Scranton's own tools, model clients, and durable workflows. No Pi runtime required. |
 | Three interfaces | Use the desktop app, local browser dashboard, or terminal dashboard. |
 | Two execution modes | Choose dependency-aware Team milestones or a bounded, check-driven Pipeline. |

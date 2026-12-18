@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { PREFS_KEY, RUN_DEFAULTS_KEY } from '../../visualizer/public/js/prefs.js';
 import { WORKFLOW_KEY } from '../../visualizer/public/js/control.js';
 import { createSettingsStore, PARALLEL_HINT, PARALLEL_BAD } from '../../visualizer/public/js/settings-store.js';
+import { createMcpStore } from '../../visualizer/public/js/mcp-store.js';
 import { createUpdateStore } from '../../visualizer/public/js/update-store.js';
 import { islandsSkip, loadIsland, host, view as $, assertSameNode } from './fixtures/islands.js';
 
@@ -27,7 +28,7 @@ function fakePage(fields = {}) {
   };
 }
 
-async function drawer({ page = fakePage(), stored = {} } = {}) {
+async function drawer({ page = fakePage(), stored = {}, mcp = null } = {}) {
   const { mountSettings, act } = await loadIsland('settings/index.jsx');
   localStorage.clear();
   for (const [k, v] of Object.entries(stored)) localStorage.setItem(k, v);
@@ -36,7 +37,7 @@ async function drawer({ page = fakePage(), stored = {} } = {}) {
   document.body.append(back);
   const settings = createSettingsStore({ root, loc: new URL('http://192.168.1.20:1725/') });
   let d;
-  await act(async () => { d = mountSettings(host('settings'), { settings, page, updates: createUpdateStore({ tauri: null }), returnFocus: back }); });
+  await act(async () => { d = mountSettings(host('settings'), { settings, page, mcp, updates: createUpdateStore({ tauri: null }), returnFocus: back }); });
   const run = (fn) => act(async () => { await fn(); await new Promise((r) => setTimeout(r, 0)); });
   // as a press of the view bar's Settings button leaves it: focused, and where focus goes back to
   back.focus();
@@ -127,4 +128,24 @@ test('links: Settings steps aside for Accounts and Agents; a page without contro
   await off.closed();
   assert.equal(off.dialog()?.open ?? false, false);
   assertSameNode(document.activeElement, off.back, 'focus goes back to the Settings button');
+});
+
+test('Code Mode in Settings adds a server and checks its methods without showing credentials', island, async () => {
+  const commands = [];
+  const mcp = createMcpStore({ core: { async invoke(command, args) {
+    commands.push({ command, ...args });
+    if (args.action === 'test') return { tools: ['mcp__ledger__get_invoice'], errors: [] };
+    return { supported: true, servers: args.action === 'list' ? [] : [{ name: args.name, type: 'http', enabled: true, autoApprove: 0 }] };
+  } } });
+  const s = await drawer({ mcp });
+  assert.match(s.dialog().textContent, /Code Mode/);
+  await s.run(() => s.button('Add server').click());
+  await s.type('mcp-name', 'ledger');
+  await s.type('mcp-target', 'https://example.invalid/mcp');
+  await s.run(() => s.button('Save server').click());
+  assert.deepEqual(commands.at(-1), { command: 'mcp_manage', action: 'add', name: 'ledger', entry: { url: 'https://example.invalid/mcp' } });
+  assert.doesNotMatch(s.dialog().textContent, /example\.invalid/);
+  await s.run(() => s.button('Check tools').click());
+  assert.match(s.dialog().textContent, /get_invoice/);
+  assert.deepEqual(commands.map(c => c.action), ['list', 'add', 'test']);
 });

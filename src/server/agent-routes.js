@@ -32,6 +32,7 @@ export function createAgentRoutes({ createClient = createDurableClient } = {}) {
     const deadline = detail.deadline ?? null;
     return { workflowId: record.workflowId, runId: record.runId, instanceId: record.instanceId,
       agent: record.instanceId.replace(/-m\d+$/, ''), callId: detail.callId, tool: detail.tool, args: detail.args,
+      ...(detail.mcp && { mcp: detail.mcp }),
       ...(detail.approvalReceiptVersion === 1 && { approvalReceiptVersion: 1 }),
       timeoutSeconds, deadline, ...(detail.limitedBy === 'agent_timeout' && { limitedBy: detail.limitedBy }), step: detail.step, ...(detail.repeated && { repeated: true }),
       ...(detail.tool === 'request_access' ? { protected: detail.protected ?? null, warning: detail.warning ?? null } : {}) };

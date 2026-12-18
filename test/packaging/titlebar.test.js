@@ -32,7 +32,7 @@ test('desktop main window uses an undecorated, resizable, shadowed title bar', a
 test('desktop activates only the scoped title-bar capability with the exact window permissions', async () => {
   const config = await readJson('tauri.conf.json');
   assert.deepEqual(config.app.security.capabilities, [
-    'dashboard-notifications', 'dashboard-folder-picker', 'dashboard-window-controls', 'dashboard-updates',
+    'dashboard-notifications', 'dashboard-folder-picker', 'dashboard-window-controls', 'dashboard-updates', 'dashboard-mcp',
   ], 'window-controls capability must be explicitly activated');
   const capability = await readJson('capabilities/dashboard-window-controls.json');
   assert.equal(capability.identifier, 'dashboard-window-controls');
@@ -80,4 +80,19 @@ test('desktop keeps graceful close interception and maximized-state persistence'
   assert.match(source, /WindowEvent::CloseRequested\s*\{ api, \.\. \}\s*=\s*event\s*\{\s*api\.prevent_close\(\);\s*shutdown\(window\.app_handle\(\)\);/);
   assert.match(source, /tauri_plugin_window_state::Builder::default\(\)/);
   assert.match(source, /\.with_state_flags\(tauri_plugin_window_state::StateFlags::SIZE \| tauri_plugin_window_state::StateFlags::POSITION \| tauri_plugin_window_state::StateFlags::MAXIMIZED\)/);
+});
+
+test('desktop MCP controls require the main loopback origin and one narrow native command', async () => {
+  const capability = await readJson('capabilities/dashboard-mcp.json');
+  assert.equal(capability.identifier, 'dashboard-mcp');
+  assert.equal(capability.webviews, undefined);
+  assert.equal(capability.local, false);
+  assert.deepEqual(capability.windows, ['main']);
+  assert.deepEqual(capability.remote, { urls: ['http://127.0.0.1:*'] });
+  assert.deepEqual(capability.permissions, ['allow-mcp-manage']);
+  assert.match(await read('permissions/mcp.toml'), /commands\.allow = \["mcp_manage"\]/);
+  const source = await read('src/mcp.rs');
+  assert.match(source, /authorized\(&window\)/);
+  assert.match(source, /blocking_show\(\)/);
+  assert.match(source, /\.args\(\["mcp",/);
 });

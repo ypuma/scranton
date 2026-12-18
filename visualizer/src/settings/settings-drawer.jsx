@@ -15,6 +15,7 @@ import { RELAY_LOGOUT } from '/js/phone-relay.js';
 import { DrawerShell, SheetSection as Group } from '../shared/drawer-shell.jsx';
 import { layoutStore } from '/js/layout-store.js';
 import { useStore } from '../use-store.js';
+import { McpSection } from './mcp.jsx';
 import { UpdatesSection } from './updates.jsx';
 import { VoiceSection } from './voice.jsx';
 
@@ -73,7 +74,7 @@ function Relay({ relay, paired, controls }) {
 }
 
 // open: register(fn) hands the drawer's opener to the page; onClosed: where focus goes back to
-export function SettingsDrawer({ settings, page, updates, voice, confirm, register, onClosed }) {
+export function SettingsDrawer({ settings, page, updates, mcp, voice, confirm, register, onClosed }) {
   const [isOpen, setOpen] = useState(false);
   const s = useStore(settings);
   const persistence = useStore(layoutStore);
@@ -83,8 +84,9 @@ export function SettingsDrawer({ settings, page, updates, voice, confirm, regist
     settings.checkPaired();
     updates.refresh();
     voice?.refresh();
+    mcp?.refresh();
     setOpen(true);
-  }), [register, settings, updates, voice]);
+  }), [register, settings, updates, voice, mcp]);
   const close = (handoff = false) => {
     setOpen(false);
     voice?.stop();
@@ -97,6 +99,7 @@ export function SettingsDrawer({ settings, page, updates, voice, confirm, regist
   const sections = [
     ['prefs-look', 'Appearance'], ['prefs-notifications', 'Alerts'], ['prefs-defaults', 'Runs'],
     ...((s.relay || s.paired) ? [['prefs-relay', 'Phone']] : []), ['prefs-links', 'Accounts'],
+    ...(mcp ? [['prefs-mcp', 'MCP']] : []),
     ...(voice ? [['prefs-audio', 'Voice']] : []), ['prefs-updates', 'Updates'],
   ];
   const footer = (
@@ -175,6 +178,7 @@ export function SettingsDrawer({ settings, page, updates, voice, confirm, regist
           </Text>
         )}
       </Group>
+      {mcp && <Group id="prefs-mcp" title="Code Mode · MCP">{isOpen && <McpSection store={mcp} />}</Group>}
       {voice && <Group id="prefs-audio" title="Voice"><VoiceSection store={voice} confirm={confirm} /></Group>}
       <Group id="prefs-updates" title="Updates"><UpdatesSection updates={updates} /></Group>
     </DrawerShell>

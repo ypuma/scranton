@@ -36,7 +36,7 @@ Every event: `{ "v": 1, "seq": <int, starts at 1, strictly increasing within a r
 | milestone_started | milestoneId: string, index: number (0-based), total: number, title: string |
 | hive_write | from: participant, to: participant, file: string (relative to hive dir, forward slashes, e.g. "angela/inbox.md"), kind: "plan_request" \| "task" \| "handoff" \| "bug_report" \| "feedback" \| "hitl" \| "progress", summary: string (max 140 chars) |
 | agent_status | agent: agentId, status: "idle" \| "thinking" \| "working" \| "waiting" \| "blocked" \| "error" \| "done", activity: string (normally <=80 chars; error/blocked retain the first diagnostic line up to 300 characters, including a trailing ... when truncated; log events retain full failure messages) |
-| agent_tool | agent: agentId, tool: string (Scranton tool name: read, write, edit, bash, grep, find, ls, powershell, agent_chat, request_access), detail: string (path or command, max 140 chars) |
+| agent_tool | agent: agentId, tool: string (Scranton tool name: read, write, edit, bash, grep, find, ls, powershell, agent_chat, request_access, codemode or mcp__server__tool), detail: string (path or command, max 140 chars) |
 | agent_finished | agent: agentId, milestoneId: string \| null, cycle: number \| null, keyword: string \| null (no brackets, e.g. "TASK_COMPLETE"), exitCode: number, durationMs: number, usage?: { input: number, output: number, cost: number } |
 | cycle_result | milestoneId: string, cycle: number (1-based), result: "passed" \| "failed", failedCycles: number (consecutive failed cycles of this milestone after this result), reason: string |
 | progress_check | milestoneId: string, cycle: number, verdict: "progress" \| "stalled", source: "rule" \| "michael", rule: "no_change" \| "repeat" \| null, reason: string (<=300 chars), changed: boolean \| null (unknown), stalledCycles: number, maxStalledCycles: number, tokens: number, tokenBudget: number |
@@ -348,6 +348,15 @@ response without a subsequent successful change to that target. The shell
 exit code still describes the command. Such a result is diagnostic only.
 It cannot serve as final goal verification.
 Readers still accept older starts with no tracking ID.
+
+Code Mode reports a `codemode` parent and individual MCP requests. A tracked
+`mcp__server__tool` start includes its own `toolCallId` and a `parentToolCallId`
+matching the script. Its detail names the server and original tool. Use the
+individual receipts to distinguish approved calls, denials, skipped work and
+unknown outcomes. A script can catch an error or fail after a successful call.
+Pending approvals use `tool:T:I:mcp:N` with `mcp:{server,tool,parent,priorUnknown?}` where
+`parent` is the model's outer call ID. The approval service keys decisions by
+workflow, step and call ID. These IDs differ from the activity IDs.
 
 `run_finished.integrated` is optional. When available it reports the net
 project diff as `{total,paths}` at finish. The count can exceed the sample of

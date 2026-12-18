@@ -12,7 +12,7 @@ export function toolActivity(events, state, ended = false) {
   const groups = new Map(), rows = [];
   let issues = 0, pending = 0, partial = 0, legacy = 0;
   for (const [call, result] of toolHistory(events, ended)) {
-    const name = cleanLine(call.tool, 80) || 'Unknown tool';
+    const name = call.tool === 'codemode' ? 'Code Mode' : String(call.tool).startsWith('mcp__') ? 'MCP' : cleanLine(call.tool, 80) || 'Unknown tool';
     const group = groups.get(name) ?? { name, count: 0, issues: 0, timed: 0, durationMs: 0 };
     const issue = problem(result);
     if (issue) { issues++; group.issues++; }

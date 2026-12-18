@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-mcp-manage"
+description = "Inspect personal MCP servers and manage them with native confirmation."
+commands.allow = ["mcp_manage"]

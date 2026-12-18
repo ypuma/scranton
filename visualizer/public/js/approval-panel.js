@@ -179,7 +179,7 @@ export function createApprovals({
   function view(a) {
     const v = callView(a);
     const t = now();
-    const position = /^tool:(\d+):(\d+)$/.exec(a.step);
+    const position = /^tool:(\d+):(\d+)(?::mcp:(\d+))?$/.exec(a.step);
     const x = isAccess(a) ? accessCard(a, getState()) : null;
     const busy = sending.has(a.key);
     const done = answered.has(a.key) || notices.has(a.key);
@@ -190,7 +190,8 @@ export function createApprovals({
       key: a.key, badge: BADGE, who: whoText(a, getState()), left: countdownText(a, t), late,
       title: v.title, label: v.label, args: x ? x.path : v.text,
       review: reviewRequest(a, v, x), step: a.step,
-      position: position ? `Turn ${Number(position[1]) + 1} · Tool ${Number(position[2]) + 1}` : '',
+      ...(a.mcp && { mcp: true, priorUnknown: a.mcp.priorUnknown === true }),
+      position: position?.[3] ? `Code Mode · Call ${Number(position[3]) + 1}` : position ? `Turn ${Number(position[1]) + 1} · Tool ${Number(position[2]) + 1}` : '',
       access: x && { protected: x.protected ?? '', mode: x.mode, write: x.grants.includes('write'), asked: x.asked ? `Asked for as ${x.asked}` : '', reason: x.reason, warnings: x.warnings },
       actionsLabel: `Your answer: ${v.title}`, done, disabled: busy || late,
       status: { text: busy ? 'Sending your answer...' : warning ?? answered.get(a.key) ?? err ?? '', tone: busy ? 'busy' : warning || err ? 'error' : '' },

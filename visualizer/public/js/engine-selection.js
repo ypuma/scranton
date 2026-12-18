@@ -45,11 +45,19 @@ function autonomous(s) {
   return extended && /\b(?:keep (?:working|going)|work|build|rebuild|develop|port|migrate|finish|plane?|weiterarbeit\w*)\b/.test(s);
 }
 
+// Asking to use a server needs the Team broker. Building or documenting one is an ordinary edit.
+function requestsMcp(s) {
+  if (!/\b(?:code ?mode|mcp(?:__\w+)?)\b/.test(s)) return false;
+  if (/\b(?:mcp|code ?mode) (?:client|sdk|library|protocol|support|implementation|label|switch|button|tab|docs|configuration)\b/.test(s)) return false;
+  return /\b(?:use|using|via|with|through|call|query|ask|invoke|run in|run this in|nutze?|benutz\w*|verwende\w*|uber|mit|per|frag\w*) (?:my |the |our |your |den |die |dem |meine\w* |unser\w* )?(?:[\w.]+ )?(?:mcp(?:__\w+)?|code ?mode)\b/.test(s);
+}
+
 function feature(s) {
   if (explanatory.test(s) || maintenance.test(s) && !method.test(s)) return;
   // Agents in the requested product are different from agents working on it.
   if (/\b(?:tool|app|system|orchestrator|software|service|framework)\b,? (?:that|which|where|das|der|die)\b/.test(s)
       && !/\b(?:using|via|ask|nutze?|then|dann)\b/.test(s)) return;
+  if (requestsMcp(s)) return 'The request uses Code Mode for MCP tools.';
   if (autonomous(s) && !/\b(?:chatbot|cron|cronjob|scheduler)\b/.test(s)) return 'The request mentions long-running autonomous work.';
   const action = intent.test(s), share = delegate.test(s), concurrent = parallel.test(s);
   if (/\b(?:etappenplan|milestone plan)\b/.test(s) || /\b(?:milestones?|meilenstein\w*|etappen|phasen)\b/.test(s)

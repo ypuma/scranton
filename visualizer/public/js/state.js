@@ -1443,6 +1443,8 @@ export function isFailKeyword(state, agent, keyword) {
 // any other tool. plan_set and team_status carry no detail.
 const ORCHESTRATION_VERBS = { plan_set: 'Publishing the plan', delegate: 'Delegating', milestone_finish: 'Finishing', ask_human: 'Asking a human', team_status: 'Checking the team status' };
 export function orchestrationLine(tool, detail) {
+  if (tool === 'codemode') return 'Running Code Mode';
+  if (typeof tool === 'string' && tool.startsWith('mcp__')) return 'MCP · ' + (detail || tool);
   const verb = Object.hasOwn(ORCHESTRATION_VERBS, tool) ? ORCHESTRATION_VERBS[tool] : null;
   if (!verb) return null;
   const d = text(detail).trim();

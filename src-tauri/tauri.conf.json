@@ -25,7 +25,7 @@
       "url": "index.html"
     }],
     "security": {
-      "capabilities": ["dashboard-notifications", "dashboard-folder-picker", "dashboard-window-controls", "dashboard-updates"],
+      "capabilities": ["dashboard-notifications", "dashboard-folder-picker", "dashboard-window-controls", "dashboard-updates", "dashboard-mcp"],
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; frame-src 'self' http://localhost:* http://127.0.0.1:*"
     }
   },

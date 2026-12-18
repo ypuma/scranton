@@ -25,7 +25,7 @@ Flags take precedence over environment variables, then `scranton.config.json`, t
 
 ## Legacy settings and gate tools
 
-Scranton rejects all `pi.*` options, `SCRANTON_PI_COMMAND`, and `agents.<id>.extraArgs` for every role. Configure models, tools, and Thinking directly. No third-party Pi extensions, skills, or MCP discovery are loaded. Project files are untrusted inputs and cannot grant permissions.
+Scranton rejects all `pi.*` options, `SCRANTON_PI_COMMAND`, and `agents.<id>.extraArgs` for every role. Configure models, tools, and Thinking directly. Scranton ignores Pi extensions, skills and server settings. Use [Code Mode for MCP](code-mode.md) to connect trusted servers in your personal profile. Project files are untrusted inputs and cannot grant permissions.
 
 `agents.oscar.tools`, `agents.hank.tools`, `agents.angela.tools`, and custom gate tool lists must be nonempty subsets of `read`, `grep`, `find`, `ls`, and `bash` (Windows fallback: `powershell`). `write`, `edit`, and other tools cause a `ConfigError` naming `agents.<id>.tools` on config load, even for `visualize`. Remove invalid overrides from existing configurations. Shell commands can still write; the tool allowlist is not OS isolation.
 

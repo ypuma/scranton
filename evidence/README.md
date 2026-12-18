@@ -31,6 +31,17 @@ The additional bundle check starts the actual `app-server` executable with the M
 
 `routing-examples.json` contains 144 distinct English and German examples proposed by Claude Code for a frozen selector comparison. They are synthetic, subjective labels. The runner reports wrong choices, gains and losses. It checks selector consistency and the fallback if Pipeline is unavailable. The score is descriptive. Keep further evaluation sets separate from examples used to tune a selector.
 
+## MCP Code Mode on macOS
+
+Run `node evidence/verify-code-mode.mjs` to check the source tree. To verify a bundle, use its own Node executable from a checkout.
+
+```sh
+app=/Applications/Scranton.app
+"$app/Contents/MacOS/scranton-node" evidence/verify-code-mode.mjs "$app"
+```
+
+The test creates a disposable home, personal MCP profile and workspace. It uses a scripted model, a local stdio server, real Team workflows, macOS isolation, SQLite and the HTTP approvals endpoint. It checks both eligible roles, one denial in a parallel batch, secret masking, store reuse and network-off exclusion. The byte counts measure synthetic intermediate text and selected tool output. They exclude prompts, tool definitions and model-generated code.
+
 ## Longer investigations
 
 The standalone scripts accept local paths to trusted source trees and may inherit the shell environment. Use a disposable profile with no real provider credentials, production database URLs or user Hive paths. Set `SCRANTON_CREDENTIALS_DIR` and `PI_CODING_AGENT_DIR` to separate empty project-local directories and run with the pinned Python environment when needed. For the Python commands below, set `PYTHONPATH` to the checkout's `engine/src`.

@@ -42,6 +42,8 @@ export function parseApprovals(doc) {
       timeoutSeconds: Number.isFinite(a.timeoutSeconds) && a.timeoutSeconds > 0 ? a.timeoutSeconds : null,
       deadline: Number.isFinite(Date.parse(str(a.deadline))) ? a.deadline : null,
       ...(a.limitedBy === 'agent_timeout' && { limitedBy: a.limitedBy }),
+      ...(str(a.tool).startsWith('mcp__') && str(a.mcp?.server) && str(a.mcp?.tool) &&
+        { mcp: { server: clean(a.mcp.server), tool: clean(a.mcp.tool), ...(a.mcp.priorUnknown === true && { priorUnknown: true }) } }),
       protected: protectedOf(a.protected),
     };
     item.key = approvalKey(item);
@@ -74,6 +76,7 @@ export function callView(a) {
   } catch {
     text = '';
   }
+  if (a.mcp) return { title: a.mcp.server + ' · ' + a.mcp.tool, label: 'MCP arguments', text: clip(clean(text)) };
   return { title, label: 'Arguments', text: clip(clean(text)) || '(none)' };
 }
 

@@ -59,6 +59,10 @@ The composer and terminal preview the automatic choice as you type. “Pipeline 
 | `scranton task "<instruction>"` | Task: the Assistant alone, earlier turns of the chat as context | no project; a private folder per chat, the computer through access requests ([Tasks](tasks.md)) |
 | `scranton agent <id> "<task>"` | One agent alone, changes kept private | `--workspace` or a project |
 
+## Personal MCP servers
+
+Use `scranton mcp list` or `scranton mcp path` to inspect settings. Pipe a single JSON server definition to `scranton mcp add NAME`. Use `scranton mcp test [NAME]` to verify Code Mode and discover tools. Manage servers with `scranton mcp enable NAME`, `disable NAME` and `remove NAME`. Each command supports `--json`. See [Code Mode for MCP](code-mode.md) for examples, personal credentials and permissions.
+
 ## Goal mode
 
 From the target project folder, give Scranton an outcome QA can check. The Planner splits the work into milestones. Once they pass, the QA Tester checks the integrated project against the original objective. Only a passing final verification completes the goal. A goal has its own Team chat and keeps the configured gates, sandbox, approvals and milestone limits. If the gate list omits the QA Tester, Scranton adds that gate.

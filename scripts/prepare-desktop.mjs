@@ -27,10 +27,10 @@ const sha256 = (content) => createHash('sha256').update(content).digest('hex');
 export const desktopInputs = ['bin', 'src', 'agents', 'visualizer/public', 'docs', 'sandbox/Dockerfile', 'sandbox/.dockerignore',
   'tools/pipeline-complete.js', 'tools/pipeline-sandbox.js', 'tools/dreaming-complete.js', 'tools/completion-client.js', 'scripts/runtime-smoke.mjs',
   'LICENSE', 'THIRD_PARTY_NOTICES.md', 'tools-lock.json', 'voice-models.lock.json', 'scranton.config.json', 'package.json', 'package-lock.json'];
-export const desktopForbidden = /^(?:node_modules|hive|sessions|\.git|\.pi|\.env(?:\..*)?|auth\.json|credentials\.json|.*\.(?:pem|key|p12|pfx))$/i;
+export const desktopForbidden = /^(?:node_modules|hive|sessions|\.git|\.pi|\.env(?:\..*)?|auth\.json|credentials\.json|\.?mcp\.json|.*\.(?:pem|key|p12|pfx))$/i;
 export const pipelineSource = 'engine/src/scranton_pipeline';
 export { pipelineForbidden };
-const pipelineForbidden = /^(?:node_modules|hive|sessions|\.git|\.pi|\.scratch|\.env(?:\..*)?|auth\.json|credentials\.json|.*\.(?:pem|key|p12|pfx|pyc|pyo)|__pycache__|\.(?:pytest|ruff|mypy)_cache|tests?|(?:_?pytest|ruff|mypy|pip|setuptools|wheel)(?:[-_.].*)?|bin|Scripts)$/i;
+const pipelineForbidden = /^(?:node_modules|hive|sessions|\.git|\.pi|\.scratch|\.env(?:\..*)?|auth\.json|credentials\.json|\.?mcp\.json|.*\.(?:pem|key|p12|pfx|pyc|pyo)|__pycache__|\.(?:pytest|ruff|mypy)_cache|tests?|(?:_?pytest|ruff|mypy|pip|setuptools|wheel)(?:[-_.].*)?|bin|Scripts)$/i;
 
 export async function prunePipeline(directory, packageRoot = directory) {
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {

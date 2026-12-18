@@ -1,3 +1,5 @@
+import { codeModeRole, runMcpProfile } from './mcp/config.js';
+import { verifyIsolation } from './code-mode/runner.js';
 import { auditRole, BUILTIN_ROLES } from './agents-config.js';
 import { activeRoles, normalizeWorkflow, PASS_KEYWORDS, ROLE_NAMES, GATE_ROLES, promptName, roleInSentence } from './workflow.js';
 import { stagePrompt, promptAudit, resolvePrompt, promptForRun } from './prompts.js';
@@ -192,7 +194,24 @@ export class Orchestrator {
     if (this.lead) this.roleMap.michael.keywords = [...LEAD_KEYWORDS];
     // Skipping planning still needs the Planner's audited prompt for progress checks.
     const roles = this.standaloneAgent ? [this.standaloneAgent] : activeRoles(config);
-    const auditedRoles = roles.map((id) => auditRole({ ...this.roleMap[id], tools: this.lead && id === 'michael' ? [...config.agents[id].tools, ...ORCHESTRATION_TOOLS] : config.agents[id].tools }));
+    let mcpWarning;
+    this.mcp = this.mcpPrivateEnv = undefined;
+    try {
+      const profile = await runMcpProfile(config, roles, this.extraEnv);
+      this.mcpPrivateEnv = profile?.privateEnv;
+      if (profile?.status.some(server => server.issue)) mcpWarning = 'Some MCP servers need credentials. Check Settings → MCP or scranton mcp list.';
+      if (profile?.servers.length) {
+        if (await verifyIsolation()) this.mcp = profile;
+        else mcpWarning = 'Code Mode disabled because the JavaScript sandbox is unavailable.';
+      }
+    } catch { mcpWarning = 'Code Mode disabled. Check your personal mcp.json with scranton mcp list.'; }
+    const auditedRoles = roles.map(id => {
+      const agent = config.agents[id];
+      const tools = agent.tools.filter(name => name !== 'codemode');
+      if (this.lead && id === 'michael') tools.push(...ORCHESTRATION_TOOLS);
+      if (this.mcp && codeModeRole(id, agent)) tools.push('codemode');
+      return auditRole({ ...this.roleMap[id], tools });
+    });
     try {
     try {
       this.goalProgress?.begin(this.runId);
@@ -203,6 +222,9 @@ export class Orchestrator {
       // The staged text is what the audit hashes, so the lead section is part of the Planner's prompt hash.
       if (this.lead && this.promptSnapshot.michael) this.promptSnapshot.michael.text += '\n\n' + fs.readFileSync(new URL('../../agents/michael/LEAD.md', import.meta.url), 'utf8').trim();
       else if (this.conversation && this.promptSnapshot.michael) this.promptSnapshot.michael.text += '\n\n## Conversation mode\n\nThe "Required answer" section of each request decides between a plan ([PLAN_READY]), a direct answer ([ANSWER_READY]) and a report ([REPORT_READY]). This overrides any earlier rule to always reply with a plan.';
+      if (this.mcp && this.promptSnapshot.michael) {
+        this.promptSnapshot.michael.text += '\n\nFor requests that need MCP, assign the calls to the Developer. The Developer has Code Mode for personal MCP servers. Do not claim a result until it is reported. Reviewers cannot call MCP.';
+      }
       if (config.execution?.isolation === 'worktree') {
         const { WorktreeManager } = await import('./worktree.js');
         this.worktrees = new WorktreeManager({ workspace: config.workspace, hiveDir: this.hive.dir, runId: this.runId, recoverable: Boolean(this.goalProgress) });
@@ -215,6 +237,7 @@ export class Orchestrator {
       started = true;
       const feedback = this.goalProgress?.goal.humanFeedback ?? this.goalProgress?.state.humanFeedback;
       this.access = createAccess({ permissions: config.permissions ?? 'ask', home: this.home, hiveDir: this.hive.dir, dataDir: config.dataDir ?? config.settingsDir, env: { ...process.env, ...this.extraEnv }, humanTexts: [this.request, ...(feedback ? [feedback] : [])], isolationRoot: resolveIsolationRoot({ hiveDir: this.hive.dir }), emit: (type, fields) => this.emit(type, fields) });
+      if (mcpWarning) this.log('warn', mcpWarning);
       for (const warning of this.instructions.warnings) this.log('warn', warning.message);
       this.#checkAbort();
       for (const w of config.warnings ?? []) this.log('warn', w);
@@ -1026,6 +1049,8 @@ ${this.request}`
       executorPolicy: JSON.stringify([instance.sandbox, this.config.execution?.isolation, this.config.execution?.sandbox?.network,
         instance.sandbox === 'docker' ? this.config.execution.sandbox.image : null, instance.worktree, this.approvalOwner]),
       access: this.access, permissions: this.config.permissions, onAccessEvent: (type, fields) => this.emit(type, fields),
+      mcpPrivateEnv: this.mcpPrivateEnv,
+      ...(this.mcp && codeModeRole(agentId, agentConfig) && { mcp: this.mcp }),
       approvalOwner: this.approvalOwner,
       approvals: this.config.approvals, scripted: this.extraEnv.SCRANTON_FAKE_SCENARIO ? undefined : this.config.scripted,
       message: inbox,
@@ -1055,14 +1080,14 @@ ${this.request}`
         this.emit('agent_usage', { agent: agentId, instanceId, milestoneId: milestone, ...fields });
       },
       numberShellRequests: Boolean(finalShell),
-      onTool: ({ tool, activity, detail, targetFile = null, command = null, rejected }, step) => {
+      onTool: ({ tool, activity, detail, targetFile = null, command = null, rejected, parentStep }, step) => {
         if (pending) { message(pending, false); pending = ''; }
         const event = this.emit('agent_tool', { agent: agentId, instanceId, tool, detail, targetFile, command,
-          ...(step && { toolCallId: toolId(step) }) });
+          ...(step && { toolCallId: toolId(step) }), ...(parentStep && { parentToolCallId: toolId(parentStep) }) });
         finalShell?.start(event);
         const externalWrite = this.goalProgress && ['write', 'edit'].includes(tool) && targetFile &&
           (targetFile.startsWith('~') || !containsPath(instance.worktree, path.resolve(instance.worktree, targetFile.replaceAll('\\', '/'))));
-        if (!rejected && this.goalProgress && (['bash', 'powershell', 'agent_chat'].includes(tool) || externalWrite)) {
+        if (!rejected && this.goalProgress && (['bash', 'powershell', 'agent_chat'].includes(tool) || parentStep || externalWrite)) {
           this.goalProgress.state.uncertainTools[effectKey(step)] = { instanceId, tool, detail: event.detail };
           this.goalProgress.save();
         }

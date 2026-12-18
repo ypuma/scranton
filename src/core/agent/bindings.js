@@ -41,6 +41,7 @@ export function bindingSpec(deps) {
   const llm = deps.scripted ? 'scripted' : deps.llm ? 'injected' : 'default';
   return {
     v: 1, llm, ...(deps.scripted ? { script: scriptKey(deps) } : {}),
+    ...(deps.mcp && { mcp: deps.mcp.fingerprint }),
     credentials: llm === 'default' && !!deps.credentials,
     ...(deps.executorPolicy != null && { policy: createHash('sha256').update(deps.executorPolicy).digest('hex') }),
     spawn: deps.spawn ? 'injected' : deps.sandbox ? 'sandbox' : deps.scripted ? 'scripted' : 'host',

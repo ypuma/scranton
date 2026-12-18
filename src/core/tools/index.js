@@ -15,6 +15,7 @@ export async function runTool(name, args, ctx = {}) {
     resolveToolPath(ctx.root);
     if ((name === 'grep' || name === 'find') && ctx.binaries === undefined) ctx = { ...ctx, binaries: resolveBinaries(ctx.env) };
     let result;
+    if (name === 'codemode') throw new Error('Code Mode requires a managed agent workflow');
     if (name === 'request_access') {
       if (typeof ctx.requestAccess !== 'function') throw Error('Access requests are unavailable');
       result = await ctx.requestAccess(args);

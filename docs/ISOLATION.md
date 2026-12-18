@@ -30,6 +30,25 @@ is bounded and the run reports unconfirmed termination. See the
 [Mac verification steps](../src/core/sandbox-native/README.md#macos-team-commands)
 for the scope of the checks and the installed-app verifier.
 
+## Code Mode for MCP
+
+[Code Mode](guide/code-mode.md) runs each script in a fresh child process even
+when ordinary commands use Docker or trusted host execution. macOS uses a
+deny-by-default Seatbelt profile. Linux requires a working bubblewrap setup with
+separate namespaces and a minimal filesystem. Native Linux enforcement still
+needs testing on a Linux host. Windows has no Code Mode backend. When the
+isolation probe fails, Scranton withholds the tool. A separate realm, Node
+permissions, heap and time limits supplement the OS boundary. They do not
+guarantee a total process memory limit.
+
+The parent validates each request and owns the MCP transports. A configured
+stdio server is a **trusted host program** running as the user, outside the
+worktree sandbox. HTTP endpoints receive configured headers. Discovery can
+start or contact every enabled server when the agent first uses Code Mode.
+Each tool call needs a decision unless the personal configuration explicitly
+allows that server and original tool name. MCP effects cannot be undone by
+restoring project files. Network-off runs withhold both transports.
+
 ## Optional Docker tool executor
 
 ```powershell

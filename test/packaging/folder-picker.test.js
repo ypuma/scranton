@@ -9,7 +9,7 @@ const readJson = async (file) => JSON.parse(await read(file));
 test('desktop explicitly activates the narrowly scoped folder-picker capability', async () => {
   const config = await readJson('tauri.conf.json');
   assert.deepEqual(config.app.security.capabilities, [
-    'dashboard-notifications', 'dashboard-folder-picker', 'dashboard-window-controls', 'dashboard-updates',
+    'dashboard-notifications', 'dashboard-folder-picker', 'dashboard-window-controls', 'dashboard-updates', 'dashboard-mcp',
   ]);
   const capability = await readJson('capabilities/dashboard-folder-picker.json');
   assert.equal(capability.identifier, 'dashboard-folder-picker');
@@ -28,6 +28,7 @@ test('active desktop capabilities grant no unrelated dialog or filesystem comman
     permissions.push(...capability.permissions);
   }
   assert.deepEqual(permissions.sort(), [
+    'allow-mcp-manage',
     'allow-update-check',
     'allow-update-download',
     'allow-update-install',

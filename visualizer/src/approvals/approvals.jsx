@@ -26,6 +26,8 @@ function Approval({ c, store }) {
           {c.position && <small title={c.step}>{c.position}</small>}
         </HStack>
         <ReviewText label={c.label} value={c.review?.target ?? c.args} />
+        {c.priorUnknown && <Text weight="semibold" display="block" role="alert">An earlier call to this tool may have completed. Check the server before approving.</Text>}
+        {c.mcp && <Text type="supporting" display="block">This server receives the arguments above. Scranton cannot undo its actions.</Text>}
         {x?.asked && <Text as="p" type="supporting" display="block">{x.asked}</Text>}
         {x && <ReviewText label="Reason" value={c.review?.reason ?? x.reason} />}
         {x?.warnings.length > 0 && (

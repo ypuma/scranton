@@ -1,3 +1,6 @@
+import { createMcpClient } from '../mcp/client.js';
+import { codeModeRole } from '../mcp/config.js';
+import { verifyIsolation } from '../code-mode/runner.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +36,7 @@ export async function agentAppVersion() {
   // boundary. A completed workflow remains readable on newer versions.
   const hash = createHash('sha256');
   const core = path.dirname(directory);
-  const folders = ['agent', 'tools', 'durable', 'llm', 'credentials', 'antigravity', 'sandbox-native', 'sandbox-docker'];
+  const folders = ['agent', 'tools', 'code-mode', 'mcp', 'durable', 'llm', 'credentials', 'antigravity', 'sandbox-native', 'sandbox-docker'];
   const files = await Promise.all(folders.map(async folder => (await fs.readdir(path.join(core, folder)))
     .filter(name => name.endsWith('.js') || folder === 'llm' && name.endsWith('.json'))
     .map(name => folder + '/' + name)));
@@ -55,7 +58,7 @@ export function registerAgentWorkflow(runtime, defaults = {}) {
     await activateBindings(input, deps);
     const { controller } = deps;
     deps.errorEnv = deps.env ?? process.env;
-    deps.env = childEnv(deps.env);
+    deps.env = childEnv(deps.env, { reserved: deps.mcpPrivateEnv ?? deps.mcp?.privateEnv });
     if (input.binding.llm === 'default') deps.llm = createLLM({ resolveAuth: async provider => (deps.credentials ?? await getCredentials()).resolveAuth(provider, { signal: controller.signal }) });
     deps.chat = async message => {
       if (!deps.onMessage) return { ok: false, delivery: 'rejected', error: 'Agent chat is unavailable' };
@@ -75,7 +78,9 @@ export function registerAgentWorkflow(runtime, defaults = {}) {
       if (typeof deps.onOrchestrate !== 'function') return { content: JSON.stringify({ error: 'Orchestration tools are unavailable' }), isError: true };
       return deps.onOrchestrate(name, args);
     };
-    return runAgentWorkflow(wf, input, deps);
+    if (input.allow?.includes('codemode') && deps.mcp) deps.mcpClient = createMcpClient(deps.mcp);
+    try { return await runAgentWorkflow(wf, input, deps); }
+    finally { await deps.mcpClient?.close(); }
   };
   runtime.registerWorkflow(WORKFLOW, async (wf, input) => {
     const binding = lookup(wf.workflowId);
@@ -146,11 +151,18 @@ async function prepareAgent(runtime, workflowId, registration, options, binding,
   if (script) binding.preparedScript = script;
   const credentials = binding.credentials ?? (options.model || binding.llm || script ? null : await registration.getCredentials());
   const model = options.model ?? script?.model ?? selectModel(config, credentials);
-  const allow = [...new Set([...(config.tools ?? []), 'request_access'])];
+  const allow = [...new Set([...(config.tools ?? []), 'request_access'])].filter(name => name !== 'codemode');
+  const definitions = definitionsFor(allow);
+  if (binding.mcp?.servers.length && !script && codeModeRole(agentId, config) && await verifyIsolation()) {
+    allow.push('codemode');
+    const [code] = definitionsFor(['codemode']);
+    code.description += ' MCP servers: ' + binding.mcp.servers.map(s => s.description ? s.name + ' (' + s.description.slice(0, 100) + ')' : s.name).join(', ') + '.';
+    definitions.push(code);
+  }
   const input = { loopPolicyVersion: 1, fileReviewVersion: 2, retryPolicyVersion: 2, compactionPolicyVersion: 1,
     binding: bindingSpec(binding), ...(script ? { scriptInbox: instruct(inbox) } : {}),
     cwd: path.resolve(options.cwd), agentId: options.agentId ?? config.id, sessionId,
-    model, thinking: config.thinking ?? 'off', allow, definitions: definitionsFor(allow),
+    model, thinking: config.thinking ?? 'off', allow, definitions,
     permissions: access.permissions, accessContext: access.snapshot(), writable: canWriteOutside({ ...config, kind: config.kind ?? (agentId === 'dwight' ? 'developer' : undefined) }), instanceId: options.instanceId ?? agentId,
     keywords: config.keywords, systemPrompt,
     ...(runtime.requiresDeliveryReceipt && { approvalReceiptVersion: 1 }),

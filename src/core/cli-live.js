@@ -33,6 +33,8 @@ const argumentsText = args => JSON.stringify(args ?? {}).replace(/[\p{Cf}\p{Zl}\
 
 const accessCanWrite = detail => detail.tool === 'request_access' && detail.args.mode === 'write' && detail.protected !== 'scranton-state';
 function showApprovalContext(detail, stderr) {
+  if (detail.mcp?.priorUnknown) stderr.write('An earlier call to this MCP tool may have completed. Check the server before approving.\n');
+  if (detail.mcp) stderr.write(safeTerminal(`Code Mode · ${detail.mcp.server} · ${detail.mcp.tool}\nThe server receives these arguments. Scranton cannot undo its actions.\n`));
   if (detail.tool === 'write' && detail.args?.replaceUnread === true) stderr.write('This write can replace unread content.\n');
   if (detail.limitedBy === 'agent_timeout') stderr.write('The agent time limit shortens this approval window.\n');
   if (detail.tool === 'request_access') stderr.write(safeTerminal(`Access: ${detail.args.mode} ${detail.args.path}; reason: ${detail.args.reason}${detail.protected ? '; protected: ' + detail.protected : ''}${detail.warning ? '; ' + detail.warning : ''}\n`));

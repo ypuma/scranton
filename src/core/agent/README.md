@@ -80,6 +80,17 @@ A logical request makes at most five attempts. Wait at least the exponential bac
 
 `node evidence/verify-provider-wait.mjs` kills two fixture processes during durable waits. It checks an active and an expired wait, preserved operations, attempt numbering, reported usage, visible output and a completed replay. Recovery needs the same binding, executor, app version and workflow ID. It does not resume a whole Team run.
 
+## Code Mode for MCP
+
+A resolved personal profile stays in process. Its fingerprint binds the agent
+to the same server settings, credentials and grants on recovery. The model
+gets one `codemode` definition. `../code-mode/workflow.js` checks each proposed
+MCP operation, uses the existing approval channel and dispatches approved
+groups in an at-most-once step. It checkpoints the next requests or the
+selected final output and changed explicit store. It never restarts a lost
+interpreter. Protocol, transport and discovery code lives in `../mcp/`.
+See [configuration and recovery](../../../docs/guide/code-mode.md).
+
 ## Tool execution
 
 No OS sandbox is implemented here; default spawn is direct. `options.spawn` or a bound

@@ -1,4 +1,4 @@
-export const validApprovalStep = value => typeof value === 'string' && /^tool:\d+:\d+$/.test(value);
+export const validApprovalStep = value => typeof value === 'string' && /^tool:\d+:\d+(?::mcp:\d+)?$/.test(value);
 
 export const approvalKey = (workflowId, { step, callId }) => JSON.stringify([workflowId, step, callId]);
 export const approvalReceipt = step => 'tool_verdict:' + step;
@@ -19,6 +19,7 @@ export function createApprovalGate(wf, state, timeoutSeconds, agentDeadline, { a
       ...(approvalReceiptVersion === 1 && { approvalReceiptVersion }), step, tool: call.name, callId: call.id, args, ...(asked.has(call.id) && { repeated: true }),
       timeoutSeconds, deadline: new Date(deadline).toISOString(),
       ...(deadline < requested && { limitedBy: 'agent_timeout', timeoutSeconds: (deadline - opened) / 1000 }) };
+    if (call.mcp) detail.mcp = call.mcp;
     asked.add(call.id);
     if (access) {
       detail.args = { path: access.path, mode: access.mode, reason: access.reason };

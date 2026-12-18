@@ -1,3 +1,4 @@
+import { mcpCommand } from './mcp/cli.js';
 import { createInterface } from 'node:readline';
 import { readFileSync, statSync, openSync, closeSync, lstatSync, fstatSync, readSync, constants } from 'node:fs';
 import path from 'node:path';
@@ -115,6 +116,10 @@ Usage:
   scranton login gemini                    Store a Gemini API key
   scranton provider add <id> --base-url URL --api API [--models a,b | --discover] [--label L]
   scranton provider remove <id>
+  scranton mcp list|path [--json]          Personal servers for MCP Code Mode or their configuration file
+  scranton mcp add NAME < server.json      Add a trusted stdio or HTTP server from a JSON object on stdin
+  scranton mcp enable|disable|remove NAME   Change a personal server for future runs
+  scranton mcp test [NAME] [--json]        Check isolation and discover tools without calling them
   scranton logout <claude|chatgpt>          Remove one stored provider credential
   scranton accounts                        Show account status (no token refresh)
   scranton projects list|add <name> [--workspace PATH] [--create]|remove <id> [--delete-history]
@@ -153,6 +158,7 @@ Options:
   --sandbox-image IMG  Docker image (config execution.sandbox.image; default ${DEFAULT_DOCKER_IMAGE})
   --sandbox-network N  allow (default) | none (bridge is an alias for allow)
   --step tool:T:I      approve: bind an answer to a tool step (required when a call ID repeats)
+                       For a Code Mode request use the exact nested step tool:T:I:mcp:N
   --grant MODE         approve: narrow an access request to read (or retain requested write)
   --permissions MODE   ask (default) | auto | bypass; independent of sandbox mode
   --approve TOOLS      Comma-separated tools requiring human approval
@@ -381,6 +387,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       stdout.write(helpText(command === 'help' ? rest[0] : command));
       return 0;
     }
+    if (command === 'mcp') return await mcpCommand(rest, { env, stdin, stdout, values });
     if (values.explain && command !== 'auto') throw new UsageError('--explain is only valid for auto');
     if (command === 'auto') {
       const request = rest.join(' ');
@@ -413,7 +420,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (values.list !== undefined && command !== 'undo' && command !== 'task') throw new UsageError('--list is only valid for undo and task');
     if ((values.patch !== undefined || values.check !== undefined) && command !== 'pipeline') throw new UsageError('--patch and --check are only valid for pipeline');
     if (((values.yes !== undefined && !['pipeline', 'auto'].includes(command)) || values.no !== undefined) && command !== 'approve') throw new UsageError('--yes and --no are only valid for approve');
-    if (values.step !== undefined && (command !== 'approve' || !agentRuntime.validApprovalStep(values.step))) throw new UsageError('--step tool:T:I requires approve and a numeric turn and index');
+    if (values.step !== undefined && (command !== 'approve' || !agentRuntime.validApprovalStep(values.step))) throw new UsageError('--step tool:T:I requires approve and a numeric turn and index (MCP adds :mcp:N)');
     if (values.grant !== undefined && (command !== 'approve' || !values.yes || !['read', 'write'].includes(values.grant))) throw new UsageError('--grant read|write requires approve --yes');
     if (command === 'approve' || command === 'watch') return await cmdDurable(command, rest, values, { stdout, stderr, stdin, env, cwd });
     if (command === 'git') return await cmdGit(rest, values, { cwd, env, stdout, stderr });

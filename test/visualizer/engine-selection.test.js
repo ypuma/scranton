@@ -345,3 +345,23 @@ test('Automatic treats a direction to use an engine differently from a reference
   }
   assert.deepEqual(failed, []);
 });
+
+test('Code Mode routes real MCP usage through Team and respects explicit engine choices', async () => {
+  for (const prompt of [
+    'Use MCP to check my calendar', 'Find this issue via GitHub MCP', 'Use Code Mode for that',
+    'Nutze den GitHub-MCP-Server für meine offenen Tickets.', 'Prüfe das mit MCP.',
+    'Call mcp__ledger__get_invoice for the last payment.', 'Run this in codemode.',
+    'Using my MCP tools, find a quieter route.', 'Query the MCP server for active alerts.',
+  ]) {
+    const result = await routeDecision(prompt, () => assert.fail('Unexpected probe'));
+    assert.equal(result.engine, 'team', prompt);
+    assert.match(result.reason, /MCP/);
+  }
+  for (const prompt of [
+    'Implement Code Mode for MCP usage', 'Write an MCP server in Java', 'What is MCP?',
+    'Do not use MCP', 'Avoid Code Mode.', 'Explain how to use MCP.', 'Use Pipeline to review MCP docs.',
+    'Rename the Code Mode tab.', 'Add a label that says "Use MCP".', 'Fix our MCP implementation',
+    'Build an app that uses MCP.', 'Use the MCP SDK to build a client', 'Change the code mode switch label',
+    'Build an MCP client with tests', 'MCP and AI are both acronyms.', 'Implement a calendar with MCP support',
+  ]) assert.equal(selectEngine(prompt, true), 'pipeline', prompt);
+});

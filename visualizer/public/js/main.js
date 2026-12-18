@@ -40,6 +40,7 @@ import { teamRunView, pipelineRunView, boardSummary, liveTails, liveTargets } fr
 import { createFolds } from './folds.js';
 import { createSidePanel } from './side-panel.js';
 import { createViewBar } from './viewbar.js';
+import { createMcpStore } from './mcp-store.js';
 import { createSettingsStore } from './settings-store.js';
 import { createSettingsPage } from './settings-page.js';
 import { createUpdateStore } from './update-store.js';
@@ -299,7 +300,7 @@ function renderThinking(rv) {
 {
   const voice = createDictation();
   const deps = {
-    settings: createSettingsStore(), page: createSettingsPage({ topbar }), updates: createUpdateStore(),
+    settings: createSettingsStore(), mcp: createMcpStore(), page: createSettingsPage({ topbar }), updates: createUpdateStore(),
     voice: voice ? createVoiceSettingsStore({ voice }) : null,
     confirm: (opts) => (control ? control.confirm(opts) : opts.action()),
     returnFocus: viewbar.target('settings'),

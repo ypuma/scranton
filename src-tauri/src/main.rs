@@ -2,6 +2,7 @@
 
 #[cfg(any(windows, test))]
 mod permissions;
+mod mcp;
 mod platform;
 mod process_group;
 mod updater;
@@ -60,6 +61,14 @@ fn server_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
     url
 }
 
+fn authorized(window: &tauri::WebviewWindow) -> bool {
+    if window.label() != "main" { return false; }
+    match (window.url().ok(), server_url(window.app_handle())) {
+        (Some(page), Some(server)) => page.origin() == server.origin(),
+        _ => false,
+    }
+}
+
 fn update_guard(app: &tauri::AppHandle) -> Option<uuid::Uuid> {
     app.state::<Arc<Sidecar>>().update_guard.get().copied()
 }
@@ -116,14 +125,7 @@ fn pending_human(url: &tauri::Url) -> Option<bool> {
     Some(control["enabled"] == true && (control["pendingHuman"].is_object() || control["pendingHuman"].as_u64().unwrap_or(0) > 0))
 }
 
-fn startup(app: &tauri::AppHandle) -> Result<(tauri::Url, Arc<Mutex<Vec<u8>>>), String> {
-    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let documents = app.path().document_dir();
-    #[cfg(target_os = "linux")]
-    let documents = platform::linux_documents_dir(documents, || app.path().home_dir());
-    let workspace = documents.map_err(|e| e.to_string())?
-        .join("Scranton").join("workspace");
-    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+fn cli_command(app: &tauri::AppHandle, data: &std::path::Path) -> Result<Command, String> {
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
     let app_dir = if cfg!(debug_assertions) {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("staged/app")
@@ -148,11 +150,23 @@ fn startup(app: &tauri::AppHandle) -> Result<(tauri::Url, Arc<Mutex<Vec<u8>>>), 
     // Node loads this before any module, so run children inherit the same keys.
     command.arg(format!("--env-file-if-exists={}", data.join(".env").display()))
         .arg(app_dir.join("bin/scranton.js"))
-        .args(["app-server", "--data"]).arg(&data)
-        .arg("--legacy-workspace").arg(&workspace)
         .env("SCRANTON_ENV_FILE", data.join(".env"))
         .current_dir(&app_dir)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    Ok(command)
+}
+
+fn startup(app: &tauri::AppHandle) -> Result<(tauri::Url, Arc<Mutex<Vec<u8>>>), String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let documents = app.path().document_dir();
+    #[cfg(target_os = "linux")]
+    let documents = platform::linux_documents_dir(documents, || app.path().home_dir());
+    let workspace = documents.map_err(|e| e.to_string())?
+        .join("Scranton").join("workspace");
+    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    let mut command = cli_command(app, &data)?;
+    command.args(["app-server", "--data"]).arg(&data)
+        .arg("--legacy-workspace").arg(&workspace);
     let state = app.state::<Arc<Sidecar>>();
     let mut slot = state.child.lock().unwrap();
     if state.stopping.load(Ordering::SeqCst) { return Err("Startup cancelled".into()); }
@@ -289,6 +303,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            mcp::mcp_manage,
             updater::update_status, updater::update_check, updater::update_download,
             updater::update_set_settings, updater::update_install,
         ])

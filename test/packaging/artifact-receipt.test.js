@@ -117,7 +117,7 @@ async function addFixtureFile(root, file, content = 'fixture') {
 test('Windows receipt allows nonpackaged extras but refuses unstaged and staged tracked edits', async t => {
   const f = await windowsFixture(t);
   const { opts, receiptFile } = f;
-  for (const file of ['.claude/settings.json', 'hive/live.json', 'src/node_modules/local/dependency.js', 'docs/.env.local',
+  for (const file of ['.claude/settings.json', 'hive/live.json', 'src/node_modules/local/dependency.js', 'docs/.env.local', 'src/.mcp.json', 'docs/mcp.json',
     'engine/src/scranton_pipeline/demo/__pycache__/fixture.pyc', 'engine/src/scranton_pipeline.egg-info/PKG-INFO']) {
     await addFixtureFile(f.root, file);
   }

@@ -1,3 +1,4 @@
+import { createCodeMode } from '../code-mode/workflow.js';
 import path from 'node:path';
 import { checkDeadline, createApprovalGate } from './approval.js';
 import { containsPath } from '../access.js';
@@ -13,6 +14,7 @@ import { skippedResult, unknownResult } from './history.js';
 import { errorRecord, failureOf } from './redaction.js';
 
 export function describeTool(tool, args, root) {
+  if (tool === 'codemode') return { tool, activity: 'Running Code Mode', detail: 'MCP · JavaScript', targetFile: null, command: null };
   const raw = String(args?.path ?? args?.file_path ?? args?.filePath ?? args?.file ?? '');
   const relative = root && path.isAbsolute(raw) ? path.relative(root, raw) : raw;
   const file = relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative.split(path.sep).join('/') : raw;
@@ -62,6 +64,7 @@ async function authorize(wf, waitForApproval, input, deps, name, call, paths, fi
 export function createToolDispatcher({ wf, input, deps, state, append, errorEnv, agentDeadline, files = fileObservations(input) }) {
   const { signal } = deps.controller;
   const waitForApproval = createApprovalGate(wf, state, input.approvals?.timeoutSeconds ?? 600, agentDeadline, input);
+  const codeMode = deps.mcpClient && createCodeMode({ wf, deps, waitForApproval, state });
   const paths = () => ({
     root: input.cwd, extraRoots: deps.access?.roots().map(g => input.writable ? g : { ...g, mode: 'read' }),
     protectedRoots: deps.access?.protectedRoots, home: deps.access?.home,
@@ -115,7 +118,9 @@ export function createToolDispatcher({ wf, input, deps, state, append, errorEnv,
     }, { name: `${name}:prepare` }) : null;
     // At-most-once work without a committed outcome remains uncertain.
     slot.entered = !error && !intent?.error && !intent?.blocked;
-    let result = intent?.blocked ? intent : await wf.runStep(async () => {
+    let result = !error && policy === 'composite' && codeMode
+      ? await codeMode({ call, args, name, start, check })
+      : intent?.blocked ? intent : await wf.runStep(async () => {
       if (!intent) {
         const refusal = await start();
         if (refusal) return refusal;
