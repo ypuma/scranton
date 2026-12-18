@@ -31,16 +31,31 @@ The additional bundle check starts the actual `app-server` executable with the M
 
 `routing-examples.json` contains 144 distinct English and German examples proposed by Claude Code for a frozen selector comparison. They are synthetic, subjective labels. The runner reports wrong choices, gains and losses. It checks selector consistency and the fallback if Pipeline is unavailable. The score is descriptive. Keep further evaluation sets separate from examples used to tune a selector.
 
-## MCP Code Mode on macOS
+## MCP Code Mode on Linux and macOS
 
-Run `node evidence/verify-code-mode.mjs` to check the source tree. To verify a bundle, use its own Node executable from a checkout.
+From the checkout, run `node evidence/verify-code-mode.mjs` on Linux or macOS. Source checks require Node 24, Git, writable project scratch and local loopback access. Linux requires `/usr/bin/bwrap` with working user, PID and network namespaces. The gate fails if the isolation probe fails. The Linux boundary test in `node --test test/core/mcp/runner.test.js` skips when isolation is unavailable unless `SCRANTON_REQUIRE_POSIX_SANDBOX=1` is set. On both platforms the boundary tests first show that an ordinary child can read, write and connect to a loopback listener. They repeat the same operations under the OS policy and require all three to fail.
+
+macOS requires `/usr/bin/sandbox-exec`. To verify an installed macOS bundle, use its own Node executable from a checkout.
 
 ```sh
 app=/Applications/Scranton.app
 "$app/Contents/MacOS/scranton-node" evidence/verify-code-mode.mjs "$app"
 ```
 
-The test creates a disposable home, personal MCP profile and workspace. It uses a scripted model, a local stdio server, real Team workflows, macOS isolation, SQLite and the HTTP approvals endpoint. It checks both eligible roles, one denial in a parallel batch, secret masking, store reuse and network-off exclusion. The byte counts measure synthetic intermediate text and selected tool output. They exclude prompts, tool definitions and model-generated code.
+The test creates a disposable home, personal MCP profile and workspace. It uses a scripted model, a local stdio server, real Team workflows, native isolation, SQLite and the HTTP approvals endpoint. It checks both eligible roles, one denial in a parallel batch, secret masking, store reuse and network-off exclusion. The byte counts measure synthetic intermediate text and selected tool output. They exclude prompts, tool definitions and model-generated code.
+
+## Compare two engine commits
+
+Use two trusted local Git revisions with Code Mode and the same root dependency lock as the checkout. The command executes their code. It reads committed files, so commit the candidate on a local branch before measuring it. Have Node 24, Git, tar and the platform sandbox available. Stop other test runs first.
+
+```sh
+mkdir -p .scratch
+node evidence/compare-engine.mjs "$REFERENCE" HEAD 6 > .scratch/engine-comparison.json
+```
+
+Choose an even count from 4 to 20. Both sides use this checkout's fixtures, benchmark scripts and installed dependencies. One warm-up per side precedes the timed pairs. Each pair reverses the order of the previous pair. The check stops on a failed assertion, missing sample or changed workflow outcome.
+
+Assistant and Developer samples time one scripted workflow each, including the fixture's delay and local approval polling. Inspect, revise and finish samples each summarize 15 SQLite runs. Compare the median and range **within** a metric. Positive changes mean longer execution. When `identicalInputs` is true the comparison estimates measurement noise for the selected files. Timings are advisory. Capture host load and throttling separately.
 
 ## Longer investigations
 

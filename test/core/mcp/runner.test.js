@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canRunScripts } from './setup.js';
-import { spawnSync } from 'node:child_process';
+import { canRunScripts, scratch } from './setup.js';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { createScript, isolateCommand } from '../../../src/core/code-mode/runner.js';
 import { catalogApi } from '../../../src/core/code-mode/api.js';
 import { codeOptions, formatResult } from '../../../src/core/code-mode/options.js';
@@ -86,19 +91,63 @@ isolated('scripts see no host objects, node imports, network, timers, native too
   await assert.rejects(run('for(;;) await Promise.resolve()', { signal: AbortSignal.timeout(100) }), /timed out|cancel/i);
 });
 
-test('Mac OS policy alone denies a project read, a write and a loopback connection', { skip: process.platform !== 'darwin' }, () => {
-  const { command, args } = isolateCommand();
-  const result = spawnSync(command, [...args, '-e', `
+test('Mac OS policy alone denies a project read, a write and a loopback connection',
+  { skip: process.platform !== 'darwin', timeout: 15000 }, checkBoundary);
+test('Linux Code Mode isolates the project directory and the parent loopback listener without Node permissions',
+  { skip: process.platform !== 'linux' || (!canRunScripts && process.env.SCRANTON_REQUIRE_POSIX_SANDBOX !== '1'),
+    timeout: 15000 }, checkBoundary);
+
+async function checkBoundary(t) {
+  assert.ok(canRunScripts, 'Code Mode isolation is required for this check');
+  const { dir } = await scratch(t);
+  const input = path.join(dir, 'input'), output = path.join(dir, 'output');
+  fs.writeFileSync(input, 'visible');
+  let connections = 0;
+  const server = net.createServer(socket => {
+    connections++;
+    socket.end();
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening', { signal: AbortSignal.timeout(2000) });
+  const port = String(server.address().port);
+
+  // Both children run plain Node, without the script realm or --permission.
+  const code = `
     const fs = require('node:fs');
-    for (const fn of [() => fs.readFileSync(process.argv[1]), () => fs.writeFileSync(process.argv[2], 'denied')]) {
-      try { fn(); process.exit(2); } catch (e) { if (e.code !== 'EPERM') throw e; }
-    }
-    const s = require('node:net').connect(9, '127.0.0.1');
-    s.on('error', e => { if (e.code !== 'EPERM') throw e; console.log('denied'); });
-  `, import.meta.filename, process.cwd() + '/.scratch/code-mode/test/denied'], { cwd: '/', env: {}, encoding: 'utf8', timeout: 5000 });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /denied/);
-});
+    const [input, output, port] = process.argv.slice(1);
+    const result = {};
+    try { result.read = fs.readFileSync(input, 'utf8'); } catch (e) { result.read = e.code; }
+    try { fs.writeFileSync(output, 'written'); result.write = 'ok'; } catch (e) { result.write = e.code; }
+    const socket = require('node:net').connect(Number(port), '127.0.0.1');
+    socket.setTimeout(2000, () => process.exit(2));
+    socket.once('connect', () => { result.connect = 'ok'; });
+    socket.once('error', e => { result.connect ??= e.code; });
+    socket.once('close', () => console.log(JSON.stringify(result)));
+  `;
+  async function probe({ command, args }) {
+    const { stdout } = await promisify(execFile)(command, [...args, '-e', code, input, output, port],
+      { cwd: '/', env: {}, timeout: 5000, killSignal: 'SIGKILL' });
+    return JSON.parse(stdout);
+  }
+
+  assert.deepEqual(await probe({ command: process.execPath, args: [] }),
+    { read: 'visible', write: 'ok', connect: 'ok' });
+  assert.equal(fs.readFileSync(output, 'utf8'), 'written');
+  assert.equal(connections, 1);
+  fs.unlinkSync(output);
+
+  const denied = await probe(isolateCommand());
+  if (process.platform === 'darwin') {
+    assert.deepEqual(denied, { read: 'EPERM', write: 'EPERM', connect: 'EPERM' });
+  } else {
+    assert.equal(denied.read, 'ENOENT');
+    assert.equal(denied.write, 'ENOENT');
+    assert.match(denied.connect, /^(ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPERM|EACCES)$/);
+  }
+  assert.equal(fs.existsSync(output), false);
+  assert.equal(connections, 1);
+}
 
 test('tool search ranks rare terms, recognizes camel case, server descriptions and exact namespaces', () => {
   const sources = [

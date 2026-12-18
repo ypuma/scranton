@@ -1,4 +1,4 @@
-// Real Scranton orchestrator, SQLite, HTTP approvals, macOS isolation and stdio transport.
+// Real Scranton orchestrator, SQLite, HTTP approvals, native isolation and stdio transport.
 // Only the language model and MCP service are local fixtures. Never open a user profile.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,20 +7,24 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { desktopEnv } from './mac-bundle.mjs';
 
-assert.equal(process.platform, 'darwin');
+const linux = process.platform === 'linux';
+assert.ok(linux || process.platform === 'darwin', 'Code Mode requires Linux or macOS');
+if (process.argv[2]) assert.equal(process.platform, 'darwin', 'Bundle verification requires macOS');
 const repo = path.resolve(import.meta.dirname, '..');
 const app = process.argv[2] && fs.realpathSync(process.argv[2]);
 if (app) assert.equal(fs.realpathSync(process.execPath), path.join(app, 'Contents/MacOS/scranton-node'));
 const root = app ? path.join(app, 'Contents/Resources/app') : repo;
-const parent = path.join(repo, '.scratch/code-mode/verification');
+const parent = path.join(repo, '.scratch/code-mode');
 fs.mkdirSync(parent, { recursive: true });
-const folder = fs.mkdtempSync(path.join(parent, 'run-'));
+const folder = fs.mkdtempSync(path.join(parent, 'v-'));
 for (const name of Object.keys(process.env)) delete process.env[name];
-for (const name of ['HOME', 'SCRANTON_CREDENTIALS_DIR', 'PI_CODING_AGENT_DIR', 'TMPDIR', 'SCRANTON_ISOLATION_ROOT']) {
-  fs.mkdirSync(process.env[name] = path.join(folder, name), { mode: 0o700 });
+const dirs = { HOME: 'home', SCRANTON_CREDENTIALS_DIR: 'creds', PI_CODING_AGENT_DIR: 'pi', TMPDIR: 'tmp', SCRANTON_ISOLATION_ROOT: 'i' };
+for (const [name, dir] of Object.entries(dirs)) {
+  fs.mkdirSync(process.env[name] = path.join(folder, dir), { mode: 0o700 });
 }
 Object.assign(process.env, {
-  TMP: process.env.TMPDIR, TEMP: process.env.TMPDIR, ...desktopEnv(app || repo, process.env.HOME),
+  TMP: process.env.TMPDIR, TEMP: process.env.TMPDIR,
+  ...(linux ? { PATH: path.dirname(fs.realpathSync(process.execPath)) + ':/usr/bin:/bin' } : desktopEnv(app || repo, process.env.HOME)),
   LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
   MCP_FIXTURE_KEY: 'DEMO_PRIVATE_HEADER_2194',
 });
@@ -129,6 +133,10 @@ async function verify(role, network) {
 }
 
 try {
+  if (linux) {
+    const { verifyIsolation } = await source('core/code-mode/runner');
+    assert.ok(await verifyIsolation(), 'Linux Code Mode requires working bubblewrap isolation');
+  }
   const results = [];
   for (const role of ['pam', 'dwight']) results.push(await verify(role, 'allow'));
   results.push(await verify('dwight', 'none'));
@@ -136,7 +144,8 @@ try {
   const calls = requests.filter(r => r.method === 'tools/call');
   assert.equal(calls.length, 4);
   assert.deepEqual(calls.map(c => c.params.arguments.id).sort(), [1, 1, 3, 3]);
-  console.log(JSON.stringify({ root, node: process.version, transport: 'stdio', scripted: true, results, serverCalls: calls.length }));
+  console.log(JSON.stringify({ root, node: process.version, platform: process.platform, arch: process.arch,
+    transport: 'stdio', scripted: true, results, serverCalls: calls.length }));
 } finally {
   await shutdownAgentRuntimes();
   fs.rmSync(folder, { recursive: true, force: true });

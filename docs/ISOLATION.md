@@ -35,8 +35,10 @@ for the scope of the checks and the installed-app verifier.
 [Code Mode](guide/code-mode.md) runs each script in a fresh child process even
 when ordinary commands use Docker or trusted host execution. macOS uses a
 deny-by-default Seatbelt profile. Linux requires a working bubblewrap setup with
-separate namespaces and a minimal filesystem. Native Linux enforcement still
-needs testing on a Linux host. Windows has no Code Mode backend. When the
+separate namespaces and a minimal filesystem. Run the [native Linux checks](../evidence/README.md#mcp-code-mode-on-linux-and-macos)
+on each target host. The OS test checks project file access and connections to
+a listener in the parent network namespace. The source check fails if isolation
+cannot start. Windows has no Code Mode backend. When the
 isolation probe fails, Scranton withholds the tool. A separate realm, Node
 permissions, heap and time limits supplement the OS boundary. They do not
 guarantee a total process memory limit.
