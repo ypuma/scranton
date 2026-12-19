@@ -1,4 +1,6 @@
+import errno
 import hashlib
+import json
 import os
 
 import pytest
@@ -6,7 +8,7 @@ import pytest
 from scranton_pipeline.config import DEFAULT_PROTECTED, DEFAULT_WRITE_PROTECTED, Limits
 from scranton_pipeline.errors import EngineError
 from scranton_pipeline.models import FileEdit, Replacement
-from scranton_pipeline.tools import patches
+from scranton_pipeline.tools import delivery, fs, patches
 from scranton_pipeline.tools.fs import PathPolicy
 
 
@@ -259,3 +261,331 @@ def test_a_save_while_the_temporary_file_is_synced_survives(tmp_path, monkeypatc
     result = patches.apply_to_source(**args)
     assert target.read_bytes() == b"saved while syncing"
     assert result.conflicts
+
+
+@pytest.mark.parametrize("target", ["c", "b"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replay_preserves_an_editors_deletion_after_publish(tmp_path, monkeypatch, target, legacy):
+    args = fixture(tmp_path)
+    source = args["source"]
+    path = source / target
+    if legacy and target == "c":
+        # An unrelated legacy delete has its own ambiguity and would stop
+        # replay before this addition is reached.
+        args["changes"].remove(("D", "b"))
+    journal = args["journal_path"]
+    entries = journal.with_suffix(".intents")
+    original, stamp = patches.write_bytes_atomic, delivery._stamp
+
+    def same_tick(p):
+        version = stamp(p)
+        return [*version[:-1], 0] if version else None
+
+    def stop_after_write(p, data, **kwargs):
+        if target == "b" and p == source / "c":
+            raise OSError("force rollback")
+        original(p, data, **kwargs)
+        if p == path:
+            if legacy and target == "c":
+                # Previous POSIX writers could leave the staging link alive.
+                os.link(p, p.with_name(kwargs["temporary"]))
+            raise SystemExit
+
+    monkeypatch.setattr(delivery, "_stamp", same_tick)
+    with monkeypatch.context() as context:
+        context.setattr(patches, "write_bytes_atomic", stop_after_write)
+        with pytest.raises(SystemExit):
+            patches.apply_to_source(**args)
+    assert path.read_bytes() == (b"created" if target == "c" else b"delete")
+    path.unlink()
+    if legacy:
+        rows = [json.loads(line) for line in entries.read_bytes().splitlines()]
+        entries.write_text("".join(json.dumps(row[:3]) + "\n" for row in rows
+                                   if row[1] != "b" or row[2] is None))
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert not path.exists()
+        assert result.rolled_back and not result.applied
+        assert target in {row["path"] for row in result.conflicts}
+        if target == "c":
+            assert (source / "b").read_bytes() == b"delete"
+        assert (source / "a").read_bytes() == b"old\r\n"
+        assert not list(source.glob(".pipeline-*"))
+
+
+def test_transient_restore_failure_can_still_recover(tmp_path, monkeypatch):
+    args = fixture(tmp_path)
+    source = args["source"]
+    publish = fs.rename_exclusive
+
+    def unavailable(staged, destination):
+        if destination == source / "c":
+            raise OSError("trigger rollback")
+        if destination == source / "b":
+            raise PermissionError(errno.EACCES, "temporarily unavailable")
+        publish(staged, destination)
+
+    with monkeypatch.context() as context:
+        context.setattr(fs, "rename_exclusive", unavailable)
+        with pytest.raises(OSError, match="rollback is incomplete"):
+            patches.apply_to_source(**args)
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert result.rolled_back and {row["path"] for row in result.conflicts} == {"c"}
+        assert (source / "b").read_bytes() == b"delete"
+        assert (source / "a").read_bytes() == b"old\r\n"
+        assert not list(source.glob(".pipeline-*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Only POSIX uses a hard-link fallback")
+def test_link_fallback_records_ambiguity_before_publication(tmp_path, monkeypatch):
+    args = fixture(tmp_path)
+    path = args["source"] / "c"
+    entries = args["journal_path"].with_suffix(".intents")
+    link = os.link
+    seen = []
+
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP, "no exclusive rename")
+
+    def late_save(staged, target):
+        seen.append(json.loads(entries.read_bytes().splitlines()[-1])[3])
+        target.write_bytes(b"editor")
+        link(staged, target)
+
+    monkeypatch.setattr(fs, "rename_exclusive", unsupported)
+    monkeypatch.setattr(os, "link", lambda staged, p: late_save(staged, p) if p == path else link(staged, p))
+    result = patches.apply_to_source(**args)
+    assert seen == ["link"]
+    assert path.read_bytes() == b"editor"
+    assert result.rolled_back and result.conflicts
+    assert (args["source"] / "b").read_bytes() == b"delete"
+    assert not list(args["source"].glob(".pipeline-*"))
+
+
+@pytest.mark.parametrize(("undo", "name"), [(False, "a"), (False, "b"), (True, "a"), (True, "c")])
+def test_publication_rechecks_bytes_when_file_metadata_repeats(tmp_path, monkeypatch, undo, name):
+    args = fixture(tmp_path)
+    target = args["source"] / name
+    stamp, inspect = delivery._stamp, delivery._inspect
+    original, save = delivery._Journal.original, delivery._Journal.save
+    rolling_back = False
+    edit = None
+
+    def same_tick(path):
+        version = stamp(path)
+        if version:
+            version[3] = version[-1] = 0
+        return version
+
+    def editor_save():
+        nonlocal edit
+        assert edit is None
+        edit = b"!" * target.stat().st_size
+        target.write_bytes(edit)
+
+    def after_original_check(journal, rel, version):
+        result = original(journal, rel, version)
+        if not undo and rel == name:
+            editor_save()
+        return result
+
+    def before_commit(journal, state):
+        nonlocal rolling_back
+        if undo and state == "complete":
+            rolling_back = True
+            raise OSError("force rollback")
+        save(journal, state)
+
+    def after_inspection(path):
+        result = inspect(path)
+        if rolling_back and path == target:
+            editor_save()
+        return result
+
+    monkeypatch.setattr(delivery, "_stamp", same_tick)
+    monkeypatch.setattr(delivery._Journal, "original", after_original_check)
+    monkeypatch.setattr(delivery._Journal, "save", before_commit)
+    monkeypatch.setattr(delivery, "_inspect", after_inspection)
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert edit and target.read_bytes() == edit
+        assert result.rolled_back and name in {row["path"] for row in result.conflicts}
+        assert not list(args["source"].glob(".pipeline-*"))
+
+
+def test_rollback_cannot_restore_an_editors_unlink_before_the_final_check(tmp_path, monkeypatch):
+    args = fixture(tmp_path)
+    source = args["source"]
+    original = delivery._Journal.original
+
+    def editor_delete(journal, rel, version):
+        result = original(journal, rel, version)
+        if rel == "b":
+            (source / "b").unlink()
+        return result
+
+    monkeypatch.setattr(delivery._Journal, "original", editor_delete)
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert not (source / "b").exists()
+        assert result.rolled_back and {row["path"] for row in result.conflicts} == {"b"}
+        assert (source / "a").read_bytes() == b"old\r\n"
+        assert not (source / "c").exists()
+
+
+@pytest.mark.parametrize("event", ["save", "second_save", "remove", "open_writer", "directory",
+                                    pytest.param("symlink", marks=pytest.mark.skipif(
+                                        os.name == "nt", reason="Windows link permissions vary"))])
+def test_a_last_instant_edit_is_not_discarded_by_a_delete(tmp_path, monkeypatch, event):
+    args = fixture(tmp_path)
+    source = args["source"]
+    target = source / "b"
+    rename = delivery.rename_exclusive
+    append = delivery._Journal.append
+    stamp = delivery._stamp
+    retired = None
+
+    def same_tick(path):
+        version = stamp(path)
+        if version:
+            version[3] = version[-1] = 0
+        return version
+
+    def interleave(path, other):
+        nonlocal retired
+        if path == target:
+            retired = other
+            if event == "directory":
+                target.unlink()
+                target.mkdir()
+                (target / "new").write_bytes(b"editor")
+            elif event == "symlink":
+                target.unlink()
+                target.symlink_to(args["workspace"] / "c")
+            elif event == "remove":
+                target.unlink()
+            elif event != "open_writer":
+                target.write_bytes(b"editor")
+        rename(path, other)
+        if path == target and event == "second_save":
+            target.write_bytes(b"another save")
+
+    def during_sync(journal, rel, *pos, **kwargs):
+        append(journal, rel, *pos, **kwargs)
+        if event == "open_writer" and rel == "b" and retired is not None:
+            retired.write_bytes(b"editor")
+
+    monkeypatch.setattr(delivery, "_stamp", same_tick)
+    monkeypatch.setattr(delivery, "rename_exclusive", interleave)
+    monkeypatch.setattr(delivery._Journal, "append", during_sync)
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert retired and result.rolled_back and result.conflicts
+        if event == "second_save":
+            assert target.read_bytes() == b"another save"
+            assert retired.read_bytes() == b"editor"
+            assert any(retired.name in item["reason"] for item in result.conflicts)
+        else:
+            assert not retired.exists()
+            if event == "directory":
+                assert (target / "new").read_bytes() == b"editor"
+            elif event == "symlink":
+                assert target.is_symlink() and target.readlink() == args["workspace"] / "c"
+                assert target.read_bytes() == b"created"
+            elif event == "remove":
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == b"editor"
+        assert (source / "a").read_bytes() == b"old\r\n"
+        assert not (source / "c").exists()
+
+
+@pytest.mark.parametrize("damage", ["torn", "invalid", "unknown", "missing_token"])
+def test_interrupted_delivery_validates_intents_before_writing(tmp_path, monkeypatch, damage):
+    args = fixture(tmp_path)
+    source = args["source"]
+    journal = args["journal_path"]
+    entries = journal.with_suffix(".intents")
+    original = patches.write_bytes_atomic
+
+    def stop_after_a(path, data, **kwargs):
+        original(path, data, **kwargs)
+        if path == source / "a":
+            raise SystemExit
+
+    with monkeypatch.context() as context:
+        context.setattr(patches, "write_bytes_atomic", stop_after_a)
+        with pytest.raises(SystemExit):
+            patches.apply_to_source(**args)
+    if damage == "torn":
+        with entries.open("ab") as stream:
+            stream.write(b'["unfinished"')
+        assert patches.apply_to_source(**args).applied == ["a", "b", "c"]
+        assert b"unfinished" not in entries.read_bytes()
+        return
+    receipt = json.loads(journal.read_bytes())
+    if damage == "missing_token":
+        receipt.pop("token")
+        journal.write_text(json.dumps(receipt))
+    else:
+        row = [receipt["token"], "b", None, "unknown"]
+        with entries.open("ab") as stream:
+            stream.write((json.dumps(row).encode() if damage == "unknown" else b"[bad") + b"\n")
+    with pytest.raises(EngineError) as error:
+        patches.apply_to_source(**args)
+    assert error.value.code == "journal_mismatch"
+    assert (source / "a").read_bytes() == b"new\r\n"
+    assert (source / "b").read_bytes() == b"delete"
+    assert not (source / "c").exists()
+
+
+@pytest.mark.parametrize("damage", ["partial_line", "undo_sync", "truncate_fault"])
+def test_failed_intent_write_does_not_corrupt_the_next_undo(tmp_path, monkeypatch, damage):
+    args = fixture(tmp_path)
+    source = args["source"]
+    entries = args["journal_path"].with_suffix(".intents")
+    original, sync, truncate = patches.write_bytes_atomic, os.fsync, os.ftruncate
+    failed = False
+
+    def repair(fd, size):
+        if damage == "truncate_fault" and failed:
+            raise OSError("failed to truncate")
+        truncate(fd, size)
+
+    def write(path, data, **kwargs):
+        if damage == "undo_sync" and path == source / "c":
+            raise OSError("force rollback")
+        original(path, data, **kwargs)
+        if damage == "partial_line" and path == source / "b":
+            raise SystemExit("stop after restoring the deletion")
+
+    def fail_sync(fd):
+        nonlocal failed
+        if not failed and entries.exists() and os.path.samestat(os.fstat(fd), entries.stat()):
+            lines = entries.read_bytes().splitlines(keepends=True)
+            if lines:
+                row = json.loads(lines[-1])
+                if damage in ("partial_line", "truncate_fault") and row[1] == "c":
+                    truncate(fd, sum(map(len, lines[:-1])) + 2)
+                    failed = True
+                if damage == "undo_sync" and row[1] == "b" and row[-1] == "rename":
+                    failed = True
+                if failed:
+                    raise OSError("intent write failed")
+        sync(fd)
+
+    with monkeypatch.context() as context:
+        context.setattr(patches, "write_bytes_atomic", write)
+        context.setattr(os, "fsync", fail_sync)
+        context.setattr(os, "ftruncate", repair)
+        with pytest.raises(SystemExit if damage == "partial_line" else OSError):
+            patches.apply_to_source(**args)
+    assert failed
+    for _ in range(2):
+        result = patches.apply_to_source(**args, cancelled=lambda: False)
+        assert result.rolled_back and {row["path"] for row in result.conflicts} == {"c"}
+        assert (source / "a").read_bytes() == b"old\r\n"
+        assert (source / "b").read_bytes() == b"delete"
+        assert not (source / "c").exists()
+        assert not list(source.glob(".pipeline-*"))

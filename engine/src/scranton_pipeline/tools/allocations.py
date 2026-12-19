@@ -5,20 +5,18 @@ paths, names from a model and external marker files alone never prove ownership.
 A random sibling is reserved in the receipt before the very first cleanup, so
 a killed removal can finish even after the marker inside the tree disappeared.
 """
-import ctypes
 import hashlib
 import json
 import os
 import re
 import stat
-import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..errors import EngineError, FailureClass
-from .fs import ALLOCATION_PREFIX, SANDBOX_MARKER, remove_tree, write_bytes_atomic
+from .fs import ALLOCATION_PREFIX, SANDBOX_MARKER, remove_tree, rename_exclusive, write_bytes_atomic
 from .native_sandbox import NativeSandbox
 
 
@@ -36,19 +34,10 @@ def _exists(path: Path) -> bool:
 
 def _restore_name(detached: Path, original: Path) -> None:
     """Return a swapped directory only if the original name is still free."""
-    if os.name == "nt":
-        try:
-            detached.rename(original)  # Windows refuses existing targets.
-        except OSError:
-            pass
-    elif sys.platform == "darwin":
-        libc = ctypes.CDLL(None)
-        # RENAME_EXCL. If another writer won, leave both entries untouched.
-        libc.renamex_np(os.fsencode(detached), os.fsencode(original), 0x04)
-    elif sys.platform.startswith("linux"):
-        move = getattr(ctypes.CDLL(None), "renameat2", None)
-        if move is not None:
-            move(-100, os.fsencode(detached), -100, os.fsencode(original), 1)  # AT_FDCWD, RENAME_NOREPLACE
+    try:
+        rename_exclusive(detached, original)
+    except OSError:
+        pass  # Leave a competing writer's directory untouched.
 
 
 def _identity(path: Path, *, directory: bool = False) -> dict[str, str]:

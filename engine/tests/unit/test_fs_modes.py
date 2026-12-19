@@ -151,3 +151,24 @@ def test_windows_ignores_explicit_posix_mode(tmp_path, monkeypatch):
     fs.write_bytes_atomic(target, b"new", mode=0o7777)
     fs.write_bytes_atomic(target, b"updated", mode=0)
     assert target.read_bytes() == b"updated"
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_exclusive_rename_does_not_replace_an_existing_name(tmp_path, directory):
+    staged = tmp_path / "café"
+    existing = tmp_path / "already saved"
+    if directory:
+        staged.mkdir()
+        existing.mkdir()
+    else:
+        staged.write_bytes(b"new")
+        existing.write_bytes(b"editor")
+    before = [p.stat().st_ino for p in (staged, existing)]
+    with pytest.raises(FileExistsError):
+        fs.rename_exclusive(staged, existing)
+    assert [p.stat().st_ino for p in (staged, existing)] == before
+    if not directory:
+        assert existing.read_bytes() == b"editor"
+    fresh = tmp_path / "fresh"
+    fs.rename_exclusive(staged, fresh)
+    assert not staged.exists() and fresh.stat().st_ino == before[0]

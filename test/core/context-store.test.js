@@ -183,6 +183,73 @@ for (const phase of ['open', 'read']) test('bounded retries take a fresh snapsho
   assert.equal(s.degraded, false);
 });
 
+// A lookup racing a rename can report the old, already unlinked inode.
+// Inject that observation before open, using real unlinked metadata on POSIX.
+for (const [retryReplacement, swaps] of [[true, 1], [true, 2], [true, 3], [false, 1]]) {
+  test(`context snapshot at zero links (${retryReplacement ? 'live' : 'strict'}, ${swaps} replacement${swaps === 1 ? '' : 's'})`, t => {
+    const data = fixture(t), store = createContextStore(data, 'project', undefined, { retryReplacement });
+    store.configure({ crossChat: false });
+    const file = path.join(data, 'projects/project/context/settings.json');
+    const lstat = fs.lstatSync, open = fs.openSync;
+    let replaced = 0, opens = 0;
+    t.mock.method(fs, 'openSync', (name, ...args) => {
+      if (name === file) opens++;
+      return open(name, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (name, options) => {
+      const current = lstat(name, options);
+      if (name !== file || !options?.bigint || replaced === swaps) return current;
+      const next = { v: 2, crossChat: false, budget: { mode: 'percent', value: 20 + ++replaced } };
+      fs.writeFileSync(file + '.new', JSON.stringify(next));
+      const fd = process.platform === 'win32' ? undefined : open(file, 'r');
+      try {
+        fs.renameSync(file + '.new', file);
+        return fd === undefined ? Object.assign(current, { nlink: 0n }) : fs.fstatSync(fd, { bigint: true });
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
+    });
+    const saved = store.settings();
+    const available = retryReplacement && swaps < 3;
+    assert.equal(replaced, swaps);
+    assert.equal(opens, available ? 1 : 0);
+    assert.equal(store.degraded, !available);
+    if (available) {
+      assert.equal(saved.crossChat, false);
+      assert.equal(saved.budget.value, 20 + swaps);
+    }
+  });
+}
+
+test('context snapshot distinguishes initial absence from disappearance after lookup', t => {
+  const data = fixture(t), store = createContextStore(data, 'project', undefined, { retryReplacement: true });
+  assert.equal(store.settings().crossChat, true);
+  assert.equal(store.degraded, false);
+  store.configure({ crossChat: false });
+  const file = path.join(data, 'projects/project/context/settings.json'), open = fs.openSync;
+  let removed = false;
+  t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (name === file && !removed) { fs.unlinkSync(file); removed = true; }
+    return open(name, ...args);
+  });
+  store.settings();
+  assert.ok(removed);
+  assert.equal(store.degraded, true);
+});
+
+test('context snapshot refuses a hard link on the first attempt even for a live reader', t => {
+  const data = fixture(t), store = createContextStore(data, 'project', undefined, { retryReplacement: true });
+  store.configure({ crossChat: false });
+  const file = path.join(data, 'projects/project/context/settings.json'), lstat = fs.lstatSync;
+  fs.linkSync(file, file + '.link');
+  let attempts = 0;
+  t.mock.method(fs, 'lstatSync', (name, options) => {
+    if (name === file && options?.bigint) attempts++;
+    return lstat(name, options);
+  });
+  store.settings();
+  assert.equal(attempts, 1);
+  assert.equal(store.degraded, true);
+});
+
 test('unconditional repairs preserve malformed bytes privately and never replace oversized files', (t) => {
   const data = fixture(t), s = createContextStore(data, 'project');
   s.setNotes('ok');

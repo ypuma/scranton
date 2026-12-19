@@ -204,6 +204,34 @@ test('unreadable sharing settings cannot reopen sibling history, even while a sa
   assert.doesNotMatch(JSON.stringify(c.forPipeline(f.p.id, f.pipe.id)), /SIBLING-ONLY/);
 });
 
+for (const phase of ['resolve', 'stat', 'open']) {
+  test('context snapshot keeps sibling history out when settings disappear at ' + phase, async t => {
+    const f = fixture(t), c = f.context;
+    f.teamRun(f.team, 'private', 'SIBLING-ONLY');
+    await c.configure(f.p.id, { crossChat: false });
+    const file = path.join(f.dataDir, 'projects', f.p.id, 'context', 'settings.json');
+    const [target, method] = phase === 'resolve' ? [fs.realpathSync, 'native'] :
+      [fs, phase === 'stat' ? 'lstatSync' : 'openSync'];
+    const original = target[method];
+    t.mock.method(target, method, (name, ...args) => {
+      if (name === file && (phase !== 'stat' || args[0]?.bigint) && fs.existsSync(file)) {
+        fs.renameSync(file, file + '.moved');
+      }
+      return original(name, ...args);
+    });
+    const restore = () => fs.renameSync(file + '.moved', file);
+    const doc = await c.inspect(f.p.id, f.empty.id);
+    restore();
+    assert.equal(doc.degraded, true);
+    assert.equal(doc.settings.crossChat, false);
+    assert.equal(doc.otherChats.chats, 0);
+    assert.doesNotMatch(c.forTeam(f.p.id, f.empty.id).text, /SIBLING-ONLY/);
+    restore();
+    assert.doesNotMatch(JSON.stringify(c.forPipeline(f.p.id, f.pipe.id)), /SIBLING-ONLY/);
+    restore();
+  });
+}
+
 test('a failed instruction or chat scan after commit cannot turn a landed save into an apparent failure', async (t) => {
   const f = fixture(t);
   const registry = { ...f.registry, listChats() { throw Error('unavailable'); }, getScope() { throw Error('unavailable'); } };

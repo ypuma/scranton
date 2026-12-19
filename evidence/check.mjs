@@ -12,9 +12,11 @@ const app = profile === 'mac' && target && resolve(target);
 const reference = profile === 'parity' && target ? resolve(target) : '';
 const source = app ? join(app, 'Contents/Resources/app') : root;
 const node = app ? join(app, 'Contents/MacOS/scranton-node') : process.execPath;
-const python = join(root, '.scratch/pipeline/venv/bin/python');
+const python = app ? join(source, 'engine-runtime/python/bin/python3') : join(root, '.scratch/pipeline/venv/bin/python');
 const sha = value => createHash('sha256').update(value).digest('hex');
 const sum = rows => Object.values(rows).reduce((n, r) => n + r.passed, 0);
+const delivered = r => r.cuts === 41 && r.cases === 238 && r.counts.pass === 238 && !r.failures.length &&
+  (r.frozen_ctime ? r.frozen_stamps?.worker > 0 && r.frozen_stamps?.replay > 0 : r.frozen_stamps === null);
 
 // Every entry must supply a non-empty result. The scripts check semantics
 // against their own oracles. These checks also reject missing work.
@@ -35,7 +37,7 @@ const suites = {
     ['provider-wait.mjs', [], r => r.hardExits === 2 && r.replay === 'identical'],
     ['agent-checkpoints.mjs', ['--rescue'], r => r.rescue && r.commits > 90 && r.matched === r.commits],
     ['workspace-writers.mjs', [], r => r.pass === 8],
-    ['source-delivery.py', ['--extended'], r => r.counts.pass === 184],
+    ['source-delivery.py', ['--extended'], r => !r.bundled && !r.frozen_ctime && delivered(r)],
     ['skill-history.py', ['--stride', '31'], r => r.pass === r.total && r.total > 6],
     ['pipeline-recovery.py', ['--extended'], r => r.passed === 62],
   ],
@@ -69,6 +71,8 @@ const suites = {
     ['pipeline-macos.mjs', app ? [app] : [], (_, rows) => rows.filter(r => r.verifiedCleanup && r.applied).length === 10 &&
       rows.flatMap(r => r.applied ?? []).length === 10],
     ['pipeline-providers.mjs', app ? [app] : [], (_, rows) => rows.length === 2 && rows.every(r => r.refused && r.validRotation)],
+    ...(app ? [['source-delivery.py', ['--extended', '--freeze-ctime', '--bundled'],
+      r => r.bundled && r.frozen_ctime && delivered(r)]] : []),
   ],
 };
 
@@ -111,8 +115,11 @@ function run(file, args, complete) {
   }
   for (const dir of [home, tmp, env.SCRANTON_CREDENTIALS_DIR, env.PI_CODING_AGENT_DIR]) mkdirSync(dir, { recursive: true });
   const start = performance.now();
-  const child = spawnSync(file.endsWith('.py') ? python : node, [script, ...args],
-    { cwd: source, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const py = file.endsWith('.py');
+  // Python fault fixtures belong under the checkout, never inside a signed app.
+  const flags = py && app ? ['-I', '-B'] : [];
+  const child = spawnSync(py ? python : node, [...flags, script, ...args],
+    { cwd: py ? root : source, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const ms = Math.round(performance.now() - start);
   const result = { file, args, scriptHash: sha(readFileSync(script)), ms, status: child.status, signal: child.signal, pass: false };
   results.push(result);
@@ -125,6 +132,10 @@ function run(file, args, complete) {
   try { rows = [JSON.parse(text)]; }
   catch { rows = text.split('\n').map(line => JSON.parse(line)); }
   assert.ok(complete(Object.assign({}, ...rows), rows), file + ' returned an incomplete result');
+  if (file === 'source-delivery.py') {
+    const { cases, cuts, frozen_ctime, frozen_stamps, bundled } = rows[0];
+    result.delivery = { cases, cuts, frozen_ctime, frozen_stamps, bundled };
+  }
   result.pass = true;
   rmSync(local, { recursive: true, force: true });
   console.log('Passed ' + file + ' in ' + ms + ' ms');

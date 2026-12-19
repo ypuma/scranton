@@ -5,13 +5,13 @@ import os
 import secrets
 import stat
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 from ..errors import EngineError, FailureClass, RunCancelled
 from ..models import StrictModel
-from .fs import PathPolicy, file_mode, sha256_file, write_bytes_atomic
+from .fs import PathPolicy, file_mode, rename_exclusive, sha256_file, write_bytes_atomic
 from .git import Change
 
 type Stamp = list[int] | None
@@ -53,6 +53,23 @@ class _Changed(OSError):
     """The target no longer matches the version we are authorized to replace."""
 
 
+class _Preserved(_Changed):
+    def __init__(self, path: Path):
+        super().__init__(f"Concurrent edits. Also inspect the preserved sibling {path.name}.")
+
+
+def _return_edit(retired: Path, target: Path, *, owned: bool) -> Never:
+    # Never promote an unidentified sibling or replace a competing save.
+    if owned:
+        try:
+            rename_exclusive(retired, target)
+        except FileExistsError:
+            pass
+        else:
+            raise _Changed
+    raise _Preserved(retired)
+
+
 def _stamp(path: Path) -> Stamp:
     try:
         info = path.lstat()
@@ -64,13 +81,22 @@ def _stamp(path: Path) -> Stamp:
 
 
 def _published(stamp: Stamp) -> Stamp:
-    # Installing a staged inode can change ctime and link count.
+    # Installing a staged inode can change ctime.
     return stamp[:-1] if stamp else None
 
 
 def _check(path: Path, expected: Stamp) -> None:
     if _stamp(path) != expected:
         raise _Changed("Source changed during delivery")
+
+
+def _guard(path: Path, version: Stamp, digest: str | None) -> None:
+    # A same-size edit during staging can share every timestamp with the original.
+    _check(path, version)
+    if version is not None:
+        if sha256_file(path) != digest:
+            raise _Changed("Source changed during delivery")
+        _check(path, version)
 
 
 def _digest(data: bytes | None) -> str | None:
@@ -100,6 +126,9 @@ class _Journal:
     record: dict[str, Any]
     intents: dict[str, Stamp]
     device: int
+    # A missing destination may be retried only with its unconsumed rename source.
+    creations: dict[str, Stamp] = field(default_factory=dict)
+    torn: bool = False
 
     def durable(self, version: Stamp) -> Stamp:
         # A remounted project volume can have a different device number.
@@ -117,39 +146,99 @@ class _Journal:
         self.record = row
 
     def recover(self) -> None:
+        files = self.record["identity"]["files"]
         if "token" not in self.record:
-            return  # Pre-upgrade journals recorded only content hashes.
-        # The owner lock excludes a concurrent writer. An unterminated last
-        # entry precedes its rename and can safely be retried.
+            # A pre-intent journal cannot distinguish a pending creation from
+            # an editor's deletion. Terminal receipts need no replay.
+            if any(row["action"] != "M" for row in files.values()):
+                raise _refuse()
+            return
+        # The owner lock excludes a concurrent writer. A torn last row
+        # precedes its rename or cleanup and can safely be retried.
         with self.entries.open("r+b") as stream:
             for line in iter(stream.readline, b""):
                 if not line.endswith(b"\n"):
                     stream.truncate(stream.tell() - len(line))
                     break
-                token, rel, version = json.loads(line)
-                if token != self.record["token"] or rel not in self.record["identity"]["files"]:
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeError):
+                    raise _refuse() from None
+                if not isinstance(row, list) or len(row) not in (3, 4):
                     raise _refuse()
-                if version == "retry":
-                    self.intents.pop(rel, None)
-                else:
-                    self.intents[rel] = version
+                token, rel, version, *method = row
+                if token != self.record["token"] or not isinstance(rel, str) or rel not in files:
+                    raise _refuse()
+                if method and method[0] not in ("rename", "link", "removed"):
+                    raise _refuse()
+                self.remember(rel, version, *method)
 
-    def append(self, rel: str, version: Stamp | str) -> None:
-        # Persist only this file, not the entire manifest on each edit.
+    def remember(self, rel: str, version: Stamp | str, method: str | None = None) -> None:
+        action = self.record["identity"]["files"][rel]["action"]
+        if version is None:
+            if action != "D" or method not in (None, "removed"):
+                raise _refuse()
+            # A legacy delete *intent* alone cannot prove who removed the file.
+            if method == "removed":
+                self.intents[rel] = None
+            return
+        if method == "removed" or method is not None and action == "M":
+            raise _refuse()
+        restoring = action == "D"
+        if restoring and (method is None or rel not in self.intents):
+            raise _refuse()
+        if isinstance(version, str):
+            if version != "retry" or action != "A" and not restoring:
+                raise _refuse()
+            if method == "rename" and self.creations.get(rel) is not None:
+                self.creations.pop(rel)
+            elif method is None:
+                self.creations[rel] = None  # Legacy retry used ctime alone.
+            else:
+                raise _refuse()
+            if not restoring:
+                self.intents.pop(rel, None)
+            return
+        if not isinstance(version, list) or len(version) != 6 or not all(type(v) is int for v in version):
+            raise _refuse()
+        if action == "A" or restoring:
+            # A link (including legacy intents) may already have been
+            # published and removed in a single filesystem clock tick.
+            self.creations[rel] = version if method == "rename" else None
+        if not restoring:  # Keep the deletion receipt during rollback.
+            self.intents[rel] = version
+
+    def append(self, rel: str, version: Stamp | str, method: str | None = None) -> None:
+        if self.torn:
+            raise OSError("Recovery required after a partial delivery intent")
         row = [self.record["token"], rel, version]
-        with self.entries.open("ab") as stream:
-            stream.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        if method is not None:
+            row.append(method)
+        data = json.dumps(row, separators=(",", ":")).encode() + b"\n"
+        with self.entries.open("ab", buffering=0) as stream:
+            start = stream.seek(0, os.SEEK_END)
+            try:
+                if stream.write(data) != len(data):
+                    raise OSError("Incomplete delivery intent")
+                os.fsync(stream.fileno())
+            except OSError:
+                # The same process can append undo records before recovery
+                # gets a chance to discard a torn last line.
+                self.torn = True
+                os.ftruncate(stream.fileno(), start)
+                self.torn = False
+                raise
+        self.remember(rel, version, method)
 
-    def intend(self, rel: str, temporary: Path | None) -> None:
+    def intend(self, rel: str, temporary: Path | None, method: str | None = None) -> None:
         if "token" not in self.record:
             return
         version = self.durable(_stamp(temporary)) if temporary else None
-        if rel in self.intents and self.intents[rel] == version:
+        if method is None and rel in self.intents and self.intents[rel] == version:
             return
-        self.append(rel, version)
-        self.intents[rel] = version
+        if method == "rename" and version is not None and self.creations.get(rel) == version:
+            return  # Windows can retry a sharing violation on this same inode.
+        self.append(rel, version, method)
 
     def original(self, rel: str, version: Stamp) -> bool:
         return "token" not in self.record or self.record["originals"][rel] == self.durable(version)
@@ -157,33 +246,32 @@ class _Journal:
     def installed(self, rel: str, version: Stamp) -> bool:
         return "token" not in self.record or rel in self.intents and _published(self.intents[rel]) == _published(self.durable(version))
 
+    def sibling(self, rel: str, phase: str) -> str:
+        key = self.record["token"] + "/" + phase + "/" + rel
+        return ".pipeline-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
     def temporary(self, rel: str, target: Path, data: bytes | None, *, undo: bool = False,
                   installing: bool = False) -> str | None:
         if "token" not in self.record or data is None:
             return None
-        key = self.record["token"] + ("/undo/" if undo else "/apply/") + rel
-        name = ".pipeline-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+        name = self.sibling(rel, "undo" if undo else "apply")
         # A hard exit can leave the private sibling behind before or after
         # publication. Only reclaim our reserved name and exact staged prefix.
         path = target.with_name(name)
         stamp = _stamp(path)
         current = _stamp(target)
+        missing = (installing or undo) and current is None
         if stamp is not None:
-            # Publication of an addition links the inode, then removes its
-            # private name. A save in that gap changes *both* names.
+            # During link fallback a concurrent save can change both names.
             linked = current is not None and current[:2] == stamp[:2]
             if not linked and (stamp[2] > len(data) or path.read_bytes() != data[:stamp[2]]):
-                raise _Changed("Staged file was changed")
-            if installing and current is None and self.intents.get(rel) == self.durable(stamp):
-                # If we die during cleanup, a subsequent replay must know the
-                # pending creation had never been published.
-                self.append(rel, "retry")
-                del self.intents[rel]
+                raise _Preserved(path)
+            if missing and self.creations.get(rel) == self.durable(stamp):
+                # A second crash after cleanup must still be retryable.
+                self.append(rel, "retry", "rename")
             _check(path, stamp)
             path.unlink()
-        if installing and current is None and rel in self.intents:
-            # Only the untouched staging file proves a pending creation.
-            # A missing destination alone could be a user's later deletion.
+        if missing and rel in self.creations:
             raise _Changed("New file was removed during delivery")
         return name
 
@@ -193,8 +281,8 @@ def _prepare(path: Path, identity: dict[str, Any], policy: PathPolicy, backups: 
     conflicts = []
     versions: dict[str, Stamp] = {}
     modes: dict[str, int | None] = {}
-    # Read each original only once. The bytes validated against the manifest
-    # are exactly the bytes backed up, before we authorize any source write.
+    # Back up the exact bytes validated against the manifest. The final
+    # guard checks the live file again after staging and intent fsync.
     for rel, row in identity["files"].items():
         target = policy.writable(rel)
         try:
@@ -257,6 +345,33 @@ class _Delivery:
         if self.cancelled and self.cancelled():
             raise RunCancelled
 
+    def retire(self, rel: str, target: Path, digest: str, *, move: bool = False) -> None:
+        # The prepared journal reserves this private name. A disappearing
+        # target is never a receipt. Keep the original until the receipt syncs.
+        retired = target.with_name(self.journal.sibling(rel, "retire"))
+        if move:
+            try:
+                rename_exclusive(target, retired)
+            except FileNotFoundError:
+                raise _Changed from None
+        try:
+            stamp = _stamp(retired)
+        except _Changed:
+            _return_edit(retired, target, owned=move)
+        if stamp is None:
+            if move:
+                raise _Changed
+            return
+        original = self.journal.record["originals"][rel]
+        durable = self.journal.durable(stamp)
+        if (_published(durable) != _published(original)
+                or sha256_file(retired) != digest):
+            _return_edit(retired, target, owned=move or durable is not None and durable[:2] == original[:2])
+        if rel not in self.journal.intents:
+            self.journal.append(rel, None, "removed")
+        _guard(retired, stamp, digest)
+        retired.unlink()
+
     def install(self, rel: str, row: dict[str, Any]) -> None:
         self.stop()
         target = self.policy.writable(rel)
@@ -264,36 +379,43 @@ class _Delivery:
         data = content.read() if content else None
         temporary = self.journal.temporary(rel, target, data, installing=True)
         if self.recovering:
+            if data is None:
+                self.retire(rel, target, row["before"])
             current, version = _inspect(target)
             if current == row["after"] and self.journal.installed(rel, version):
                 return
-            if current != row["before"]:
+            if current != row["before"] or data is None and rel in self.journal.intents:
                 raise _Changed
         else:
             version = _stamp(target)
         if not self.journal.original(rel, version):
             raise _Changed
 
-        def guard(staged: Path | None) -> None:
-            self.journal.intend(rel, staged)
+        def guard(staged: Path | None, method: str = "rename") -> None:
+            if staged is not None:
+                self.journal.intend(rel, staged, method if version is None else None)
             self.stop()
-            _check(self.policy.writable(rel), version)
+            _guard(self.policy.writable(rel), version, row["before"])
 
         if data is None:
             guard(None)
-            target.unlink()
+            self.retire(rel, target, row["before"], move=True)
         else:
             mode = self.modes[rel] if row["action"] == "A" else self.journal.record.get("modes", {}).get(rel)
-            self.write(target, data, mode=mode, temporary=temporary, before_replace=guard, exclusive=version is None)
+            self.write(target, data, mode=mode, temporary=temporary, before_replace=guard,
+                       exclusive=version is None, before_link=lambda staged: guard(staged, "link"))
 
     def rollback(self) -> SourceApplyResult:
         record = self.journal.record
-        conflicts = list(record["conflicts"])
+        conflicts = list(record.get("conflicts", []))
         pending = False
         for rel, row in reversed(list(record["identity"]["files"].items())):
             try:
                 self.restore(rel, row)
-            except (_Changed, EngineError):
+            except _Preserved as exc:
+                conflicts = [item for item in conflicts if item["path"] != rel]
+                conflicts.append(_conflict(rel, str(exc)))
+            except (_Changed, EngineError, FileExistsError):
                 if not any(item["path"] == rel for item in conflicts):
                     conflicts.append(_conflict(rel, "Source changed during delivery. Preserved the current file."))
             except OSError:
@@ -308,7 +430,10 @@ class _Delivery:
     def restore(self, rel: str, row: dict[str, Any]) -> None:
         target = self.policy.writable(rel)
         content = self.targets[rel]
-        self.journal.temporary(rel, target, content.read() if content else None)
+        if content is None:
+            self.retire(rel, target, row["before"])
+        else:
+            self.journal.temporary(rel, target, content.read())
         backup = self.backups / rel
         data = backup.read_bytes() if row["before"] is not None else None
         if _digest(data) != row["before"]:
@@ -320,15 +445,18 @@ class _Delivery:
         if current != row["after"] or not self.journal.installed(rel, version):
             raise _Changed
 
-        def guard(_: Path | None) -> None:
-            _check(self.policy.writable(rel), version)
+        def guard(staged: Path | None, method: str = "rename") -> None:
+            if version is None:
+                self.journal.intend(rel, staged, method)
+            _guard(self.policy.writable(rel), version, row["after"])
 
         if data is None:
             guard(None)
             target.unlink()
         else:
             mode = self.journal.record.get("modes", {}).get(rel, file_mode(backup))
-            self.write(target, data, mode=mode, temporary=temporary, before_replace=guard, exclusive=version is None)
+            self.write(target, data, mode=mode, temporary=temporary, before_replace=guard,
+                       exclusive=version is None, before_link=lambda staged: guard(staged, "link"))
 
     def run(self) -> SourceApplyResult:
         record = self.journal.record

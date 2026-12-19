@@ -1,4 +1,6 @@
 """Portable path validation and byte-preserving atomic filesystem operations."""
+import ctypes
+import errno
 import fnmatch
 import hashlib
 import os
@@ -154,9 +156,28 @@ def file_mode(path: Path) -> int | None:
     return metadata.st_mode & 0o777 if stat.S_ISREG(metadata.st_mode) else None
 
 
+def rename_exclusive(source: Path, target: Path) -> None:
+    """Move a file or directory only if the destination is still free."""
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 0x04)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "Exclusive rename unavailable", target)
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
 def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
                        before_replace: Callable[[Path], None] | None = None,
-                       exclusive: bool = False, temporary: str | None = None) -> None:
+                       exclusive: bool = False, temporary: str | None = None,
+                       before_link: Callable[[Path], None] | None = None) -> None:
     """Stage next to the file. Recheck a guarded destination *after* fsync, including Windows retries."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -174,6 +195,8 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
     else:
         name = str(path.with_name(temporary))
         fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    staged = Path(name)
+    cleanup = True
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -184,15 +207,28 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
             os.fsync(stream.fileno())
         first: PermissionError | None = None
         for attempt in range(41):
+            cleanup = True
             try:
                 if before_replace is not None:
-                    before_replace(Path(name))
-                if not exclusive:
-                    os.replace(name, path)
-                elif os.name == "nt":
-                    os.rename(name, path)  # refuses existing destinations on Windows
+                    before_replace(staged)
+                if exclusive:
+                    # An interrupted rename consumes the staging name if and only
+                    # if publication succeeded. A hard link cannot prove that.
+                    try:
+                        rename_exclusive(staged, path)
+                    except OSError as exc:
+                        if os.name == "nt" or exc.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EINVAL}:
+                            # A journaled rollback can retry a transient failure
+                            # only while the unpublished sibling still exists.
+                            cleanup = temporary is None or isinstance(exc, FileExistsError)
+                            raise
+                        if before_link is not None:
+                            before_link(staged)
+                        os.link(staged, path)
+                        break
                 else:
-                    os.link(name, path)  # atomic no-clobber publication
+                    os.replace(name, path)
+                cleanup = False
                 break
             except PermissionError as exc:
                 if first is None:
@@ -202,7 +238,8 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
                 # Windows readers may omit delete-sharing while polling status/artifacts.
                 time.sleep(0.05)
     finally:
-        Path(name).unlink(missing_ok=True)
+        if cleanup:
+            staged.unlink(missing_ok=True)
 
 
 def sha256_file(path: Path) -> str:

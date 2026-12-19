@@ -48,26 +48,31 @@ export function createContextStore(dataDir, projectId, chatId, { retryReplacemen
   let root, rootError;
   try { root = canonicalDirectory(path.resolve(dataDir)); }
   catch (error) { rootError = Object.assign(Error(`Cannot resolve context data directory (${error.code ?? 'unknown error'})`), { status: 409 }); }
-  const checkPath = (target, missing) => { if (rootError) throw rootError; checkScopedPath(root, target, missing); };
+  const checkPath = (target, missing) => { if (rootError) throw rootError; return checkScopedPath(root, target, missing); };
   const project = root ? path.join(root, 'projects', projectId) : '', directory = root ? path.join(project, ...(chatId === undefined ? [] : ['chats', chatId]), 'context') : '';
   let failures = rootError ? 1 : 0;
   const invalid = () => { failures++; return null; };
   function read(name, max, raw = false) {
     if (rootError) return invalid();
     for (let attempt = 0; attempt < (retryReplacement ? 3 : 1); attempt++) {
-      const result = snapshot(name, max, raw);
+      const result = snapshot(name, max, raw, attempt > 0);
       if (result !== RETRY) return result;
     }
     return invalid();
   }
   // Reject the whole snapshot on a race. A live consumer may start over
   // from the root, with the same checks and no bytes from the failed read.
-  function snapshot(name, max, raw) {
-    const file = path.join(directory, name); let fd, before;
+  function snapshot(name, max, raw, retrying) {
+    const file = path.join(directory, name); let fd;
     try {
-      checkPath(file, false);
-      before = fs.lstatSync(file, { bigint: true });
-      if (!before.isFile() || before.nlink !== 1n || before.size > max) return invalid();
+      // Only a missing entry on the initial walk means no saved preference.
+      if (!checkPath(file)) return retrying ? RETRY : null;
+      const before = fs.lstatSync(file, { bigint: true });
+      if (!before.isFile() || before.size > max) return invalid();
+      // A lookup can resolve an inode just as a rename unlinks it.
+      // Discard it before open. Never follow an extra hard link.
+      if (before.nlink === 0n) return RETRY;
+      if (before.nlink !== 1n) return invalid();
       fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       const stat = fs.fstatSync(fd, { bigint: true });
       if (!sameFileIdentity(stat, before)) return RETRY;
@@ -81,8 +86,7 @@ export function createContextStore(dataDir, projectId, chatId, { retryReplacemen
       if (raw) return bytes.subarray(0, size);
       return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)), updatedAt: stat.mtime.toISOString() };
     } catch (error) {
-      if (error.code !== 'ENOENT') return invalid();
-      return before ? RETRY : null;
+      return error.code === 'ENOENT' ? RETRY : invalid();
     }
     finally { if (fd !== undefined) fs.closeSync(fd); }
   }

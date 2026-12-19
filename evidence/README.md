@@ -19,7 +19,7 @@ The driver runs the checks sequentially, gives each process an isolated home, cr
 
 In bundle mode the macOS profile checks the code signature before and after the run. The report includes the code directory hash and a SHA-256 digest of paths, modes, link targets and file contents below `Contents`. To require the same build at a second location, set `SCRANTON_EXPECTED_BUNDLE_SHA256` to the first report's `bundle.sha256`. Use a trusted build. A local signature alone does not establish provenance.
 
-The additional bundle check starts the actual `app-server` executable with the Mac shell's arguments, working directory, helper and a simulated Finder search path in a new private home. It verifies assets, two Team workflows, rejected stale decisions, clean exit on quit and EOF, and a Pipeline decision after each restart. The script does not drive the native window. Agent shell commands in the Team fixture require a project Node installation on the Mac search path. This is separate from the embedded `scranton-node` that runs the engine. Search tests require both bundled `rg` and `fd` and check which backend answered.
+The bundle checks include all 238 source recovery cases with frozen change times under the shipped, isolated Python interpreter. They use the package's own engine code and keep all scratch files in the checkout. The desktop check starts the actual `app-server` executable with the Mac shell's arguments, working directory, helper and a simulated Finder search path in a new private home. It verifies assets, two Team workflows, rejected stale decisions, clean exit on quit and EOF, and a Pipeline decision after each restart. The script does not drive the native window. Agent shell commands in the Team fixture require a project Node installation on the Mac search path. This is separate from the embedded `scranton-node` that runs the engine. Search tests require both bundled `rg` and `fd` and check which backend answered.
 
 | Profile | What is exercised | What to look for |
 |---|---|---|
@@ -30,6 +30,26 @@ The additional bundle check starts the actual `app-server` executable with the M
 | `mac` | Native search and Team tools, real acceptance gates, exact file contents and final delivery receipts on scripted Pipeline demos, loopback provider rotation | With a bundle path the executable and application modules come from that bundle. Without it the development checkout is used. Neither exercises a paid model or an installer. |
 
 `routing-examples.json` contains 144 distinct English and German examples proposed by Claude Code for a frozen selector comparison. They are synthetic, subjective labels. The runner reports wrong choices, gains and losses. It checks selector consistency and the fallback if Pipeline is unavailable. The score is descriptive. Keep further evaluation sets separate from examples used to tune a selector.
+
+## Reproduce an interrupted source delivery
+
+The recovery profile includes 238 cases at 41 interruption points. It kills a child during real writes, sometimes kills recovery itself, then checks two replays. The oracle compares every remaining file's name, contents and permission bits, including the absence of an editor-deleted file. The link cases force an unsupported exclusive rename for the new file and exercise the real hard-link fallback. A missing target after a link intent is ambiguous and must produce a conflict.
+
+For a separate check, simulate a filesystem that reports one change time for every write. Use the same isolated scratch environment as the recovery profile.
+
+```sh
+PYTHONPATH="$PWD/engine/src" .scratch/pipeline/venv/bin/python evidence/verify-source-delivery.py --extended --freeze-ctime
+```
+
+Add `--original` to compare the original 184 cases on two revisions. Set `PYTHONPATH` to the chosen trusted source tree and use the same verifier for both. `--measure` keeps mismatches in the JSON report and is for comparisons only. Reaching a fault boundary remains mandatory. This experiment covers process death and edits between runs. It cannot establish power-loss safety, or protect against an external writer that changes an existing file after its final check.
+
+For two successive interruptions, run the companion probe from the same directory.
+
+```sh
+PYTHONPATH="$PWD/engine/src" .scratch/pipeline/venv/bin/python evidence/verify-delivery-replay.py
+```
+
+It uses the same four files and fault injection functions. The 3,028 trials exercise 96 pairs of apply boundaries and 196 pairs with an injected final write failure. Both crashes can precede that failure, so those trials keep the injection active on the first replay. The check freezes both file timestamps, counts substitutions in the worker and replay processes, and checks file contents, modes, editor inode identity and the two recovery receipts. It records hashes of the two scripts and the three engine modules they load. Run either probe with the app's Python and `-I -B` before the script plus `--bundled` after it to check the packaged modules instead.
 
 ## MCP Code Mode on Linux and macOS
 

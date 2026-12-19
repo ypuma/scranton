@@ -75,6 +75,8 @@ Select percent or fixed tokens, the value, and optionally **Only for <model id>*
 
 **Share context between the chats of this project** defaults to on per project. Turning it off stops both sending and receiving the other-chats layer. Edit and save notes in the drawer; an empty note clears the content. **Start fresh from here** hides turns started at or before the marker from all packs, including other chats' views. It does not delete history. **Restore earlier turns** removes the marker. Neither changes project notes or Dreaming memory. Edits affect subsequent turns, not running prompts.
 
+If a save replaces the project settings while Team or Pipeline is reading them, Scranton retries the read up to twice. If it still cannot verify the settings, that turn omits history from other chats. Keep the settings file in place. A new read that finds no file from the start uses the default sharing preference.
+
 ```text
 node bin/scranton.js context show    --data DIR --project ID [--chat ID] [--model PROVIDER/MODEL] [--json]
 node bin/scranton.js context budget  --data DIR --project ID (--percent N | --tokens N | --default) [--model PROVIDER/MODEL]
