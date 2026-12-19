@@ -424,6 +424,59 @@ for (const [change, expected] of [['finder', 200], ['allocation', 409], ['same s
   });
 }
 
+for (const change of ['proof', 'marker', 'allocation', 'launch', 'run', 'invalid JSON', 'slots', 'identical']) {
+  test('removal checks content when timestamps collide for ' + change, async t => {
+    const f = await setup(t);
+    const { workspace, main, status, launch, chat } = pipelineCase(f, join(f.dir, 'workspaces'));
+    const run = join(status, '..', 'run.json'), slots = join(main.receipt, '..');
+    fs.writeFileSync(run, JSON.stringify({ workspace }));
+    const target = { proof: main.sibling, marker: main.marker, allocation: main.receipt,
+      launch, run, 'invalid JSON': launch, slots, identical: main.receipt }[change];
+    const frozen = fs.lstatSync(target, { bigint: true });
+    let data = change === 'slots' ? null : fs.readFileSync(target);
+    if (change === 'marker' || change === 'proof' || change === 'invalid JSON') data[0] ^= 1;
+    if (change === 'allocation' || change === 'launch' || change === 'run') {
+      const field = { allocation: 'run', launch: 'workspaceRoot', run: 'workspace' }[change];
+      const record = JSON.parse(data);
+      record[field] = record[field].slice(0, -1) + 'x';
+      data = Buffer.from(JSON.stringify(record));
+    }
+    if (data) assert.equal(BigInt(data.length), frozen.size);
+    // A real equal-size write on a coarse filesystem can leave every stat field unchanged.
+    for (const method of ['lstatSync', 'fstatSync']) {
+      const original = fs[method];
+      t.mock.method(fs, method, (...args) => {
+        const stat = original(...args);
+        return stat?.dev === frozen.dev && stat.ino === frozen.ino ? frozen : stat;
+      });
+    }
+    let seenMarker = false, changedAfterCheck;
+    const open = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      const fd = open(file, ...args);
+      if (file === main.marker) seenMarker = true;
+      if (changedAfterCheck === undefined && creatingLock(file, f.dataDir)) {
+        changedAfterCheck = seenMarker;
+        if (change === 'slots') fs.writeFileSync(join(slots, 'probe.json'), '{}');
+        else fs.writeFileSync(target, data);
+      }
+      return fd;
+    });
+    const result = await f.req('/api/projects/remove', { id: f.project.id, deleteHistory: true });
+    assert.equal(changedAfterCheck, true, 'The fixture must change after the ownership check');
+    if (change === 'identical') {
+      assert.equal(result.status, 200);
+      assert.ok(!fs.existsSync(workspace));
+    } else {
+      assert.equal(result.status, 409);
+      if (change === 'invalid JSON') assert.match(result.data.error, /changed during removal/);
+      assert.deepEqual(f.registry.getChat(f.project.id, chat.id), chat);
+      for (const file of [workspace, main.marker, main.sibling, main.receipt]) assert.ok(fs.existsSync(file));
+      assert.ok(!fs.existsSync(join(f.dataDir, '.removals')) || !fs.readdirSync(join(f.dataDir, '.removals')).length);
+    }
+  });
+}
+
 test('removal names an unreadable run without exposing its contents or absolute path', async t => {
   const f = await setup(t);
   const { status, workspace } = pipelineCase(f, join(f.dir, 'workspaces'));

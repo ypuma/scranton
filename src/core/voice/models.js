@@ -21,7 +21,7 @@ export function createModelManager({ models, directory, fetchModel }) {
   directory = path.resolve(directory);
   const byId = new Map(models.map(pin => [pin.id, pin]));
   const downloads = new Map();
-  const checks = new Map();
+  const statusChecks = new Map();
   const file = id => path.join(directory, `ggml-${id}.bin`);
   function sweep(prefix = '') {
     sweepArtifacts(directory, name => name.startsWith(prefix) && name.endsWith('.part') &&
@@ -36,17 +36,26 @@ export function createModelManager({ models, directory, fetchModel }) {
     return `${s.dev}:${s.ino}:${s.size}:${s.birthtimeNs}:${s.mtimeNs}:${s.ctimeNs}`;
   };
 
-  async function installed(pin) {
+  async function installed(pin, { allowCachedStatus = false, signal } = {}) {
+    if (signal?.aborted) return false;
     const key = await identity(pin);
-    if (!key) { checks.delete(pin.id); return false; }
-    const cached = checks.get(pin.id);
-    if (cached?.key === key) return cached.result;
+    if (signal?.aborted) return false;
+    if (!key) { statusChecks.delete(pin.id); return false; }
+    // Equal-size rewrites can preserve every identity field. Only UI polls may reuse a check.
+    const cached = statusChecks.get(pin.id);
+    if (allowCachedStatus && cached?.key === key) return cached.result;
     const result = (async () => {
       const hash = createHash('sha256');
-      for await (const chunk of createReadStream(file(pin.id))) hash.update(chunk);
+      const stream = createReadStream(file(pin.id), { highWaterMark: 1024 * 1024, signal });
+      for await (const chunk of stream) hash.update(chunk);
       return hash.digest('hex') === pin.sha256 && key === await identity(pin);
     })().catch(() => false);
-    checks.set(pin.id, { key, result });
+    // A cancelled read must not mark a valid model as missing for later polls.
+    if (signal) {
+      await result;
+      if (signal.aborted || statusChecks.get(pin.id) !== cached) return result;
+    }
+    statusChecks.set(pin.id, { key, result });
     return result;
   }
 
@@ -59,8 +68,8 @@ export function createModelManager({ models, directory, fetchModel }) {
   async function transfer(pin, item) {
     const target = file(pin.id);
     sweep(`${path.basename(target)}.`);
-    if (await installed(pin)) return;
     const signal = AbortSignal.any([item.controller.signal, AbortSignal.timeout(30 * 60_000)]);
+    if (await installed(pin, { signal })) return;
     signal.throwIfAborted();
     if (!plainDirectory(directory, true)) throw new Error('Invalid voice model cache');
     const staged = `${target}.${process.pid}-${randomUUID()}.part`;
@@ -83,7 +92,7 @@ export function createModelManager({ models, directory, fetchModel }) {
       signal.throwIfAborted();
       if (!plainDirectory(directory)) throw new Error('Invalid voice model cache');
       await fs.rename(staged, target);
-      checks.delete(pin.id);
+      statusChecks.delete(pin.id);
     } finally {
       try { if (plainDirectory(directory)) await fs.rm(staged, { force: true }); }
       finally { activeParts.delete(name); }
@@ -94,14 +103,14 @@ export function createModelManager({ models, directory, fetchModel }) {
     lookup,
     async status() {
       return Promise.all(models.map(async pin => {
-        const valid = await installed(pin);
+        const valid = await installed(pin, { allowCachedStatus: true });
         const item = downloads.get(pin.id);
         return { id: pin.id, label: pin.label, bytes: pin.bytes, installed: valid,
           ...(item && { download: { revision: item.revision, received: Math.min(item.received, pin.bytes), total: pin.bytes } }) };
       }));
     },
-    async verifiedFile(id) {
-      return await installed(lookup(id)) ? file(id) : null;
+    async verifiedFile(id, signal) {
+      return await installed(lookup(id), { signal }) ? file(id) : null;
     },
     download(id) {
       const pin = lookup(id);
@@ -124,7 +133,7 @@ export function createModelManager({ models, directory, fetchModel }) {
       }
       if (!plainDirectory(directory)) return;
       await fs.rm(file(id), { force: true });
-      checks.delete(id);
+      statusChecks.delete(id);
     },
     async close() {
       const items = [...downloads.values()];

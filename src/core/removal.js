@@ -52,6 +52,13 @@ function targetsFor(data, projects, candidates) {
     if ((!separate || parent !== privateRoot) &&
         workspaces.some(w => within(w, source) || within(source, w) && local !== w)) unsafe();
     if (retain) continue;
+    // A folder and its sibling share a proof. Verify that exact pair once
+    // before publication, and independently on each subsequent claim.
+    if (ownership) {
+      const prior = requires && entries.get(key(requires))?.ownership;
+      const verified = prior?.sibling === source && prior.proof === ownership.proof;
+      if (!verified && !checkAllocation(source, directory, ownership, true)) unsafe();
+    }
     const detached = draft?.detached ?? destination(source);
     // A custom location can become a project. Always claim it under
     // the registry lock, either now or later with a fresh overlap check.

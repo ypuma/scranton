@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { readPipelineRecord } from './pipeline-metadata.js';
+import { readRemovalRecord } from './pipeline-metadata.js';
 import { sameFileIdentity } from './context/file-identity.js';
 
 const changed = () => Object.assign(Error('Pipeline workspace ownership changed'), { status: 409 });
@@ -72,9 +72,7 @@ export function allocationTargets(dir, base, configured, id, observe) {
     const file = path.join(directory, slot + '.json');
     const root = inspect(source, observe, true, true);
     const sibling = inspect(proof, observe);
-    const record = inspect(file, observe);
-    if (record && record.size > 16384n) throw changed();
-    const saved = record && readPipelineRecord(file, record);
+    const saved = readRemovalRecord(file, observe, 16384n);
     const bound = saved?.schema === 1 && saved.run === id && saved.slot === slot &&
       typeof saved.nonce === 'string' && /^[a-f0-9]{32}$/.test(saved.nonce) &&
       [source, path.join(configured, name)].includes(saved.path);
@@ -82,11 +80,12 @@ export function allocationTargets(dir, base, configured, id, observe) {
     const owned = ownsProof && matches(root, saved.root) && sameFile(path.join(source, '.scranton-sandbox-owned'), saved.marker, observe);
     // Previous installations cannot prove the identity of a changed external
     // folder. Keep it and report partial cleanup instead of assuming ownership.
+    const verifiedProof = ownsProof ? fingerprint(saved.proof) : undefined;
     const add = (file, info, directory, accepted, requires, hasMarker = true) => targets.push({
       source: file, directory, external: true, retain: !accepted, requires,
       ownership: accepted ? {
         marker: directory && hasMarker ? fingerprint(saved.marker) : undefined,
-        proof: ownsProof ? fingerprint(saved.proof) : undefined,
+        proof: verifiedProof,
         sibling: directory && ownsProof && saved.proof ? proof : undefined,
       } : undefined,
       expected: [info.dev, info.ino, info.birthtimeNs].join('/'),

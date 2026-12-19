@@ -4,7 +4,7 @@ import { dreamingCap, interruptReflection, pipelineDreamingCohort } from './drea
 import { buildPipelineHistory, pipelineSample, readPipelineHistoryJson } from './pipeline-history.js';
 import { createBriefCache } from './brief-cache.js';
 import { pipelineRows, pipelinePending, completeRow, orderRuns, ownerStamp, startupRow, terminal } from './pipeline-listing.js';
-import { readPipelineRecord } from './pipeline-metadata.js';
+import { readPipelineRecord, readRemovalRecord } from './pipeline-metadata.js';
 import { createPipelineJournal } from './pipeline-journal.js';
 import path from 'node:path';
 import { allocationTargets } from './pipeline-allocations.js';
@@ -785,10 +785,7 @@ export function createPipelineSupervisor({ dataDir, registry, env = process.env,
   // in a single chat must not block other agents' heartbeats.
   function *removalSteps(chat, includeFiles, verify) {
     if (owned(chat)) throw fail(409, 'Chat has a non-terminal Pipeline run');
-    const read = file => {
-      verify(file);
-      return readPipelineRecord(file);
-    };
+    const read = file => readRemovalRecord(file, verify);
     const source = includeFiles && path.join(fs.realpathSync.native(dataDir), path.relative(dataDir, root(chat)));
     const targets = [], runs = new Map(), files = new Map();
     const removal = { files, cutoff: BigInt(Date.now() - 2000) * 1000000n };

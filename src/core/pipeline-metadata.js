@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { sameFileIdentity } from './context/file-identity.js';
 import { withFsRetry } from './util.js';
 
@@ -30,27 +31,30 @@ function matches(a, b) {
 
 // A fresh lookup can race a publication. Keep the validated revision
 // together with its bytes, including when a caller retains a short summary.
-function readRevision(file, stat) {
+function readRevision(file, stat, encoding) {
   const fd = fs.openSync(file, flags);
   try {
     const options = { bigint: typeof stat.ino === 'bigint' };
     if (!matches(stat, fs.fstatSync(fd, options))) return null;
-    const bytes = fs.readFileSync(fd, 'utf8');
-    if (!matches(stat, fs.fstatSync(fd, options))) return null;
-    const data = JSON.parse(bytes);
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw unreadable();
-    return data;
+    const bytes = fs.readFileSync(fd, encoding);
+    return matches(stat, fs.fstatSync(fd, options)) ? bytes : null;
   } finally { fs.closeSync(fd); }
+}
+
+function parseRecord(bytes) {
+  const data = JSON.parse(bytes);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw unreadable();
+  return data;
 }
 
 export function readPipelineSnapshot(file, stat = metadata(file, false), fixed = false) {
   // Do not wait synchronously for a busy writer. Retry a changed
   // revision a bounded number of times, then report a conflict.
   for (let attempt = 1; stat; attempt++) {
-    let row;
-    try { row = withFsRetry(() => readRevision(file, stat)); }
-    catch (error) { if (error.code === 'ENOENT') return null; throw unreadable(); }
-    if (row) return { stat, row };
+    try {
+      const bytes = withFsRetry(() => readRevision(file, stat, 'utf8'));
+      if (bytes !== null) return { stat, row: parseRecord(bytes) };
+    } catch (error) { if (error.code === 'ENOENT') return null; throw unreadable(); }
     if (fixed || attempt === 8) throw unreadable();
     stat = metadata(file, false, false, typeof stat.ino === 'bigint');
   }
@@ -60,4 +64,32 @@ export function readPipelineSnapshot(file, stat = metadata(file, false), fixed =
 // A caller with a checked ownership record must never follow a replacement.
 export function readPipelineRecord(file, stat) {
   return readPipelineSnapshot(file, stat, stat !== undefined)?.row ?? null;
+}
+
+// Equal-length writes can share a timestamp. Bind removal to the same bytes
+// that supplied the decision, without keeping task text in the plan.
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export function readRemovalRecord(file, observe, maxBytes) {
+  const before = metadata(file, false, false, true);
+  if (!before) {
+    observe?.(file, { before: undefined });
+    return null;
+  }
+  if (maxBytes && before.size > maxBytes) throw unreadable();
+  // A replacement invalidates the plan, even if a listing could retry it.
+  try {
+    const bytes = withFsRetry(() => readRevision(file, before));
+    if (!bytes) throw unreadable();
+    const row = parseRecord(bytes);
+    observe?.(file, { before, digest: digest(bytes) });
+    return row;
+  } catch { throw unreadable(); }
+}
+
+export function sameRemovalRecord(file, stat, expected) {
+  try {
+    const bytes = withFsRetry(() => readRevision(file, stat));
+    return bytes !== null && digest(bytes) === expected;
+  } catch { return false; }
 }

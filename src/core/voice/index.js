@@ -66,7 +66,8 @@ export function createVoice(options = {}) {
         const audio = validateWav(typeof input === 'function' ? await input(signal) : input);
         const launch = engineStatus();
         if (!launch.executable) throw unavailable();
-        const model = await models.verifiedFile(current.model);
+        const model = await models.verifiedFile(current.model, signal);
+        if (signal.aborted) throw unavailable();
         if (!model) throw voiceError(409, 'model_missing');
         try {
           const result = await runWhisper({ ...launch, audio: audio.wav, model, language, signal, temporaryRoot });

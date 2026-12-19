@@ -58,6 +58,80 @@ test('a corrupt same-size model is never used; a verified atomic download repair
   assert.equal((await voice.status()).models[0].installed, false);
 });
 
+// Emulate a same-tick overwrite even on filesystems with finer timestamps.
+async function freezeModelMetadata(t, modelFile) {
+  const { lstat } = fs;
+  const metadata = await lstat(modelFile, { bigint: true });
+  t.mock.method(fs, 'lstat', async (file, options) =>
+    file === modelFile && options?.bigint ? metadata : lstat(file, options));
+}
+
+async function frozenModelFixture(t, overrides) {
+  const { voice, install, modelFile } = await voiceFixture(t, overrides);
+  await install();
+  await freezeModelMetadata(t, modelFile);
+  assert.equal((await voice.status()).models[0].installed, true);
+  await install(Buffer.alloc(pin.bytes));
+  assert.equal((await voice.status()).models[0].installed, true);
+  return { voice, modelFile };
+}
+
+test('frozen metadata rejects corrupt bytes before transcription and refreshes status', async t => {
+  const { voice } = await frozenModelFixture(t);
+  await assert.rejects(voice.transcribe(wav()), { status: 409, message: 'model_missing' });
+  assert.equal((await voice.status()).models[0].installed, false);
+});
+
+test('frozen metadata allows repair despite a stale installed status', async t => {
+  const { voice, modelFile } = await frozenModelFixture(t);
+  voice.download(pin.id);
+  await until(async () => !(await voice.status()).models[0].download);
+  assert.deepEqual(await fs.readFile(modelFile), modelBytes);
+  assert.equal((await voice.status()).models[0].installed, true);
+});
+
+test('frozen metadata refreshes status before a repair that fails verification', async t => {
+  let transfers = 0;
+  const { voice } = await frozenModelFixture(t, {
+    fetchModel: async () => { transfers++; return new Response(Buffer.alloc(pin.bytes)); },
+  });
+  voice.download(pin.id);
+  await until(async () => !(await voice.status()).models[0].download);
+  assert.equal(transfers, 1);
+  assert.equal((await voice.status()).models[0].installed, false);
+});
+
+test('frozen metadata cannot hide a valid installation when cancelling a repair', async t => {
+  const { voice, install, modelFile } = await voiceFixture(t, {
+    fetchModel: async () => new Response(new ReadableStream({ start(stream) { stream.enqueue(modelBytes.subarray(0, 4)); } })),
+  });
+  await install(Buffer.alloc(pin.bytes));
+  await freezeModelMetadata(t, modelFile);
+  voice.download(pin.id);
+  await until(async () => (await voice.status()).models[0].download?.received === 4);
+  const { revision } = (await voice.status()).models[0].download;
+  await install();
+  await assert.rejects(voice.remove(pin.id, revision), { status: 412, message: 'download_changed' });
+  assert.deepEqual(await fs.readFile(modelFile), modelBytes);
+  assert.equal((await voice.status()).models[0].installed, true);
+});
+
+test('aborting at model lookup stops verification without caching a missing model', async t => {
+  const { voice, install, modelFile } = await voiceFixture(t);
+  await install();
+  const controller = new AbortController();
+  const { lstat } = fs;
+  let checks = 0;
+  t.mock.method(fs, 'lstat', async (file, options) => {
+    const stat = await lstat(file, options);
+    if (file === modelFile && options?.bigint && ++checks === 1) controller.abort();
+    return stat;
+  });
+  await assert.rejects(voice.transcribe(wav(), { signal: controller.signal }), { status: 503, message: 'engine_unavailable' });
+  assert.equal(checks, 1, 'No verification should complete after cancellation');
+  assert.equal((await voice.status()).models[0].installed, true);
+});
+
 test('cancel removes a partial download and exposes byte progress', async t => {
   let cancelled = false;
   const { voice, modelDir } = await voiceFixture(t, { fetchModel: async (_url, { signal }) => {
